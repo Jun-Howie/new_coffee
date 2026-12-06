@@ -1320,7 +1320,8 @@ def test_warm_prefix_sends_the_camera_configuration_and_bootstrap_jpeg(monkeypat
     live = SimpleNamespace(omni_video=True, choosing_bean=True, epoch=1)
     assert seen['endpoint'] == 'ws://omni.test/v1/realtime'
     assert seen['kwargs'] == {
-        'proxy': None, 'compression': None, 'max_size': 512 * 1024,
+        'proxy': None, 'compression': None, 'max_size': 2 * 1024 * 1024,
+        'additional_headers': rtc_omni.omni_headers() or None,
         'open_timeout': 5, 'close_timeout': 2,
     }
     assert socket.sent[0] == rtc_omni.configuration(live)

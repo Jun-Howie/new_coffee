@@ -296,6 +296,9 @@ def public_config():
               'transport': config.transport}
     if config.provider in ('openplatform', 'omni'):
         result['provider'] = config.provider
+    if config.provider == 'omni':
+        from . import rtc_omni
+        result['lipSync'] = rtc_omni.omni_lip_sync_enabled()
     if config.same_origin_relay:
         result['sameOriginRelay'] = True
     if voice_bean_selection_available(config):

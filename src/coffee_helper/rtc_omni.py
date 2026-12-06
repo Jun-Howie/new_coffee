@@ -6,9 +6,11 @@ import base64
 import binascii
 import contextlib
 import json
+import os
 import re
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from websockets.asyncio.client import connect
@@ -19,6 +21,53 @@ from . import omni_brew_workflow
 from .vision import validate_jpeg
 
 ENDPOINT = 'ws://127.0.0.1:30015/v1/realtime'
+# Lip frames and camera JSON can exceed the previous 512 KiB downlink cap.
+UPSTREAM_MAX_BYTES = 2 * 1024 * 1024
+_LIP_SYNC_OFF = frozenset({'0', 'false', 'no', 'off'})
+_REALTIME_PATH = '/v1/realtime'
+
+
+def omni_endpoint():
+    """Upstream realtime URL. ``COFFEE_OMNI_URL`` overrides the local default."""
+    value = os.environ['COFFEE_OMNI_URL'] if 'COFFEE_OMNI_URL' in os.environ else ENDPOINT
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+        raise ValueError('invalid Omni endpoint')
+    if '?' in value or '#' in value:
+        raise ValueError('invalid Omni endpoint')
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError:
+        raise ValueError('invalid Omni endpoint') from None
+    path = parts.path or ''
+    if (parts.scheme not in ('ws', 'wss') or not hostname
+            or parts.username or parts.password
+            or parts.query or parts.fragment
+            or not (path == _REALTIME_PATH or path.endswith(_REALTIME_PATH))):
+        raise ValueError('invalid Omni endpoint')
+    return value
+
+
+def omni_headers():
+    """Bearer header for the upstream. An empty token sends no Authorization."""
+    token = os.getenv('COFFEE_OMNI_TOKEN', '')
+    if not isinstance(token, str):
+        return {}
+    token = token.strip()
+    if not token:
+        return {}
+    return {'Authorization': f'Bearer {token}'}
+
+
+def omni_lip_sync_enabled():
+    """Lip-sync stays on unless the operator explicitly turns it off."""
+    value = os.getenv('COFFEE_OMNI_LIP_SYNC', '1')
+    if not isinstance(value, str):
+        return True
+    return value.strip().lower() not in _LIP_SYNC_OFF
+
+
 TOOL_NAME = 'coffee_state'
 TOOL = {'type': 'function', 'function': {
     'name': TOOL_NAME,
@@ -126,7 +175,7 @@ def session_tools(live):
     return tools
 
 
-def configuration(live):
+def configuration(live, *, capabilities=None):
     menu = json.dumps(BEANS, ensure_ascii=False)
     native_stage = getattr(live, 'omni_stage', False)
     workflows = [greeting_workflow()]
@@ -135,7 +184,7 @@ def configuration(live):
         workflows.extend(omni_brew_workflow.workflow_definitions(recipe.pours, recipe.bloom_seconds))
     else:
         workflows.append(omni_clarification.workflow())
-    return {'type': 'session.update', 'session': {
+    session = {
         'output_media': 'json', 'output_format': 'compact', 'thinking_budget': 0,
         # Short SOP reports still go through addressed-speech and semantic checks.
         # The optional acoustic hint recalled complete responses on these reports.
@@ -200,7 +249,10 @@ def configuration(live):
             '用户闲聊或拒绝喝咖啡时自然聊天，不强迫选豆。豆单为：' + menu),
         'tools': session_tools(live),
         'workflows': workflows,
-    }}
+    }
+    if omni_lip_sync_enabled() and isinstance(capabilities, dict) and capabilities.get('lip_sync'):
+        session['lip_sync'] = True
+    return {'type': 'session.update', 'session': session}
 
 
 def greeting_workflow():
@@ -233,10 +285,11 @@ def _warmup_jpeg():
     return data
 
 
-async def warm_prefix(endpoint=ENDPOINT, timeout=25.0):
+async def warm_prefix(endpoint=None, timeout=25.0):
     """Warm the camera-session KV prefix without delaying server startup."""
     try:
-        return await asyncio.wait_for(_warm_prefix(endpoint), timeout)
+        target = omni_endpoint() if endpoint is None else endpoint
+        return await asyncio.wait_for(_warm_prefix(target), timeout)
     except asyncio.CancelledError:
         return False
     except Exception:
@@ -246,14 +299,17 @@ async def warm_prefix(endpoint=ENDPOINT, timeout=25.0):
 async def _warm_prefix(endpoint):
     live = type('WarmLive', (), {'omni_video': True, 'choosing_bean': True, 'epoch': 1})()
     jpeg = base64.b64encode(_warmup_jpeg()).decode()
-    async with connect(endpoint, proxy=None, compression=None, max_size=512 * 1024,
+    async with connect(endpoint, proxy=None, compression=None, max_size=UPSTREAM_MAX_BYTES,
+                       additional_headers=omni_headers() or None,
                        open_timeout=5, close_timeout=2) as upstream:
         async for raw in upstream:
             if not isinstance(raw, str):
                 continue
-            kind = json.loads(raw).get('type')
+            event = json.loads(raw)
+            kind = event.get('type')
             if kind == 'session.created':
-                await upstream.send(json.dumps(configuration(live), ensure_ascii=False))
+                await upstream.send(json.dumps(
+                    configuration(live, capabilities=event.get('capabilities')), ensure_ascii=False))
             elif kind == 'session.updated':
                 await upstream.send(json.dumps({'type': 'input_video_frame.append', 'capture_us': 0, 'jpeg': jpeg}))
             elif kind in ('session.ready', 'error'):
@@ -2039,7 +2095,8 @@ class GuidanceGate:
         workflow_guidance = (isinstance(identifier, str) and identifier.startswith('workflow-')
                              and not getattr(live, 'choosing_bean', False))
         if identifier in self.blocked and event.get('type') in (
-                'response.utterance', 'response.audio.delta', 'response.audio.done'):
+                'response.utterance', 'response.audio.delta', 'response.audio.done',
+                'response.lip.delta', 'response.lip.failed'):
             return False
         key = source_key(event)
         if event.get('type') == 'response.created' and isinstance(identifier, str):
@@ -2114,6 +2171,19 @@ class PlaybackInterruption:
         self.capture_end = 0
         self.onset_sample = 0
         self.verified = False
+        self.retired = set()
+
+    def _retire(self, event):
+        """Remember response ids whose playback the upstream has cleared."""
+        ids = event.get('response_ids')
+        if not isinstance(ids, list):
+            single = event.get('response_id')
+            ids = [single] if isinstance(single, str) and single else []
+        for item in ids:
+            if isinstance(item, str) and item:
+                self.retired.add(item)
+        while len(self.retired) > 256:
+            self.retired.pop()
 
     def capture(self, value):
         if value.get('type') == 'input_audio_buffer.append':
@@ -2121,10 +2191,15 @@ class PlaybackInterruption:
 
     def observe(self, event):
         kind, epoch = event.get('type'), event.get('epoch')
+        # Viseme frames never own playback. Retired ids are dropped in from_service.
+        if kind in ('response.lip.delta', 'response.lip.failed'):
+            return
         response, utterance = event.get('response_id'), event.get('utterance_id')
         if kind in ('session.created', 'session.ready') and type(epoch) is int:
             self.epoch = epoch
         if kind in ('playback.clear', 'error'):
+            if kind == 'playback.clear':
+                self._retire(event)
             self.active = self.published = self.current = None
             self.verified = False
         if kind == 'response.created' and epoch == self.epoch:
@@ -2200,6 +2275,7 @@ class PlaybackInterruption:
             clear_epoch = event.get('epoch')
             if type(clear_epoch) is int and self.epoch is not None and clear_epoch < self.epoch:
                 return None, False
+            self._retire(event)
             result = None
             if pending:
                 owner = pending['owner']
@@ -2258,7 +2334,8 @@ async def serve(ws, live, check):
         marker, _ = relay.consume(query[0][1], 'https://localhost', live.epoch, 'omni')
         epoch = live.epoch
         await ws.accept()
-        async with connect(ENDPOINT, proxy=None, compression=None, max_size=512*1024,
+        async with connect(omni_endpoint(), proxy=None, compression=None,
+                           max_size=UPSTREAM_MAX_BYTES, additional_headers=omni_headers() or None,
                            max_queue=4, open_timeout=10, close_timeout=3) as upstream:
             started = last_seen = time.monotonic()
             ready = False
@@ -2320,7 +2397,7 @@ async def serve(ws, live, check):
                 configured = False
                 async for raw in upstream:
                     valid()
-                    if not isinstance(raw, str) or len(raw.encode()) > 512*1024:
+                    if not isinstance(raw, str) or len(raw.encode()) > UPSTREAM_MAX_BYTES:
                         raise ValueError('Unexpected Omni downlink')
                     event = json.loads(raw)
                     kind = event.get('type')
@@ -2339,7 +2416,7 @@ async def serve(ws, live, check):
                     if handled_error:
                         continue
                     if kind in ('workflow.result', 'workflow.guidance', 'session.ready', 'session.updated', 'response.done',
-                                'response.audio.done', 'playback.started', 'playback.completed', 'playback.clear', 'error'):
+                                'response.audio.done', 'response.lip.failed', 'playback.started', 'playback.completed', 'playback.clear', 'error'):
                         live.log('omni-events.jsonl', {key: event[key] for key in
                             ('type', 'epoch', 'response_id', 'utterance_id', 'sampling_rate', 'samples', 'code', 'run_id', 'status', 'request_id', 'reason', 'response_ids')
                             if key in event})
@@ -2347,7 +2424,8 @@ async def serve(ws, live, check):
                         if configured:
                             raise ValueError('Repeated session creation')
                         configured = True
-                        await upstream.send(json.dumps(configuration(live), ensure_ascii=False))
+                        await upstream.send(json.dumps(
+                            configuration(live, capabilities=event.get('capabilities')), ensure_ascii=False))
                     elif kind == 'session.updated':
                         updated = True
                     elif kind == 'session.ready':
@@ -2383,7 +2461,10 @@ async def serve(ws, live, check):
                         await clarification.observe(event)
                     if kind == 'response.utterance' and isinstance(event.get('text'), str):
                         rtc_relay.audit_voice_utterance(live, 'assistant', event['text'])
-                    if (kind in {'session.created', 'session.updated', 'session.ready', 'chat.state', 'error'}
+                    lip_retired = (kind in ('response.lip.delta', 'response.lip.failed')
+                                   and event.get('response_id') in interruptions.retired)
+                    if not lip_retired and (
+                            kind in {'session.created', 'session.updated', 'session.ready', 'chat.state', 'error'}
                             or isinstance(kind, str) and kind.startswith(('response.', 'playback.', 'input_audio_transcription.'))):
                         await send_browser(raw)
                     last_seen = time.monotonic()
