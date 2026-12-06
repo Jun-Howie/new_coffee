@@ -359,6 +359,7 @@ export function createBrewStage(host, {
 
   let speakingLevel = 0;
   let lipsyncTrack = null;
+  let pendingLip = null;
   let mood = null;
   let moodTimer = null;
   let runToken = 0;
@@ -449,6 +450,7 @@ export function createBrewStage(host, {
     if (!scene) return;
     scene.setLipsyncTrack?.(lipsyncTrack);
     scene.setSpeaking?.(speakingLevel > 0);
+    applyPendingLip();
     const map = {
       listening: 'Listen', alert: 'Listen',
       happy: 'Nod', excited: 'Wave', playful: 'Wave', warm: 'Idle',
@@ -1218,6 +1220,24 @@ export function createBrewStage(host, {
     applyMoodGesture();
   }
 
+  function applyPendingLip() {
+    if (!scene || !pendingLip) return;
+    if (pendingLip.kind === 'frame') scene.setLipFrame52?.(pendingLip.value);
+    else scene.setLipWeights?.(pendingLip.value);
+  }
+
+  function setLipWeights(vowels) {
+    pendingLip = { kind: 'weights', value: vowels ?? null };
+    applyPendingLip();
+    ensureLoop();
+  }
+
+  function setLipFrame52(values) {
+    pendingLip = { kind: 'frame', value: values ?? null };
+    applyPendingLip();
+    ensureLoop();
+  }
+
   function setMood(nextMood, holdMs = 3600) {
     mood = nextMood || null;
     clearTimeout(moodTimer);
@@ -1289,6 +1309,8 @@ export function createBrewStage(host, {
     setHardBlocked,
     setLipsyncTrack,
     setSpeaking,
+    setLipWeights,
+    setLipFrame52,
     setMood,
     on,
     // Read-only diagnostic snapshot for testing & debugging.

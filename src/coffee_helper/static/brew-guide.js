@@ -993,13 +993,16 @@ export async function createBrewGuide({preview = false, voice} = {}) {
       stopSimCountdown(); hideBearToast();
       if (transitionTimer) clearTimeout(transitionTimer); transitionTimer = null;
       if (confettiTimer) clearTimeout(confettiTimer); confettiTimer = null;
-      retirePlayback(playback?.id); playback = null; demo.setSpeaking?.(0); demo.setPaperCue?.(false); demo.dispose?.(); stopDemo();
+      retirePlayback(playback?.id); playback = null; demo.setSpeaking?.(0); demo.setLipFrame52?.(null); demo.setPaperCue?.(false); demo.dispose?.(); stopDemo();
       const avatarLabel = $('avatarStateLabel'); if (avatarLabel) avatarLabel.textContent = '待机中';
       const avatar = $('coffeeAvatar'); if (avatar?.dataset) avatar.dataset.speaking = 'false';
       avatar?.style?.setProperty?.('--mouth-open', '0');
     },
     setLipsyncTrack: track => demo.setLipsyncTrack?.(track),
     setSpeaking: level => demo.setSpeaking?.(level),
+    setLipFrame52: values => demo.setLipFrame52?.(values),
+    setLipWeights: vowels => demo.setLipWeights?.(vowels),
+    highlight: (target, options) => demo.highlight?.(target, options),
     prepareStageForStart: () => demo.prepareStart?.(),
     setStageState: (state, options) => demo.applyServerState?.(state, options),
     demonstrateStage: (stageId, options) => demo.demonstrateStage?.(stageId, options),

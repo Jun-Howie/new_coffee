@@ -77,13 +77,14 @@ function followRTCOutput(track,record=false){
     if(released)return;released=true;
     try {releaseRecording?.();} finally {
       if(rtcOutputOwner===owner){
-        rtcOutputOwner=null;guide?.setLipsyncTrack?.(null);guide?.setSpeaking?.(0);
+        rtcOutputOwner=null;guide?.setLipsyncTrack?.(null);guide?.setSpeaking?.(0);guide?.setLipFrame52?.(null);
       }
     }
   };
 }
 const rtc=new RTCVoice({request:api,
   onVoiceStatus:event=>guide?.setVoiceStatus?.(event),
+  onLipFrame:event=>guide?.setLipFrame52?.(event?.blendshapes ?? null),
   onPlayback:event=>{
     guide?.onRtcPlayback?.(event);
     if(active&&rtcOwnsAudio()&&(event?.type==='start'||event?.type==='end')&&typeof event.playbackId==='string'){
@@ -814,7 +815,7 @@ async function stop(reason='user_stop'){
   stopping=(async()=>{
     ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;
     lateRecordingReleases.splice(0).forEach(release=>release?.());
-    guide?.stop();guide?.update({}, {active:false});framePending=null;latestPreview=null;latestOverview=null;connectionInterrupted=false;$('start').disabled=true;
+    guide?.setLipFrame52?.(null);guide?.stop();guide?.update({}, {active:false});framePending=null;latestPreview=null;latestOverview=null;connectionInterrupted=false;$('start').disabled=true;
     voice.stop();rtc.stop();rtcPrepared=null;
     if(callback!==undefined)video.cancelVideoFrameCallback?.(callback);
     clearInterval(clockTimer);haltPlaying('stopped');retainQueue(()=>false);
@@ -898,7 +899,7 @@ async function uploadSelected() {
   finally{uploading=false;renderBeanSelection();await refreshRecordings();}
 }
 $('start').onclick=()=>stageLive?.needsRecovery()?rtc.toggleMute():start();$('stop').onclick=()=>stop();$('uploadData').onclick=uploadSelected;
-$('voiceMute').onclick=()=>{if(rtcOwnsAudio())void rtc.toggleMute();else void voice.toggleMute();};
+$('voiceMute').onclick=()=>{if(rtcOwnsAudio()){const muting=!rtc.muted&&!!rtc.current?.client&&['connected','speaking','muted'].includes(rtc.status);void rtc.toggleMute();if(muting)guide?.setLipFrame52?.(null);}else void voice.toggleMute();};
 $('saveData').onchange=()=>{$('recordMic').disabled=!$('saveData').checked;};
 $('source').onchange=()=>{$('file').hidden=$('source').value!=='file';};
 $('logout').onclick=async()=>{await stop('logout');try{await api('/api/auth/logout',{method:'POST',json:{}});}finally{location.replace('/login');}};

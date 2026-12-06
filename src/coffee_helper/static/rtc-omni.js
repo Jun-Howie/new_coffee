@@ -1,4 +1,6 @@
 /** Native Lizi Omni transport behind the authenticated Coffee Helper relay. */
+import { LipTimeline } from './lip-timeline.js';
+
 const LEGACY_PROTOCOL = 'rt-261021-b573f6970e5d';
 
 function pcm(values) {
@@ -36,6 +38,7 @@ export class OmniClient {
     this.captionScope = null;
     this.captionParts = [];
     this.lastVideoSentAt = null;
+    this.lipTimeline = new LipTimeline();
   }
   on(name, listener) {
     const values = this.listeners.get(name) || new Set();
@@ -191,6 +194,7 @@ export class OmniClient {
       this.playbackHeld = message.held;
       const unit = this.units.get(message.id);
       if (unit?.started) this.emit('playbackHold', {...this.playbackEvent(unit), held: message.held});
+      if (message.held === true) this.emit('lipFrame', {utteranceId: null, blendshapes: null});
     } else if (message.type === 'playback.interrupt') {
       const unit = this.units.get(message.id);
       if (!unit?.started || message.epoch !== this.epoch || unit.response_id !== message.response_id) {
@@ -303,6 +307,8 @@ export class OmniClient {
       }
       this.send({type: 'playback.ack', epoch: this.epoch, utterance_id: id, played_samples: unit.played});
       this.emit('playbackProgress', this.playbackEvent(unit));
+      const frame = this.lipTimeline.sample(id, unit.played);
+      if (frame) this.emit('lipFrame', {utteranceId: id, blendshapes: frame});
       if (!queue.length) this.pendingAcks.delete(id);
     }
   }
@@ -313,7 +319,10 @@ export class OmniClient {
     this.node?.port.postMessage({type: 'clear', response_ids: responses});
     for (const [id, unit] of this.units) {
       if (responses && !responses.includes(unit.response_id)) continue;
-      if (unit.started) this.emit('playbackEnded', {...this.playbackEvent(unit), reason: 'interrupted'});
+      if (unit.started) {
+        this.emit('playbackEnded', {...this.playbackEvent(unit), reason: 'interrupted'});
+        this.emit('lipFrame', {utteranceId: id, blendshapes: null});
+      }
       this.units.delete(id); this.pendingAcks.delete(id);
     }
     if (!this.units.size) this.emit('audioEnd', {});
@@ -394,21 +403,31 @@ export class OmniClient {
     } else if (event.type === 'response.audio.done') {
       if (!this.units.has(event.utterance_id) || (event.epoch != null && event.epoch !== this.epoch)) return;
       this.node.port.postMessage({type: 'done', id: event.utterance_id});
+    } else if (event.type === 'response.lip.delta') {
+      this.lipTimeline.observe(event);
+    } else if (event.type === 'response.lip.failed') {
+      this.lipTimeline.observe(event);
+      const unit = this.units.get(event.utterance_id);
+      if (unit?.started) this.emit('lipFrame', {utteranceId: event.utterance_id, blendshapes: null});
     } else if (event.type === 'playback.completed') {
+      this.lipTimeline.observe(event);
       const unit = this.units.get(event.utterance_id);
       if (unit) {
+        if (unit.started) this.emit('lipFrame', {utteranceId: event.utterance_id, blendshapes: null});
         this.emit('playbackEnded', {...this.playbackEvent(unit), reason: 'completed'});
         this.units.delete(event.utterance_id); this.pendingAcks.delete(event.utterance_id);
         if (!this.units.size) this.emit('audioEnd', {});
       }
     } else if (event.type === 'playback.clear') {
       if (event.epoch != null && event.epoch < this.epoch) return;
+      this.lipTimeline.observe(event);
       this.resetCaption();
       const changedEpoch = event.epoch != null && event.epoch !== this.epoch;
       if (changedEpoch) this.retiredResponses.clear();
       else for (const id of event.response_ids || (event.response_id ? [event.response_id]
         : [...this.units.values()].map(unit => unit.response_id))) this.retiredResponses.add(`${this.epoch}:${id}`);
       this.epoch = event.epoch ?? this.epoch;
+      if (changedEpoch) this.lipTimeline.clear();
       this.clear(changedEpoch ? null : event.response_ids || (event.response_id ? [event.response_id] : null));
       this.generation++;
     } else if (event.type === 'input_audio_transcription.finalized') {
@@ -441,6 +460,8 @@ export class OmniClient {
   async disconnect() {
     if (this.closed) return;
     this.closed = true; this.connected = false;
+    this.emit('lipFrame', {utteranceId: null, blendshapes: null});
+    this.lipTimeline.clear();
     this.tokenAbort?.abort(); this.tokenAbort = null;
     this.bootstrapJpeg = null;
     this.lastVideoSentAt = null;

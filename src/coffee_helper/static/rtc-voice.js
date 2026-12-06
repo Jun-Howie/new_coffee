@@ -61,9 +61,9 @@ export function monitorMicrophone(track, report, context = null) {
 }
 
 export class RTCVoice {
-  constructor({request, render = () => {}, preview = false, onPlayback = () => {}, onVoiceStatus = () => {}, onCaption = () => {}, onRecovery = () => {}, onScript = () => {}, guidanceState = () => null, watchInput = monitorMicrophone, onGuidance = () => {}, monotonic = () => performance.now(), recordInput = () => {}, recordOutput = () => {}, available = () => true, media = globalThis.navigator?.mediaDevices,
+  constructor({request, render = () => {}, preview = false, onPlayback = () => {}, onVoiceStatus = () => {}, onCaption = () => {}, onRecovery = () => {}, onScript = () => {}, guidanceState = () => null, watchInput = monitorMicrophone, onGuidance = () => {}, onLipFrame = () => {}, monotonic = () => performance.now(), recordInput = () => {}, recordOutput = () => {}, available = () => true, media = globalThis.navigator?.mediaDevices,
     loadSDK = () => import('./rtc-sdk.js'), origin = () => globalThis.location?.origin, codecAssetBase = new URL('./audio-codecs/', import.meta.url).href, now = () => Date.now(), timeoutMs = 20000, observationTimeoutMs = 3000}) {
-    Object.assign(this, {request, render, preview, onPlayback, onVoiceStatus, onCaption, onRecovery, onScript, guidanceState, watchInput, onGuidance, monotonic, recordInput, recordOutput, available, media, loadSDK, origin, codecAssetBase, now, timeoutMs, observationTimeoutMs});
+    Object.assign(this, {request, render, preview, onPlayback, onVoiceStatus, onCaption, onRecovery, onScript, guidanceState, watchInput, onGuidance, onLipFrame, monotonic, recordInput, recordOutput, available, media, loadSDK, origin, codecAssetBase, now, timeoutMs, observationTimeoutMs});
     this.current = null; this.serial = 0; this.status = 'idle'; this.muted = false; this.session = null;
     this.turnSequence = 0; this.progress = null; this.progressProbe = null; this.progressFinished = new Set(); this.progressRecords = new Map();
     this.guidance = null; this.guidanceSession = null; this.guidanceSent = new Set(); this.guidanceTimer = null;
@@ -189,6 +189,11 @@ export class RTCVoice {
       listen('lipsyncTrack', ({track: output}) => {
         if (!this.valid(token)) return;
         try {token.outputRelease?.(); token.outputRelease = this.recordOutput(output);} catch (_) { /* Never route output to speakers here. */ }
+      });
+      listen('lipFrame', event => {
+        if (!this.valid(token)) return;
+        const frame = this.muted ? {utteranceId: event?.utteranceId ?? null, blendshapes: null} : event;
+        try {this.onLipFrame(frame);} catch (_) {}
       });
       listen('audioStart', () => {if (this.valid(token)) {if(token.guidanceContext?.kind==='progress')token.guidanceContext.audioEnded=false;if(this.beanSelectionSpeech&&!this.beanSelectionSpeech.settled){this.beanSelectionSpeech.busyOrPlaybackSeen=true;this.beanSelectionSpeech.playbackStarted=true;}token.speaking = true; this.show(this.muted ? 'muted' : 'speaking');}});
       listen('audioEnd', () => {if (this.valid(token)) {if(token.guidanceContext?.kind==='progress'){token.guidanceContext.audioEnded=true;token.guidanceContext.audioEndedAt=this.monotonic();}token.speaking = false; token.awaitingGuidance = false; if(idleStatus(token.aiStatus)&&token.guidanceContext?.kind!=='progress')token.guidanceContext=null; this.completePreview(token); this.show(this.muted ? 'muted' : 'connected'); this.flushGuidance();}});
@@ -1025,6 +1030,7 @@ export class RTCVoice {
 
   release(token,reason='interrupted') {
     if (!token) return;
+    try {this.onLipFrame?.({utteranceId: null, blendshapes: null});} catch (_) {}
     try {this.onVoiceStatus({input: 'idle', output: 'idle', aiStatus: '待机'});} catch (_) {}
     if(this.beanSelectionSpeech && !this.beanSelectionSpeech.settled &&
        (token.speaking || token.playbackActive || this.beanSelectionSpeech.playbackStarted)){
@@ -1086,7 +1092,9 @@ export class RTCVoice {
       const prepared = this.prepare(); return this.start(this.session.id, this.session.config, prepared, this.session.opening, this.session.cameraTrack);
     }
     if (!this.current?.client || !['connected', 'speaking', 'muted'].includes(this.status)) return;
-    this.muted = !this.muted; this.current.client.setInputMuted(this.muted); this.show(this.muted ? 'muted' : 'connected');
+    this.muted = !this.muted; this.current.client.setInputMuted(this.muted);
+    if (this.muted) {try {this.onLipFrame?.({utteranceId: null, blendshapes: null});} catch (_) {}}
+    this.show(this.muted ? 'muted' : 'connected');
   }
 }
 

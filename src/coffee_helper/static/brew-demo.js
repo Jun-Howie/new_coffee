@@ -8,10 +8,12 @@ const moodGesture = mood => ({listening:'Listen',surprised:'Listen',happy:'Nod',
 
 export function createBrewDemo(host, {onBeat=()=>{},onStatus=()=>{},onMotion=()=>{},
   loadRenderer=()=>import('./bearista-pour-over-viewer.js'),
+  loadStageRenderer,
   now=()=>performance.now(),requestFrame=callback=>requestAnimationFrame(callback),cancelFrame=id=>cancelAnimationFrame(id),
 } = {}) {
   let viewer=null, loading=null, serial=0, frame=null, moodTimer=null, run=null;
   let step=null, speaking=0, lipsyncTrack=null, paperCue=false, mood=null, lastGesture=null;
+  let stage=null, stageAdapter=null, stageLoading=null;
   let progress=0, roundOffset=0, context={}, previousBeat=-1, previousMotion='';
   function status(value, rig) {
     host.dataset.rigStatus=value;
@@ -123,11 +125,31 @@ export function createBrewDemo(host, {onBeat=()=>{},onStatus=()=>{},onMotion=()=
     mood=value||null;clearTimeout(moodTimer);moodTimer=null;applyFace();
     if(mood&&holdMs>0)moodTimer=setTimeout(()=>{mood=null;moodTimer=null;applyFace();},holdMs);
   }
+  function ensureStage() {
+    if (stage) return Promise.resolve(stage);
+    if (typeof loadStageRenderer !== 'function') return Promise.resolve(null);
+    if (!stageLoading) {
+      stageLoading = Promise.resolve().then(() => loadStageRenderer()).then(async renderer => {
+        const created = renderer.createBrewStage(host);
+        const info = await created.ready;
+        stage = created;
+        stageAdapter = renderer.createServerStateAdapter?.(created) ?? null;
+        host.dataset.rigRenderer = info?.renderer || 'webgpu';
+        return created;
+      }).finally(() => { stageLoading = null; });
+    }
+    return stageLoading;
+  }
   function dispose() {
     finish('interrupted');clearTimeout(moodTimer);moodTimer=null;
     step=null;mood=null;speaking=0;lipsyncTrack=null;context={};
-    serial++;loading=null;viewer?.dispose();viewer=null;lastGesture=null;
+    serial++;loading=null;viewer?.dispose();viewer=null;stage?.dispose?.();stage=null;stageAdapter=null;lastGesture=null;
     host.dataset.rigSpeaking='false';status('stopped');
   }
-  return {show,play,stop,dispose,setContext,setMood,setSpeaking,setLipsyncTrack,setPaperCue};
+  return {show,play,stop,dispose,setContext,setMood,setSpeaking,setLipsyncTrack,setPaperCue,
+    enterStage: (id, options) => ensureStage().then(live => live?.enterStage?.(id, options)),
+    applyServerState: (state, options) => stageAdapter?.applyServerState?.(state, options),
+    setInset: (preset, options) => stage?.setInset?.(preset, options),
+    hasBrewStage: () => Boolean(stage),
+    getStage: () => stage};
 }

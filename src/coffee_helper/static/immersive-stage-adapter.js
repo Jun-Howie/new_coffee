@@ -25,8 +25,16 @@ const finite = value => typeof value === 'number' && Number.isFinite(value);
 export function createImmersiveStageAdapter(stage) {
   let snapshot = {}, stateOptions = {}, active = false, blocked = false, stopped = false;
   let stageKey = null, generation = 0, lastStage = null;
-  let playing = null, voiceStatus = 'idle';
+  let playing = null, voiceStatus = 'idle', safetyKind = null, paperPinned = false;
   const retired = new Set();
+
+  function syncPaperInset() {
+    const pin = safetyKind === 'fix_paper' || playing?.warning === 'fix_paper';
+    if (pin === paperPinned) return;
+    paperPinned = pin;
+    if (pin) stage.setInset?.('paper_wall', {mode: 'pinned'});
+    else stage.setInset?.(null, {mode: 'auto'});
+  }
 
   function interaction() {
     if (!active || blocked) {
@@ -49,10 +57,14 @@ export function createImmersiveStageAdapter(stage) {
   function reset() {
     generation++;
     active = false; blocked = false; snapshot = {}; stateOptions = {}; stageKey = null; lastStage = null;
-    playing = null; voiceStatus = 'idle'; retired.clear();
+    playing = null; voiceStatus = 'idle'; safetyKind = null; retired.clear();
     stage.clearInteraction('rtc-voice'); stage.clearInteraction('safety');
     stage.clearInteraction('playback-safety');
     stage.clearInteraction('confirm-lock'); stage.setHardBlocked(false);
+    if (paperPinned) {
+      paperPinned = false;
+      stage.setInset?.(null, {mode: 'auto'});
+    }
   }
 
   function applyServerState(state, {active: enabled = true, interrupted = false} = {}) {
@@ -81,8 +93,10 @@ export function createImmersiveStageAdapter(stage) {
     const key = progress?.fresh === true && progress.phase === state.phase
       ? progress.next_action?.key : null;
     const warning = SAFETY[key] || (key === 'stop_water' ? 'warn_stop_water' : null);
+    safetyKind = warning;
     if (warning) stage.setInteraction(warning, {owner: 'safety', held: true});
     else stage.clearInteraction('safety');
+    syncPaperInset();
     // paper_checked is an ordinary pending check, not evidence of a bad filter.
     stage.updateTelemetry({remaining: finite(state.remaining) ? state.remaining : undefined,
       stepElapsed: finite(state.step_elapsed) ? state.step_elapsed : undefined});
@@ -152,6 +166,7 @@ export function createImmersiveStageAdapter(stage) {
       playing = {id: event.playbackId, teaching, warning};
       if (warning) stage.setInteraction(warning, {owner:'playback-safety', held:true});
       else stage.clearInteraction('playback-safety');
+      syncPaperInset();
       if (active) applyServerState(snapshot, stateOptions);
       else interaction();
     } else if (event.type === 'hold') {
@@ -164,6 +179,7 @@ export function createImmersiveStageAdapter(stage) {
       if (playing?.id !== event.playbackId) return;
       playing = null;
       stage.clearInteraction('playback-safety');
+      syncPaperInset();
       if (event.reason !== 'completed') voiceStatus = 'listening';
       if (active) applyServerState(snapshot, stateOptions);
       else interaction();

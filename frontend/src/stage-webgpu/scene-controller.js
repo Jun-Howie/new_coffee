@@ -312,6 +312,14 @@ export async function createPourScene(canvas, { signal, fitViewport = false, pap
         bear.setLipsyncTrack(track);
         schedule();
       },
+      setLipWeights(vowels) {
+        bear.setLipWeights?.(vowels);
+        schedule();
+      },
+      setLipFrame52(values) {
+        bear.setLipFrame52?.(values);
+        schedule();
+      },
       gesture(name) {
         bear.gesture(name);
         schedule();

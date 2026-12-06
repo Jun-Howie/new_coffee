@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import modelUrl from '../assets/bearista.vrm?url';
 import { embeddedImages } from './embedded-images.js';
 import { createLipsync } from './lipsync.js';
+import { createMultiVowelApplier } from './arkit-vowels.js';
 import { prepareBearMaterials } from './bear-materials.js';
 import { createFirstPourPose, placeBearista } from './first-pour-pose.js';
 import { createLessonPose } from './lesson-pose.js';
@@ -29,33 +30,43 @@ function disposeModel(model) {
   for (const skeleton of skeletons) skeleton.dispose();
 }
 
-async function mouthExpression(parser, model, preset) {
-  const bindings = [];
-  for (const bind of preset.morphTargetBinds) {
-    const node = await parser.getDependency('node', bind.node);
-    node.traverse(mesh => {
-      if (mesh.morphTargetInfluences && bind.index < mesh.morphTargetInfluences.length) {
-        bindings.push({values: mesh.morphTargetInfluences, index: bind.index, weight: bind.weight});
-      }
-    });
-  }
-  // The model's closed-mouth ink fades as the lips open.
+const MOUTH_PRESETS = ['aa', 'ee', 'ih', 'oh', 'ou'];
+
+async function mouthExpressions(parser, model, presets) {
+  const drivers = [];
   const alphaBinds = [];
-  for (const bind of preset.materialColorBinds ?? []) {
-    if (bind.type !== 'color') continue;
-    const materials = new Set();
-    model.traverse(mesh => {
-      if (mesh.isMesh && parser.associations.get(mesh.material)?.materials === bind.material) materials.add(mesh.material);
-    });
-    for (const material of materials) {
-      alphaBinds.push({material, original: material.opacity, target: bind.targetValue[3]});
+  const seenMaterials = new Set();
+  for (const name of MOUTH_PRESETS) {
+    const preset = presets?.[name];
+    if (!preset) continue;
+    const bindings = [];
+    for (const bind of preset.morphTargetBinds ?? []) {
+      const node = await parser.getDependency('node', bind.node);
+      node.traverse(mesh => {
+        if (mesh.morphTargetInfluences && bind.index < mesh.morphTargetInfluences.length) {
+          bindings.push({values: mesh.morphTargetInfluences, index: bind.index, weight: bind.weight});
+        }
+      });
+    }
+    if (bindings.length) drivers.push({name, bindings});
+    // aa/ee/ih/oh/ou share one closed-mouth ink. Keep the first target per material.
+    for (const bind of preset.materialColorBinds ?? []) {
+      if (bind.type !== 'color' || !bind.targetValue) continue;
+      const materials = new Set();
+      model.traverse(mesh => {
+        if (mesh.isMesh && parser.associations.get(mesh.material)?.materials === bind.material) materials.add(mesh.material);
+      });
+      for (const material of materials) {
+        if (seenMaterials.has(material)) continue;
+        seenMaterials.add(material);
+        alphaBinds.push({material, original: material.opacity, target: bind.targetValue[3]});
+      }
     }
   }
-  return value => {
-    for (const bind of bindings) bind.values[bind.index] = value * bind.weight;
-    for (const bind of alphaBinds) bind.material.opacity = T.MathUtils.lerp(bind.original, bind.target, value);
-  };
+  return createMultiVowelApplier(drivers, alphaBinds, T.MathUtils.lerp);
 }
+
+export { createMultiVowelApplier };
 
 export async function loadBearista(scene, kettle, {signal, gripTarget} = {}) {
   const images = [];
@@ -99,7 +110,7 @@ export async function loadBearista(scene, kettle, {signal, gripTarget} = {}) {
       mesh.castShadow = mesh.receiveShadow = true;
       if (mesh.isSkinnedMesh) mesh.frustumCulled = false;
     });
-    const applyMouth = await mouthExpression(parser, model, vrm.expressions.preset.aa);
+    const applyMouth = await mouthExpressions(parser, model, vrm.expressions.preset);
     signal?.throwIfAborted();
     lipsync = createLipsync(applyMouth);
     materials = await prepareBearMaterials(model, parser, signal);
@@ -174,6 +185,8 @@ export async function loadBearista(scene, kettle, {signal, gripTarget} = {}) {
       setMaterials: materials.setEnabled,
       setSpeaking: lipsync.setSpeaking,
       setLipsyncTrack: lipsync.setTrack,
+      setLipWeights: vowels => lipsync?.setLipWeights(vowels),
+      setLipFrame52: values => lipsync?.setLipFrame52(values),
       gesture(name) { gesture = name; gestureAge = 0; },
       dispose,
     };

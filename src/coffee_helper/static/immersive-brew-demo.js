@@ -16,6 +16,7 @@ export function createBrewDemo(host, options = {}) {
   let legacy = null, stage = null, adapter = null, loading = null, generation = 0;
   let state = null, stateOptions = {}, track = null, speaking = 0, mood = null;
   let lastPlayback = null, lastHold = null, voiceStatus = null, held = false;
+  let lipMode = null, lipFrame = null, lipWeights = null;
   let motionContext = {}, lastShown = null;
   let pendingStage = null;
   let pendingStageDemo = null;
@@ -60,6 +61,7 @@ export function createBrewDemo(host, options = {}) {
         host.dataset.rigRenderer = 'webgpu';
         stage.setLipsyncTrack(track);
         stage.setSpeaking(held ? 0 : speaking);
+        applyLip();
         if (mood) stage.setMood(mood);
         stage.on('beat', ({stage: stageId, beatIndex, label}) => {
           options.onBeat?.(beatIndex, Boolean(stage.getState().acting));
@@ -99,6 +101,17 @@ export function createBrewDemo(host, options = {}) {
       adapter?.applyVoiceState?.(value);
     else adapter?.applyVoiceStatus?.(value);
   }
+  function applyLip() {
+    if (!stage || !lipMode) return;
+    if (lipMode === 'frame') stage.setLipFrame52?.(lipFrame);
+    else stage.setLipWeights?.(lipWeights);
+  }
+  function clearLipFrame() {
+    lipMode = 'frame';
+    lipFrame = null;
+    stage?.setLipFrame52?.(null);
+    pendingStage?.setLipFrame52?.(null);
+  }
   function legacyStep(snapshot) {
     return ({acquire:'dripper',dripper:'dripper',paper:'paper',rinse:'rinse',
       discard_rinse:'discard',grounds:'grounds',first_pour:'first_pour',
@@ -107,6 +120,7 @@ export function createBrewDemo(host, options = {}) {
   }
   return {
     prepareStart() {
+      clearLipFrame();
       if (stage) return 'webgpu';
       generation++;
       pendingStage?.dispose(); pendingStage = null;
@@ -135,6 +149,7 @@ export function createBrewDemo(host, options = {}) {
         held = event.held === true;
         host.dataset.rigSpeaking = String(!held && speaking > 0);
         stage?.setSpeaking(held ? 0 : speaking);
+        if (held) clearLipFrame();
       } else if (event.type === 'end') held = false;
       adapter?.applyPlayback(event);
     },
@@ -159,6 +174,7 @@ export function createBrewDemo(host, options = {}) {
     replay() { return stage?.replay(); },
     stop() { legacy?.stop(); },
     pause() {
+      clearLipFrame();
       legacy?.stop();
       if (state && adapter) adapter.applyServerState(state, {...stateOptions, interrupted: true});
     },
@@ -172,10 +188,27 @@ export function createBrewDemo(host, options = {}) {
       host.dataset.rigSpeaking = String(!held && speaking > 0);
       stage?.setSpeaking(held ? 0 : speaking); legacy?.setSpeaking?.(held ? 0 : speaking);
     },
+    setLipFrame52(values) {
+      lipMode = 'frame';
+      lipFrame = values ?? null;
+      stage?.setLipFrame52?.(lipFrame);
+      pendingStage?.setLipFrame52?.(lipFrame);
+    },
+    setLipWeights(vowels) {
+      lipMode = 'weights';
+      lipWeights = vowels ?? null;
+      stage?.setLipWeights?.(lipWeights);
+      pendingStage?.setLipWeights?.(lipWeights);
+    },
+    highlight(target, options) {
+      if (stage?.highlight) return stage.highlight(target, options);
+      return false;
+    },
     setMood(value, holdMs) { mood = value; stage?.setMood(value, holdMs); legacy?.setMood?.(value, holdMs); },
     setPaperCue(value) { legacy?.setPaperCue?.(value); },
     dispose() {
       generation++;
+      clearLipFrame();
       pendingStage?.dispose(); pendingStage = null;
       adapter?.dispose?.(); stage?.dispose(); legacy?.dispose();
       stage = adapter = legacy = loading = null; pendingStageDemo = null;
