@@ -1,0 +1,712 @@
+[
+  {
+    "t": 380.556,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.4387648645788431,
+      "qwen_action": 0.4804207719862461
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 381.083,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.4295165669173002,
+      "qwen_action": 0.6501588951796293,
+      "scene_evidence_t": 381.083,
+      "qwen_scene": 0.7002395484596491
+    },
+    "carafe_liquid": "present",
+    "assembly": "on",
+    "scene_issue": "none"
+  },
+  {
+    "t": 381.612,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.2655585166066885,
+      "qwen_action": 0.4312065225094557
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 382.141,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.3513531107455492,
+      "qwen_action": 0.47613625787198544
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 382.668,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.38103641383349895,
+      "qwen_action": 0.47455683909356594
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 383.197,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.3691252414137125,
+      "qwen_action": 0.4755478333681822
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 383.789,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.3436674363911152,
+      "qwen_action": 0.5290716756135225
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 384.318,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.3342611249536276,
+      "qwen_action": 0.4951094128191471
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 384.846,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.43062413670122623,
+      "qwen_action": 0.43923295848071575
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 385.375,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "present"
+    },
+    "timings": {
+      "knowline": 0.43928655982017517,
+      "qwen_action": 0.6228673793375492,
+      "scene_evidence_t": 385.375,
+      "qwen_scene": 0.6737648081034422
+    },
+    "carafe_liquid": "present",
+    "assembly": "on",
+    "scene_issue": "none"
+  },
+  {
+    "t": 386.464,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.3906686492264271,
+      "qwen_action": 0.45335646346211433
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 386.959,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "present",
+      "paper": "present",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.42980049178004265,
+      "qwen_action": 0.43253797478973866
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 387.519,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "lifted",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "present",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.48442359641194344,
+      "qwen_action": 0.427723640576005
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 388.047,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "lifted",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "absent"
+    },
+    "timings": {
+      "knowline": 0.26905089244246483,
+      "qwen_action": 0.4554759953171015
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 388.575,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.28956174850463867,
+      "qwen_action": 0.442811518907547
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 389.071,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.34625696390867233,
+      "qwen_action": 0.5269570145756006
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 389.599,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.3145104665309191,
+      "qwen_action": 0.6997893434017897,
+      "scene_evidence_t": 389.599,
+      "qwen_scene": 0.7641386594623327
+    },
+    "carafe_liquid": "present",
+    "assembly": "off",
+    "scene_issue": "none"
+  },
+  {
+    "t": 390.621,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.39943399280309677,
+      "qwen_action": 0.5334750488400459
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 391.118,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "unknown",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.4429623167961836,
+      "qwen_action": 0.4504565689712763
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 391.677,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "lifted",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "unknown",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.26175966672599316,
+      "qwen_action": 0.4494888987392187
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 392.205,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "absent",
+      "dripper": "unknown",
+      "paper": "unknown",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.3213941156864166,
+      "qwen_action": 0.5065617635846138
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 392.7,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "absent",
+      "dripper": "unknown",
+      "paper": "unknown",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.3250025771558285,
+      "qwen_action": 0.49608475901186466
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 393.229,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.3334276210516691,
+      "qwen_action": 0.4415478389710188
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 394.284,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "unknown",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.26806048676371574,
+      "qwen_action": 0.6324872802942991,
+      "scene_evidence_t": 393.756,
+      "qwen_scene": 0.7223325651139021
+    },
+    "carafe_liquid": "present",
+    "assembly": "off",
+    "scene_issue": "none"
+  },
+  {
+    "t": 394.811,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "unknown",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "absent"
+    },
+    "timings": {
+      "knowline": 0.3941907361149788,
+      "qwen_action": 0.43799260444939137
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 395.341,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.4601247515529394,
+      "qwen_action": 0.45391781255602837
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 395.869,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.2754005044698715,
+      "qwen_action": 0.45858127996325493
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 396.397,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "absent"
+    },
+    "timings": {
+      "knowline": 0.2832441981881857,
+      "qwen_action": 0.4713790509849787
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 396.99,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.27836206369102,
+      "qwen_action": 0.49302125722169876
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 397.55,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.4738213066011667,
+      "qwen_action": 0.4481918718665838
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 398.079,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.4826841000467539,
+      "qwen_action": 0.6941175255924463,
+      "scene_evidence_t": 398.079,
+      "qwen_scene": 0.7464167848229408
+    },
+    "carafe_liquid": "present",
+    "assembly": "off",
+    "scene_issue": "none"
+  },
+  {
+    "t": 398.607,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "present",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "absent"
+    },
+    "timings": {
+      "knowline": 0.33107980713248253,
+      "qwen_action": 0.45889077708125114
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 399.135,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "absent"
+    },
+    "timings": {
+      "knowline": 0.360624635592103,
+      "qwen_action": 0.47831824235618114
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 399.663,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.4014561399817467,
+      "qwen_action": 0.5771390348672867
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  },
+  {
+    "t": 400.191,
+    "visible": "clear",
+    "flow": "no",
+    "finish": "on",
+    "discontinuity": false,
+    "objects": {
+      "carafe": "unknown",
+      "dripper": "absent",
+      "paper": "absent",
+      "grounds": "unknown"
+    },
+    "timings": {
+      "knowline": 0.35569002106785774,
+      "qwen_action": 0.47638666443526745
+    },
+    "carafe_liquid": "unknown",
+    "assembly": "unknown",
+    "scene_issue": "unknown"
+  }
+]

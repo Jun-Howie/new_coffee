@@ -1,0 +1,17 @@
+fastapi<1,>=0.115
+uvicorn[standard]<1,>=0.30
+httpx<1,>=0.27
+pillow>=10
+numpy>=2
+opencv-python-headless>=4.10
+python-multipart>=0.0.12
+python-dotenv>=1
+mcp==2.3.0
+websockets<18,>=15
+msgpack<2,>=1.1
+
+[download]
+huggingface-hub>=0.34
+
+[test]
+pytest>=8

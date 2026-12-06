@@ -1,0 +1,40 @@
+.coffee-film-page { color-scheme: dark; background: #17231c; }
+.coffee-film-page body { margin: 0; }
+.coffee-film {
+  box-sizing: border-box;
+  width: min(100%, 1140px);
+  margin-inline: auto;
+  padding: max(24px, env(safe-area-inset-top)) clamp(14px, 4vw, 46px) max(22px, env(safe-area-inset-bottom));
+  color: #f7f3e9;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.coffee-film * { box-sizing: border-box; }
+.coffee-film [hidden] { display: none; }
+.coffee-film__heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 15px; margin-bottom: 16px; }
+.coffee-film__type { color: #c4cbb8; font-size: .78rem; margin: 0 0 .35rem; }
+.coffee-film h1 { font-size: clamp(1.4rem, 3vw, 2rem); font-weight: 640; line-height: 1.25; margin: 0; }
+.coffee-film__heading label { display: flex; align-items: center; gap: .7rem; color: #cdd3c4; font-size: .88rem; }
+.coffee-film select, .coffee-film button { border: 1px solid #69766b; border-radius: 8px; background: #26392f; color: #fff9ed; font: inherit; min-height: 44px; padding: 0 .75rem; }
+.coffee-film select { width: min(220px, 41vw); }
+.coffee-film button { cursor: pointer; }
+.coffee-film :focus-visible { outline: 3px solid #edc994; outline-offset: 3px; }
+.coffee-film__picture { border-radius: 12px; background: #101711; overflow: hidden; }
+.coffee-film video { display: block; width: 100%; aspect-ratio: 1000/620; max-height: 76vh; max-height: 76dvh; object-fit: contain; background: #101711; }
+.coffee-film__foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; }
+.coffee-film__foot p { font-size: .875rem; margin: 12px 0 0; }
+.coffee-film__note { color: #cdd3c4; }
+.coffee-film__feedback { display: flex; gap: .8rem; align-items: center; font-size: .9rem; }
+.coffee-film__feedback button { margin-top: .65rem; }
+@media(max-width: 560px) {
+  .coffee-film { padding-top: max(14px, env(safe-area-inset-top)); }
+  .coffee-film__heading label { flex-direction: column; align-items: flex-start; gap: 3px; font-size: .78rem; }
+  .coffee-film select { font-size: 1rem; }
+  .coffee-film__heading { margin-bottom: 12px; }
+  .coffee-film__picture { border-radius: 8px; }
+}
+@media(orientation: landscape) and (max-height: 520px) {
+  .coffee-film { padding-top: max(4px, env(safe-area-inset-top)); }
+  .coffee-film__type { display: none; }
+  .coffee-film__heading { align-items: center; margin-bottom: 5px; }
+  .coffee-film__heading label { flex-direction: row; align-items: center; }
+}

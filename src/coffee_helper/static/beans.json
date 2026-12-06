@@ -1,0 +1,32 @@
+[
+  {
+    "id": "ethiopia_74110",
+    "name": "埃塞俄比亚耶加雪啡74110",
+    "origin": "埃塞俄比亚",
+    "region": "耶加雪啡",
+    "variety": "74110",
+    "process": "日晒",
+    "tastingNotes": ["莓果", "樱桃蔓越莓", "豆蔻"],
+    "altitude": "1983m"
+  },
+  {
+    "id": "yunnan_catimor",
+    "name": "云南孟连卡蒂姆",
+    "origin": "中国云南",
+    "region": "孟连",
+    "variety": "卡蒂姆",
+    "process": "厌氧水洗",
+    "tastingNotes": ["白兰花", "山胡椒", "枫糖", "木姜子", "绿茶"],
+    "altitude": "1500-1600m"
+  },
+  {
+    "id": "colombia_caturra",
+    "name": "哥伦比亚圣洁庄园卡杜拉",
+    "origin": "哥伦比亚",
+    "region": "圣洁庄园",
+    "variety": "卡杜拉",
+    "process": "酵母发酵厌氧日晒",
+    "tastingNotes": ["红色水果", "可可", "黄桃", "红糖", "黑莓"],
+    "altitude": "1700-2000m"
+  }
+]

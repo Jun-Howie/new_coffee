@@ -1,0 +1,207 @@
+{
+  "preset": {
+    "bean": "本次选定咖啡豆 · 提前称好 20g",
+    "grind": "手冲研磨 · 开始前准备好",
+    "temp": "热水提前备好",
+    "duration": "两次注水 · 闷蒸 20 秒"
+  },
+  "recipe": {
+    "grams": 20,
+    "bloomSeconds": 20,
+    "pours": 2
+  },
+  "steps": [
+    {
+      "id": "dripper",
+      "phases": [
+        "acquire",
+        "dripper"
+      ],
+      "title": "摆好器具",
+      "gearUsed": "分享壶 + V60 滤杯",
+      "sweetnessPercent": 8,
+      "durationHint": "15 秒",
+      "instruction": "把分享壶放稳，滤杯居中放好，滤纸放在手边。",
+      "bearLine": "分享壶和滤杯放稳，滤纸放在手边，我们开冲。",
+      "reason": "放稳并对齐后，咖啡会滴进壶里，助手也更容易看清滤杯。",
+      "check": "滤杯稳稳放在分享壶上，镜头里能看到滤杯内部。",
+      "fallback": "把整套器具往镜头中间移一点，再把镜头稍微抬高。",
+      "demo": "dripper",
+      "beats": [
+        "放稳分享壶",
+        "将滤杯放到壶口",
+        "对齐并露出滤杯内侧"
+      ]
+    },
+    {
+      "id": "paper",
+      "phases": [
+        "paper"
+      ],
+      "title": "放入滤纸",
+      "gearUsed": "V60 锥形滤纸",
+      "sweetnessPercent": 16,
+      "durationHint": "15 秒",
+      "instruction": "放入滤纸并撑开，接着用热水润湿四周。",
+      "bearLine": "放好滤纸，轻轻撑开，接着润湿一圈。",
+      "reason": "滤纸撑开并贴合杯壁后，加入咖啡粉时更好保持形状。",
+      "check": "请检查滤纸已放入并撑开，再看看边缘有没有折进去。整理好后，让镜头看看。",
+      "fallback": "让滤杯内部朝向镜头，给我看一下滤纸的边缘。",
+      "demo": "paper",
+      "beats": [
+        "对准滤杯，放入滤纸",
+        "轻轻撑开滤纸",
+        "看边缘，轻按有缝的地方"
+      ]
+    },
+    {
+      "id": "rinse",
+      "phases": [
+        "rinse"
+      ],
+      "title": "润湿滤纸",
+      "gearUsed": "预先备好的热水",
+      "sweetnessPercent": 26,
+      "durationHint": "20 秒",
+      "instruction": "绕滤纸淋一圈，贴壁后停水；接着倒掉壶里的润纸水。",
+      "bearLine": "纸面润湿贴壁就停水，接着倒掉润纸水。",
+      "reason": "润湿后滤纸容易贴住杯壁，加入咖啡粉时也比较稳。",
+      "check": "滤纸已撑开并湿润。纸面看不清时，可以手动确认。",
+      "fallback": "把镜头稍微抬高，看看有没有明显干着或折进去的地方。",
+      "demo": "rinse",
+      "beats": [
+        "让滤纸露在镜头中",
+        "用热水润湿四周",
+        "检查滤纸与杯壁贴合"
+      ]
+    },
+    {
+      "id": "discard",
+      "phases": [
+        "discard_rinse"
+      ],
+      "title": "倒掉润纸水",
+      "gearUsed": "防翻车关键动作 🚨",
+      "sweetnessPercent": 36,
+      "durationHint": "15 秒",
+      "instruction": "提起滤杯，倒空润纸水，再把滤杯放回壶口。",
+      "bearLine": "倒空润纸水，滤杯放回壶口，就准备加粉。",
+      "reason": "先倒掉润纸水，正式冲煮时它就不会混进咖啡里。",
+      "check": "你已检查分享壶并倒掉润纸水。",
+      "fallback": "镜头看不到壶内时，请自己检查一下壶里还有没有水。",
+      "demo": "discard",
+      "beats": [
+        "先提起滤杯",
+        "倒掉分享壶里的水",
+        "把滤杯和壶放回"
+      ]
+    },
+    {
+      "id": "grounds",
+      "phases": [
+        "grounds"
+      ],
+      "title": "加入咖啡粉",
+      "gearUsed": "本次选定咖啡豆 · 20g",
+      "sweetnessPercent": 48,
+      "durationHint": "20 秒",
+      "instruction": "倒入提前称好的咖啡粉，轻晃滤杯整理平整。",
+      "bearLine": "倒入称好的咖啡粉，轻轻晃平就好。",
+      "reason": "平整的粉面更容易被第一轮水润到。",
+      "check": "滤纸里已经有咖啡粉，倒粉动作已结束。",
+      "fallback": "把粉面给镜头看。若仍看不清，你可以明确告诉我「我已经加好咖啡粉了」。",
+      "demo": "grounds",
+      "beats": [
+        "粉杯对准滤纸",
+        "将咖啡粉倒进去",
+        "整理平整粉面"
+      ]
+    },
+    {
+      "id": "first_pour",
+      "phases": [
+        "first_pour"
+      ],
+      "title": "第一次注水",
+      "gearUsed": "甜感水位法 · 唤醒粉层",
+      "sweetnessPercent": 62,
+      "durationHint": "15 秒",
+      "instruction": "从中心缓缓注水，润湿粉面后停水。",
+      "bearLine": "从中心绕小圈，润湿粉面就停水。",
+      "reason": "先把干粉润湿，接下来的闷蒸才有机会均匀开始。",
+      "check": "第一次注水已经发生并停止，接下来进入闷蒸。",
+      "fallback": "让镜头同时看见水流和粉面；能判断时我会提示闷蒸。",
+      "demo": "first_pour",
+      "beats": [
+        "水壶对准粉面",
+        "缓缓注水润湿咖啡粉",
+        "抬起水壶停水"
+      ]
+    },
+    {
+      "id": "bloom",
+      "phases": [
+        "wait"
+      ],
+      "title": "等待闷蒸",
+      "gearUsed": "20 秒卡秒盯盘",
+      "sweetnessPercent": 74,
+      "durationHint": "20 秒",
+      "instruction": "放下水壶，观察粉床排气，按屏幕倒计时等待。",
+      "bearLine": "放下水壶，让粉床排气，到点我提醒你。",
+      "reason": "短暂停水让湿润的咖啡粉释放一部分气体，再进入后续注水。",
+      "check": "等屏幕上的闷蒸倒计时结束后，再准备下一轮注水。",
+      "fallback": "先保留当前等待步骤，以本次冲煮的倒计时为准。",
+      "demo": "bloom",
+      "beats": [
+        "第一次注水已停",
+        "可以看看粉床的小气泡",
+        "看倒计时提示"
+      ]
+    },
+    {
+      "id": "next_pour",
+      "phases": [
+        "intermediate_wait",
+        "next_pour"
+      ],
+      "title": "后续注水",
+      "gearUsed": "甜感水位法 · 控水位提甜",
+      "sweetnessPercent": 88,
+      "durationHint": "50 秒",
+      "instruction": "按本次配方继续细水流注水，水位升高时停手。",
+      "bearLine": "保持细水流，水位高时就停，接着等滴滤。",
+      "reason": "按所选配方完成后续注水，水位过高时及时停水。",
+      "check": "这一轮注水已停止。等水面下降后，才能准备下一轮。",
+      "fallback": "如果看不清水面，请自己确认水位是否已经下降。",
+      "demo": "next_pour",
+      "beats": [
+        "先看下降后的水面",
+        "开始这一轮注水",
+        "停水并观察水位"
+      ]
+    },
+    {
+      "id": "drawdown",
+      "phases": [
+        "drawdown",
+        "done"
+      ],
+      "title": "滴滤完成",
+      "gearUsed": "确认滴滤完成 🏆",
+      "sweetnessPercent": 100,
+      "durationHint": "35 秒",
+      "instruction": "等最后几滴落完，再移开滤杯出杯。",
+      "bearLine": "最后几滴落完后，移开滤杯，轻晃分享壶就能喝啦。",
+      "reason": "等滴滤结束再移开滤杯，可以避免剩下的液体滴到台面上。",
+      "check": "滴滤完成，滤杯可以移开。",
+      "fallback": "让镜头能看见滤杯底部，或者确认已经滴滤完成。",
+      "demo": "drawdown",
+      "beats": [
+        "最后一轮已停水",
+        "等滴滤接近结束",
+        "提起滤杯准备出杯"
+      ]
+    }
+  ]
+}

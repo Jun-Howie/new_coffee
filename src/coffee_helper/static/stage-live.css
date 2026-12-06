@@ -1,0 +1,372 @@
+html.stage-live,
+html.stage-live body {
+  width: 100%;
+  height: 100%;
+  max-height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+  background: #17231c;
+}
+
+.stage-live .brew-app {
+  display: none;
+}
+
+#stageLive {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  aspect-ratio: auto;
+  overflow: hidden;
+  background: #17231c;
+}
+
+#stageLive #brewDemo,
+#stageLive #brewDemo.bear-rig-host,
+#stageLive #brewDemo canvas {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  aspect-ratio: auto;
+  box-shadow: none;
+}
+
+#stageLive .stage-live-poster {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+#stageLive .stage-live-poster img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+#stageLive[data-ready="true"] .stage-live-poster {
+  display: none;
+}
+
+#stageLiveControls {
+  position: absolute;
+  bottom: max(28px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  width: min(90vw, 410px);
+  padding: 16px 20px;
+  box-sizing: border-box;
+  border-radius: 18px;
+  text-align: center;
+  color: #fffdf9;
+  background: rgba(15, 44, 28, .9);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .16);
+}
+
+#stageLiveControls[hidden] {
+  display: none;
+}
+
+#stageLiveControls #start {
+  width: 100%;
+  padding: 13px 20px;
+  font-size: 17px;
+}
+
+#stageLiveControls #notice {
+  margin: 10px 0 0;
+  padding: 0;
+  color: inherit;
+  font-size: 14px;
+}
+
+#stagePanelToggle {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
+  z-index: 5;
+  margin: 0;
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(15, 36, 24, 0.55);
+  color: #fffdf9;
+  font-size: 13px;
+  line-height: 1.2;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+}
+
+#stagePanelToggle:focus-visible,
+#stageFloatingPanel button:focus-visible {
+  outline: 2px solid #f0d48a;
+  outline-offset: 2px;
+}
+
+#stageFloatingPanel {
+  position: absolute;
+  top: max(56px, calc(env(safe-area-inset-top) + 44px));
+  left: max(12px, env(safe-area-inset-left));
+  z-index: 4;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: calc(100dvh - 88px);
+  margin: 0;
+  padding: 10px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 16px;
+  background: rgba(15, 36, 24, 0.82);
+  color: #fffdf9;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  transition: opacity 0.18s ease;
+}
+
+/* Stay painted (never display:none) so the live camera element is not throttled. */
+#stageFloatingPanel.is-collapsed {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#stageFloatingPanel .stage-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+#stageFloatingPanel .stage-panel-header strong {
+  font-size: 13px;
+  letter-spacing: 0.04em;
+}
+
+#stageFloatingPanel .stage-panel-close {
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fffdf9;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+#stageFloatingPanel .stage-panel-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #0c1812;
+}
+
+#stageFloatingPanel .stage-panel-preview video,
+#stageFloatingPanel #video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  object-fit: cover;
+  background: #0c1812;
+}
+
+#stageFloatingPanel #empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  color: #e7f0ea;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+#stageFloatingPanel .stage-panel-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+#stageFloatingPanel #liveBadge {
+  position: static;
+  padding: 2px 8px;
+  border: 1px solid rgba(126, 224, 168, 0.35);
+  border-radius: 999px;
+  background: rgba(126, 224, 168, 0.16);
+  color: #b6f6d0;
+  font-size: 11px;
+}
+
+#stageFloatingPanel #phase {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+#stageFloatingPanel #timer,
+#stageFloatingPanel .timer {
+  min-height: 0;
+  margin: 0;
+  color: #f3e7c8;
+  font-size: 18px;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+
+#stageFloatingPanel #timer small {
+  margin-left: 2px;
+  color: #d5c7aa;
+  font-size: 11px;
+}
+
+#stageFloatingPanel #beanSelection {
+  flex-basis: 100%;
+  margin: 0;
+  color: #d7ecdf;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+#stageFloatingPanel #beanOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+#stageFloatingPanel .bean-option {
+  flex: 1 1 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fffdf9;
+  font-size: 12px;
+}
+
+#stageFloatingPanel .bean-option span,
+#stageFloatingPanel .bean-option small {
+  display: none;
+}
+
+#stageFloatingPanel .bean-option[aria-pressed="true"] {
+  border-color: #d7b56a;
+  background: rgba(215, 181, 106, 0.18);
+  box-shadow: none;
+}
+
+#stageFloatingPanel .bean-option[aria-pressed="true"] strong::after {
+  color: #f0d48a;
+}
+
+#stageFloatingPanel .stage-panel-actions {
+  display: flex;
+  gap: 8px;
+}
+
+#stageFloatingPanel .stage-panel-actions button {
+  flex: 1;
+  margin: 0;
+  padding: 8px 10px;
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fffdf9;
+  font-size: 13px;
+}
+
+#stageFloatingPanel .stage-panel-subtitles {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+#stageFloatingPanel #voiceQuestion,
+#stageFloatingPanel #voiceAnswer {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: #f4f7f2;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+#stageFloatingPanel #voiceQuestion:empty,
+#stageFloatingPanel #voiceAnswer:empty {
+  display: none;
+}
+
+#stageFloatingPanel #voiceQuestion::before {
+  content: "你 · ";
+  color: #c9d7ce;
+}
+
+#stageFloatingPanel #voiceAnswer {
+  margin-top: 4px;
+}
+
+#stageFloatingPanel #voiceAnswer::before {
+  content: "小熊 · ";
+  color: #f0d48a;
+}
+
+#stageFloatingPanel #manual {
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  color: #d5e0d8;
+  font-size: 12px;
+}
+
+#stageFloatingPanel #manual summary {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #stageFloatingPanel { transition: none; }
+}

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="theme-color" content="#292928">
+    <link rel="icon" href="data:,">
+    <title>桌面器具魔法飞行</title>
+    <style>*{box-sizing:border-box}body{color:#fff;background:#292928;place-items:center;height:100dvh;margin:0;font:14px system-ui;display:grid}main{aspect-ratio:912/632;width:min(100vw,144.3dvh);position:relative}#stage,canvas,video,img{width:100%;height:100%;display:block}img,video{object-fit:contain}[hidden]{display:none!important}aside{background:#202321db;border-radius:12px;align-items:center;gap:10px;padding:6px 10px;display:flex;position:absolute;bottom:14px;left:50%;transform:translate(-50%)}button{color:#fff;font:inherit;white-space:nowrap;cursor:pointer;background:0 0;border:0}input{accent-color:#ede6ce;width:min(38vw,16em)}#status{place-items:center;margin:0;display:grid;position:absolute;inset:0}</style>
+    <script type="module" crossorigin src="./assets/gearFlight-D-9QzTTa.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/modulepreload-polyfill-P2Xu9kJm.js">
+  </head>
+  <body>
+    <main aria-label="桌面器具魔法飞行">
+      <div id="stage"></div>
+      <video id="film" hidden playsinline muted loop controls preload="none" aria-label="桌面器具魔法飞行"></video>
+      <img id="fallback" hidden alt="分享壶、手冲壶和滤杯依次飞回桌面位置">
+      <aside hidden><button type="button">暂停</button><input type="range" aria-label="器具飞行进度" min="0" step="any" value="0"></aside>
+      <p id="status" role="status">正在加载器具…</p>
+    </main>
+  </body>
+</html>

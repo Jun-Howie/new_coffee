@@ -1,0 +1,224 @@
+"""Interpret explicit, complete user reports in the current RTC speech turn."""
+import hashlib
+import math
+import re
+
+_ENVELOPE = re.compile(
+    r'(?:<current_time>[^<>]{1,160}</current_time>\s*)?'
+    r'(?:<platform_message>[^<>]{1,12000}</platform_message>\s*)*'
+    r'(?:<user_emotion>[^<>]{1,100}</user_emotion>\s*)?'
+    r'<user_speech(?: speaker_id="[^"<>]{1,120}")?>\s*([^<>]{1,300})\s*</user_speech>',
+    re.S,
+)
+
+
+def speech(messages):
+    if not isinstance(messages, list) or not messages:
+        return None
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get('role') != 'user' or not isinstance(last.get('content'), str):
+        return None
+    match = _ENVELOPE.fullmatch(last['content'].strip())
+    return match.group(1).strip() if match else None
+
+
+def turn_id(messages, epoch):
+    value = str(epoch) + '\n' + messages[-1]['content']
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+_WHOLE_REJECT = re.compile(r'如果|假如|说过|你说|他说|她说|你刚|[“”"「」]')
+_CLAUSE_REJECT = re.compile(r'[?？]|吗|么|没|未|不|准备|打算|等会|待会|要不要|是不是|有没有')
+_DISCARD_RETURN = re.compile(
+    r'(?:(?:好的|好|嗯|对|是的|行|我|现在|都已经|已经|都|也)[，,、\s]*)*'
+    r'放回(?:来|去)了(?:呀|啊)?[。！!]*')
+
+
+def discard_dripper_returned(text):
+    """Elliptical “放回来了” during discard, when the dripper itself is not named."""
+    return isinstance(text, str) and _DISCARD_RETURN.fullmatch(text.strip()) is not None
+
+
+# Longer name first so 咖啡大师小熊 is not trimmed down to 小熊.
+_VOCATIVE = r'咖啡大师小熊|麦麦|买买|妹妹|小熊|咖啡师'
+_FOLLOWUP_TAIL = re.compile(
+    r'[，,、。！!\s]*'
+    r'(?:'
+    r'(?:然后|现在|下一步|接下来)呢'
+    r'|(?:你)?教我下一步(?:该)?怎么做'
+    r'|(?:下一步|接下来)(?:该)?怎么(?:做|弄|操作)'
+    r')'
+    r'(?:吧|呀|呢)?'
+    r'[？?。！!]*$'
+)
+
+
+def _strip_address(text):
+    """Drop a leading or trailing assistant vocative without touching the report itself."""
+    text = text.strip()
+    for _ in range(4):
+        updated = re.sub(
+            r'^(?:(?:你好|您好|嗨|哈喽)[，,、:\s]*)?(?:' + _VOCATIVE + r')[，,、:\s]*',
+            '', text, count=1).strip()
+        updated = re.sub(
+            r'[，,、\s]*(?:' + _VOCATIVE + r')[。！!]*$',
+            '', updated, count=1).strip()
+        if updated == text:
+            break
+        text = updated
+    return text
+
+
+def report(text, phase=None):
+    if hasattr(phase, 'value'):
+        phase = phase.value
+    if not text or _WHOLE_REJECT.search(text):
+        return None
+    text = _strip_address(text)
+    if not text or _WHOLE_REJECT.search(text):
+        return None
+    # "我已经倒掉滤纸水了，现在呢？" and "架好滤杯了，你教我下一步怎么做吧" are
+    # completed reports plus a prompt, not questions.
+    for _ in range(4):
+        updated = _FOLLOWUP_TAIL.sub('', text).strip()
+        if updated == text:
+            break
+        text = updated
+    if not text:
+        return None
+    if re.search(r'[?？]', text):
+        # Allow declarative completion after an inspection question such as "你看到没有？我已经冲湿了。"
+        parts = re.split(r'(?<=[？?。！!；;\n])', text)
+        for part in parts:
+            part = part.strip()
+            if not part or re.search(r'[?？]', part):
+                continue
+            hit = report(part, phase)
+            if hit:
+                return hit
+        return None
+    if _CLAUSE_REJECT.search(text):
+        return None
+    # "你看，我已经润湿滤纸了" is a completed report. Questions stay rejected above.
+    text = re.sub(r'^(?:你看一下[，,、\s]*|你看[，,、\s]*|你看)', '', text).strip()
+    if not text:
+        return None
+    # ASR may punctuate the two properties of the same filter separately.
+    # Join only adjacent wetness/fit phrases after rejecting uncertainty above.
+    text = re.sub(
+        r'((?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了)?)[\s，,。；;！!]+(?=(?:撑开|贴合|贴好|贴住杯壁))',
+        r'\1', text)
+    clauses = [part.strip() for part in re.split(r'[，,。；;！!]+|并且|然后|而且', text) if part.strip()]
+    if 1 < len(clauses) <= 3:
+        actions = [report(clause, phase) for clause in clauses]
+        if all(actions):
+            names = [action[0] for action in actions]
+            if (len(names) == 2 and set(names) == {'paper_rinsed', 'rinse_prepared'}
+                    or len(names) == 3 and set(names) == {'paper_rinsed', 'rinse_discarded', 'dripper_returned'}):
+                return 'prep_ready', None
+    completed = bool(re.search(r'已经|(?:了|啦|完|好)[。！!]*$', text))
+    text = re.sub(r'[\s，,。！!；;]', '', text)
+    text = re.sub(r'^(?:(?:好的|好|嗯|对|是的|行|我现在|现在|我|都已经|已经|都|也)+)', '', text)
+    if re.fullmatch(r'(?:把)?(?:加入好|加好|倒好|放好)咖啡粉(?:了|啦)?', text):
+        return 'grounds_added', None
+    if completed and re.fullmatch(r'(?:把)?(?:加入|倒入|放入)(?:了)?咖啡粉(?:了|啦)?', text):
+        return 'grounds_added', None
+    patterns = (
+        ('rinse_prepared', r'(?:把)?(?:滤纸水|润纸水|分享壶里的水|壶里的水|水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?(?:并且|然后|也|又)?(?:把)?(?:滤杯)?(?:已经)?放回(?:分享壶|壶口|来|去)?(?:了|啦)?'),
+        ('dripper_returned', r'(?:把)?滤杯(?:已经)?放回(?:分享壶|壶口|来|去)?(?:了|啦)?'),
+        ('dripper_placed', r'(?:把)?(?:(?:架好|加好|放好|放稳)(?:了|啦)?(?:分享壶和)?滤杯(?:了|啦)?|(?:分享壶和)?滤杯(?:已经)?(?:(?:放好|放稳|架好|加好)(?:了|啦)?(?:在分享壶上|在壶口)?|(?:架|放)在分享壶上|放到分享壶上)(?:了|啦)?)'),
+        ('paper_placed', r'(?:把)?(?:(?:放好|放入|放进)(?:了|啦)?滤纸(?:了|啦)?|滤纸(?:已经)?(?:放好|放进滤杯|放进去了|放好了|放进来)(?:了|啦)?)'),
+        ('paper_rinsed', r'(?:把)?滤纸(?:已经)?(?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了)?(?:并且|并|而且|也)?(?:撑开|贴合|贴好|贴住杯壁)了?'),
+        # A finished rinse need not also say the paper was pressed to the wall.
+        ('paper_rinsed', r'(?:把)?(?:滤纸(?:已经)?(?:冲湿|润湿|淋湿|打湿|充湿)(?:好了|好啦|了|啦|完了|完啦|完|好)|(?:冲湿|润湿|淋湿|打湿|充湿)(?:好|了|啦|完)?滤纸(?:了|啦)|(?:冲湿|润湿|淋湿|打湿|充湿)(?:好了|好啦|了|啦|完了|完啦|完|好))'),
+        ('rinse_discarded', r'(?:(?:把)?(?:滤纸水|润纸水|分享壶里的水|壶里的水)(?:已经)?倒(?:掉|完|干净)|(?:把)?倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|分享壶里的水|壶里的水))(?:了|啦)?'),
+        ('grounds_added', r'(?:把)?(?:咖啡粉|粉)(?:已经)?(?:加好|加完|加入|倒好|倒完|放好|放入|放进去)(?:滤杯|了)?了?'),
+        ('surface_low', r'(?:水面|水位)(?:已经)?(?:降下来了|降下去|降下|回落|下降)(?:了)?'),
+        ('brew_finished', r'(?:最后一滴|咖啡|滴滤)(?:已经)?(?:滴完|滴完了|完成|结束)(?:了)?'),
+    )
+    for action, pattern in patterns:
+        if re.fullmatch(pattern, text):
+            return action, None
+    pouring = re.fullmatch(r'第([一二三四五12345])(?:轮|次)(?:注水|水)(?:已经)?(?:注完|倒完|完成|结束|停下|停水|停了)(?:了)?', text)
+    if pouring:
+        number = pouring.group(1)
+        return 'pour_ended', int(number) if number.isdigit() else '一二三四五'.index(number) + 1
+    # Bare "架好了/加好了/放好了" is the dripper only while that step is current.
+    # The same "加好了" later must not be read as placing the dripper.
+    if phase in ('acquire', 'dripper') and re.fullmatch(r'(?:架好|加好|放好|放稳)(?:了|啦)?', text):
+        return 'dripper_placed', None
+    # "充好/冲好" is only a rinse completion while wetting paper. Later phases
+    # use the same syllables for "the brew is ready".
+    if phase in ('paper', 'rinse') and re.fullmatch(r'(?:充好|冲好)(?:了|啦)?|充完(?:了|啦)?', text):
+        return 'paper_rinsed', None
+    return None
+
+
+def reliable_evidence(live, state):
+    facts = state.get('observation')
+    if not state.get('fresh') or not isinstance(facts, dict) or facts.get('visible') != 'clear':
+        return {}
+    rows = live.coach.history
+    if not rows:
+        return {}
+    current = rows[-1]
+    previous = rows[-2] if len(rows) > 1 else None
+    continuous = (previous is not None and previous.visible == 'clear'
+                  and not previous.discontinuity and not current.discontinuity
+                  and 0 < current.t - previous.t <= 5)
+    result = {}
+    for field in ('apparatus', 'flow', 'assembly', 'paper_wetness', 'paper_fit',
+                  'surface', 'finish', 'carafe_liquid', 'rinse_disposal'):
+        value = facts.get(field)
+        if value is None or value == 'unknown':
+            continue
+        score = current.confidence.get(field)
+        scored = type(score) in (int, float) and math.isfinite(score) and score >= .8
+        if scored or continuous and getattr(previous, field, None) == value:
+            result[field] = value
+    objects = facts.get('objects', {})
+    for field, value in objects.items():
+        if value in ('present', 'absent') and continuous and previous.objects.get(field) == value:
+            result.setdefault('objects', {})[field] = value
+    # The accepted current safety event must not be erased by weaker counters.
+    if facts.get('scene_issue') in ('overflow', 'tipped'):
+        result['scene_issue'] = facts['scene_issue']
+    if facts.get('flow') == 'yes':
+        result['flow'] = 'yes'
+    return result
+
+
+def next_instruction(coach):
+    phase = coach.phase.value
+    pending = coach.pending_actions
+    if getattr(coach, 'voice_preparation_pending', False):
+        if not coach.quality_confirmed:
+            return '咖啡粉已按你的确认记录，请确认滤纸已润湿并贴好，再开始注水。'
+        if not coach.disposal_confirmed:
+            return '咖啡粉已按你的确认记录，请确认润纸水已倒掉，再开始注水。'
+        return '咖啡粉已按你的确认记录，请确认滤杯已放回壶口，再开始注水。'
+    if phase in ('acquire', 'dripper'):
+        return '请把滤杯放稳在分享壶上，放好后告诉我“滤杯放好了”。'
+    if phase == 'paper':
+        return '接着放入滤纸并撑开，放好后告诉我“滤纸放好了”。'
+    if phase == 'rinse' or 'paper_checked' in pending:
+        return '润湿并贴好滤纸，倒掉润纸水，再放回滤杯；全部完成后告诉我“滤纸润湿贴好了，润纸水倒掉了，滤杯放回去了”。'
+    if phase == 'discard_rinse':
+        return '倒掉润纸水并把滤杯放回壶口，完成后告诉我。'
+    if phase == 'grounds':
+        return '接着加入本次配方的咖啡粉，整理平整后告诉我“咖啡粉加好了”。'
+    if phase == 'first_pour':
+        return '从粉床中心开始第一轮注水，停水后告诉我“第一轮注水完成了”。'
+    if phase == 'wait':
+        return '放下水壶，等屏幕上的闷蒸倒计时结束。'
+    if phase == 'intermediate_wait':
+        return '等水位回落后告诉我“水位降下来了”。'
+    if phase == 'next_pour':
+        return f'接着进行第{("一", "二", "三", "四", "五")[min(coach.pour_count, 4)]}轮注水，结束后告诉我。'
+    if phase == 'pouring':
+        return '请继续留意水位，停水后告诉我本轮注水完成。'
+    if phase in ('drawdown', 'confirm'):
+        return '等最后一滴落完，告诉我“最后一滴滴完了”。'
+    if phase == 'done':
+        return '可以移开滤杯，把咖啡倒入杯中品尝了。'
+    return '请告诉我你刚刚完成了哪一步。'

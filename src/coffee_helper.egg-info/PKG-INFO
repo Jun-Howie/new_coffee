@@ -1,0 +1,243 @@
+Metadata-Version: 2.4
+Name: coffee-helper
+Version: 2.1.4+demo.1
+Summary: Visual pour-over coffee assistant with Chinese speech and local recording
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi<1,>=0.115
+Requires-Dist: uvicorn[standard]<1,>=0.30
+Requires-Dist: httpx<1,>=0.27
+Requires-Dist: pillow>=10
+Requires-Dist: numpy>=2
+Requires-Dist: opencv-python-headless>=4.10
+Requires-Dist: python-multipart>=0.0.12
+Requires-Dist: python-dotenv>=1
+Requires-Dist: mcp==2.3.0
+Requires-Dist: websockets<18,>=15
+Requires-Dist: msgpack<2,>=1.1
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"
+Provides-Extra: download
+Requires-Dist: huggingface-hub>=0.34; extra == "download"
+
+# Coffee Helper 2.1.2-release
+
+## 模型版本与下载地址
+
+按下列固定修订下载，不要混用不同发布者的同名模型。所有权重均由部署者另外下载，本仓库不附带模型、音视频、账号或历史数据。
+
+| 模型 | 准确版本 / 修订 | 下载地址 |
+|---|---|---|
+| KnowLine | PelaAI **KnowLine-35B-A3B-Gen1**；BF16 权重，SGLang 加载为 FP8；`7c3189530a6d6bb5efc89b627add14adf9fa2a86` | [Hugging Face 固定版本](https://huggingface.co/PelaAI/KnowLine-35B-A3B-Gen1/tree/7c3189530a6d6bb5efc89b627add14adf9fa2a86) |
+| Qwen | **RadixArk/Qwen3.8-Flash-Next-NVFP4**，NVFP4 candidate 1.0；`7b719225242aacd3dbd3f9407468c2ee9a9d2594` | [Hugging Face 固定版本](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4/tree/7b719225242aacd3dbd3f9407468c2ee9a9d2594) · [ModelScope](https://modelscope.cn/models/RadixArk/Qwen3.8-Flash-Next-NVFP4) |
+| 中文语音 | **IndexTeam/IndexTTS-2.5**；`c39ce5ba981572cb187443877ff559dfb246ce63` | [Hugging Face 固定版本](https://huggingface.co/IndexTeam/IndexTTS-2.5/tree/c39ce5ba981572cb187443877ff559dfb246ce63) · [ModelScope](https://modelscope.cn/models/IndexTeam/IndexTTS-2.5) |
+| 器具定位 | **Ultralytics YOLO11n**，文件 `yolo11n.pt`；`bf49c0066dbcbb8aa233d993aa8c44b5862f635c` | [ModelScope](https://modelscope.cn/models/Ultralytics/YOLO11) · [固定版本直接下载](https://modelscope.cn/api/v1/models/Ultralytics/YOLO11/repo?Revision=bf49c0066dbcbb8aa233d993aa8c44b5862f635c&FilePath=yolo11n.pt) |
+
+IndexTTS 还需要以下配套模型。部署命令会一起下载到指定位置，不必自行猜测文件路径。
+
+| 配套模型 | 固定修订 | 下载地址 |
+|---|---|---|
+| facebook/w2v-bert-2.0 | `da985ba0987f70aaeb84a80f2851cfac8c697a7b` | [Hugging Face](https://huggingface.co/facebook/w2v-bert-2.0/tree/da985ba0987f70aaeb84a80f2851cfac8c697a7b) |
+| funasr/campplus（CAMPPlus 中文 16 kHz） | `e4b6ede7ce16997aff4ae69fbca1f0175e2afede` | [Hugging Face](https://huggingface.co/funasr/campplus/tree/e4b6ede7ce16997aff4ae69fbca1f0175e2afede) |
+| nvidia/bigvgan_v2_22khz_80band_256x | `633ff708ed5b74903e86ff1298cf4a98e921c513` | [Hugging Face](https://huggingface.co/nvidia/bigvgan_v2_22khz_80band_256x/tree/633ff708ed5b74903e86ff1298cf4a98e921c513) |
+
+语音编解码器 `codec.pth` 随 IndexTTS-2.5 主模型一并下载。
+
+YOLO11n 文件 SHA256：`0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1`。安装时会检查校验值，再导出 CPU 推理使用的 ONNX。
+
+## 部署要求
+
+- Linux、可用的 NVIDIA 驱动、Git、FFmpeg / ffprobe；Python 3.11 用于网页和语音，Python 3.12 用于 SGLang。
+- Qwen 的该 NVFP4 版本需要支持它的 Blackwell GPU；KnowLine 模型卡要求至少 48 GB 显存。原应用使用 4 张 96 GB RTX 6000D，按 TTS / KnowLine / Qwen 分配为 1 / 1 / 2 张。以下 GPU 编号只是这套分配示例，须按实际空闲设备调整。
+- 模型下载约 220 GB，另须为推理环境、转换缓存、临时文件和用户录制预留空间。GPU 与主机内存须满足所选推理运行时要求；模型服务也可以部署在不同机器上。
+- 客户端使用支持 WebCodecs、OPFS 和 MediaRecorder 的近期 Chrome；摄像头和本机保存需要 HTTPS，或通过 SSH 转发访问 `http://localhost`。
+- 自备一段清晰的参考人声音频供 IndexTTS 使用。仓库不提供预置音色素材；将下文的 `/absolute/path/to/voice.wav` 替换成自己的文件。
+
+## 1. 安装应用并下载模型
+
+以下命令均在仓库根目录执行。模型、第三方环境与生成数据已加入忽略规则。
+
+```bash
+git clone https://github.com/cb4ever/coffee-helper.git
+cd coffee-helper
+git checkout 2.1.2-release
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e '.[download]'
+cp .env.example .env
+
+# 下载全部固定模型；可分开执行 --component knowline / qwen / tts
+.venv/bin/python scripts/download_models.py --component all
+```
+
+YOLO 独立导出环境：
+
+```bash
+python3.11 -m venv .venv-roi
+.venv-roi/bin/python -m pip install 'ultralytics==8.3.230' 'onnx==1.19.1'
+.venv-roi/bin/python scripts/install_roi.py
+```
+
+## 2. 启动视觉模型服务
+
+安装模型运行环境：
+
+```bash
+python3.12 -m venv .venv-models
+.venv-models/bin/python -m pip install --upgrade pip
+.venv-models/bin/python -m pip install 'sglang==0.5.21' 'transformers==5.12.1' requests
+```
+
+在独立终端启动 KnowLine 后端，保持终端运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=1 .venv-models/bin/python -m sglang.launch_server \
+  --model-path models/knowline --served-model-name KnowLine-35B-A3B-Gen1 \
+  --tp 1 --quantization fp8 --mem-fraction-static 0.72 \
+  --mamba-radix-cache-strategy extra_buffer --enable-fp32-lm-head \
+  --host 127.0.0.1 --port 18128
+```
+
+后端就绪后，在另一个终端启动 KnowLine HTTP 服务：
+
+```bash
+.venv-models/bin/python services/knowline_gateway.py \
+  --model models/knowline --backend-url http://127.0.0.1:18128 --port 18131
+```
+
+再在独立终端启动 Qwen。这里按所列 RadixArk 权重及 SGLang 0.5.21 使用 NVFP4 配置：
+
+```bash
+CUDA_VISIBLE_DEVICES=2,3 .venv-models/bin/python -m sglang.launch_server \
+  --model-path models/qwen --served-model-name Qwen3.8-Flash-Next-NVFP4 \
+  --tp 2 --quantization modelopt_fp4 --fp4-gemm-backend flashinfer_cutlass \
+  --page-size 64 --mamba-radix-cache-strategy extra_buffer \
+  --chunked-prefill-size 4096 --max-running-requests 8 \
+  --context-length 32768 --mem-fraction-static 0.80 \
+  --reasoning-parser qwen3 --host 127.0.0.1 --port 23040
+```
+
+首次加载和内核编译可能耗时较长，先等各终端报告服务就绪。相关安装要求以 [SGLang 0.5.21](https://github.com/sgl-project/sglang/releases/tag/v0.5.21)、[KnowLine 官方推理说明](https://huggingface.co/PelaAI/KnowLine-35B-A3B-Gen1/blob/7c3189530a6d6bb5efc89b627add14adf9fa2a86/INFERENCE.md)及上表 Qwen 固定模型页为准。
+
+## 3. 启动中文语音服务
+
+IndexTTS 使用独立的 Python 3.11 环境，避免与视觉模型的 Torch / Transformers 依赖混用：
+
+```bash
+mkdir -p third_party
+git clone https://github.com/index-tts/index-tts.git third_party/index-tts
+git -C third_party/index-tts checkout d9e41aac89fd00b3d71497fddb287b7f24613712
+.venv/bin/python -m pip install uv
+.venv/bin/uv sync --directory third_party/index-tts --python 3.11
+.venv/bin/uv pip install --python third_party/index-tts/.venv/bin/python fastapi 'uvicorn[standard]'
+# 与该环境的 NumPy 2 保持二进制兼容
+.venv/bin/uv pip install --python third_party/index-tts/.venv/bin/python --no-deps 'opencv-python==4.12.0.88'
+
+CUDA_VISIBLE_DEVICES=0 third_party/index-tts/.venv/bin/python services/tts_server.py \
+  --model-dir models/indextts --reference-audio /absolute/path/to/voice.wav \
+  --voice default --port 50407
+```
+
+保持语音终端运行。若接入已有的 IndexTTS 2.5 服务，须提供 `/v1/models` 和 `/v1/audio/speech`，支持 `response_format=wav`、`stream=false`，返回单声道 PCM16 WAV；并把 `.env` 中的 `COFFEE_VOICE` 设置为该服务已注册的音色名。
+
+## 4. 检查服务、创建账号并启用网页
+
+```bash
+# 检查配置、三个服务及真实图像 / 语音请求；失败会返回非零退出码
+.venv/bin/python scripts/check_setup.py --probe
+
+# 自行设置用户名与密码，无默认账号；密码不会写入明文文件
+.venv/bin/python scripts/manage_users.py myuser
+
+# 缓存常用语音；必须在语音服务就绪后执行
+.venv/bin/python scripts/warm_speech.py
+
+# 前台运行网页服务，Ctrl+C 停止
+.venv/bin/python scripts/start_server.py
+```
+
+检查应全部通过后再打开网页。出现模型超时，先确认该模型已完成初始化，再重试检查；不要将“端口已打开”当作推理就绪。
+
+本机浏览器打开 [http://localhost:8766](http://localhost:8766)。网页运行在远端时，可在客户端建立 SSH 转发：
+
+```bash
+ssh -N -L 8766:127.0.0.1:8766 YOUR_USER@YOUR_SERVER
+```
+
+再访问相同的 localhost 地址。多人远程访问可使用自己的域名、可信 HTTPS 证书和支持 WebSocket 的反向代理，将其转发到 `127.0.0.1:8766`；模型端口保持内网访问。
+
+登录后选择摄像头或自己的本地视频，点击“启用 AI 助手”。本机录制默认开启，停止后可以回看、下载、删除或手动上传。更换网址或清理站点数据前，请先备份需要保留的本机录像。
+
+如果各服务地址不同，编辑 `.env` 中的 `COFFEE_KNOWLINE_URL`、`COFFEE_QWEN_URL`、`COFFEE_TTS_URL` 和对应模型名。`COFFEE_ROOT` 指向运行数据目录，`COFFEE_ROI_MODEL` 指向已导出的 ONNX；相对路径以本仓库根目录为准。
+
+## 可选：本地中文语音问答（默认关闭）
+
+`services/asr_server.py` 是独立的本地语音转文字服务，不依赖 OpenAI SDK、产品或云端 API；仅采用兼容的 HTTP 请求格式。语音问答为自托管、按轮次发送的可选功能，`COFFEE_ASR_URL` 默认为空（关闭），`COFFEE_ASR_MODEL=coffee-asr`。尚未接入小可（Xiaoke）；本说明不代表真实语音联调或用户验收已经通过。
+
+以下是部署者未来可选执行的安装命令，本次开发未安装或下载任何内容。使用独立环境，不改变应用或 TTS 的依赖；faster-whisper 未锁定版本，部署时应按 [faster-whisper 官方项目安装与模型说明](https://github.com/SYSTRAN/faster-whisper#installation)选择并记录兼容版本。其 PyAV 编解码依赖自带 FFmpeg 库，ASR 无需另装 FFmpeg 命令行工具；这不改变应用其他功能的 FFmpeg 要求。
+
+```bash
+python3.11 -m venv .venv-asr
+.venv-asr/bin/python -m pip install faster-whisper fastapi uvicorn python-multipart
+# 先由部署者离线准备完整的 faster-whisper / CTranslate2 模型目录。
+# 必须含 model.bin、config.json、tokenizer.json、preprocessor_config.json，
+# 以及该模型所需的其他文件；不能填模型仓库名称，服务不会自动下载。
+.venv-asr/bin/python services/asr_server.py \
+  --model-dir /absolute/path/to/local/faster-whisper-model --port 50408
+```
+
+服务固定监听 `127.0.0.1`，使用本地模型，以单进程运行。默认使用 CPU / int8。兼容的 NVIDIA 环境可在设置 `CUDA_VISIBLE_DEVICES` 后使用 `--device cuda`，按 int8_float16 推理。启动后用一段普通话音频预热并检查转写，再将 `.env` 中的 `COFFEE_ASR_URL` 指向该实例的 `/v1/audio/transcriptions`，启动或重启网页服务。ASR 端口仅供应用内部调用。
+
+咖啡领域热词默认关闭；可在启动时通过 `--hotwords` 显式启用。首尾空白会被移除，连续空白合并为一个空格；规范化后最多 200 个字符，超限启动报错。空字符串或纯空白不会向模型传递热词参数，保持原有转写默认行为。热词仅作为识别提示，不保证识别准确率。
+
+```bash
+.venv-asr/bin/python services/asr_server.py \
+  --model-dir /absolute/path/to/local/faster-whisper-model --port 50408 \
+  --hotwords '咖啡豆 埃塞俄比亚 肯尼亚 注水 闷蒸 手冲 产区 滤杯 滤纸 分享壶'
+```
+
+接口：`POST /v1/audio/transcriptions`，使用 multipart 字段 `file`（浏览器 WAV / WebM / Ogg / MP4 音频文件，附相应 MIME 类型）、`language=zh`、`model=coffee-asr`；返回 `{"text":"中文转写"}`。使用 python-multipart 官方解析器的内存回调，不使用可落盘的上传文件对象。只接收非空且不超过 2 MiB 的音频，整个请求不超过 2 MiB + 16 KiB。WAV 必须使用 `audio/wav`，满足下文严格协议，在解码前校验，不使用编码尾部容差；标为旧容器 MIME 的 RIFF 输入会被拒绝。旧容器保留原有处理和最多 12.25 秒的解码界限，为 12 秒采集预留 250 毫秒编码尾部容差，超限不会进入 Whisper 推理。结果最多 500 字符。并发请求返回 429；非法内容、超限或无法解码的音频返回 4xx。音频和转写仅在内存处理，不写临时音频、不记录请求内容；大小和时长限制不等同于推理超时保证。
+
+已配置语音时，登录后只需点击“启用 AI 助手”；浏览器取得麦克风授权后默认聆听，不需要每轮点开始或发送。检测到停顿即提交，每段最长 12 秒，同一时间只处理一轮。语音回答自身（包括解码、分段间隔和播完后 320ms 尾音）暂停收话，不可被用户语音打断。冲煮提醒支持下述有条件的语音打断。静音、切到后台、停止助手或断线时释放麦克风并丢弃未完成轮次。未静音的有效会话回到前台或恢复连接后可继续聆听；拒绝麦克风授权不影响画面指导。
+
+浏览器通过 AudioWorklet 采集并转换为 16 kHz 单声道 PCM16 WAV，以原始请求体发送到 `POST /api/live/{identifier}/voice`。已认证的 `GET /api/voice/config` 返回 `{"enabled":false,"max_seconds":12,"input_format":"wav"}`，其中 `enabled` 随 `COFFEE_ASR_URL` 配置变化；原字段保留，新增格式字段用于能力发现。仅启用配置开放 `Permissions-Policy` 的同源麦克风权限，浏览器仍须取得用户同意。
+
+WAV 请求使用无参数的 `Content-Type: audio/wav`。严格采用 44 字节小端 RIFF/WAVE 头：`RIFF` 长度为文件长度减 8，`fmt ` 长度为 16，PCM 格式码 1、声道 1、采样率 16000、字节率 32000、块对齐 2、位深 16；紧随其后的 `data` 长度必须等于文件长度减 44。数据必须非空、按完整两字节帧对齐，帧数最多 192000，即 `0 < 时长 <= 12 秒`；不接受额外块、尾随字节、截断、长度不符或只伪造 MIME 的内容。应用总请求音频限制仍为 512 KiB；畸形 WAV 在调用上游前返回 400，超出总大小返回 413，不支持的 MIME 或 MIME 参数返回 415。原有无参数 `audio/webm`、`audio/ogg`、`audio/mp4` POST 保持兼容。有效 WAV 原样以 multipart 文件 `question.wav`、类型 `audio/wav` 传给 CPU ASR。
+
+浏览器检测到约 480 毫秒的停顿后提交录音。Qwen 根据转写和当前冲煮状态生成简短回答。浏览器请求 `Accept: application/x-ndjson` 时，可独立理解的描述性首句合成后即开始播放，后续解释沿同一音轨接上。涉及能否注水、剩余时间或附带限制的操作建议完整播报。原有 JSON 调用方式继续返回整段音频。
+
+问答语音优先：从检测到用户起声，到录音、思考及回答全部播完，所有提醒（包括计时器）都等待，不取消问答；提醒文字和计时显示立即更新。待播提醒最多保留 3 项，回答结束后只播放仍未过期且符合当前冲煮状态的提醒。冲煮状态变化仍可使旧回答失效。已开始的提醒即使超过原待播期限，仍允许用户打断。
+
+仅浏览器确认支持并开启麦克风回声消除时，才允许在教练提醒播报中提问。检测到持续声音后，先短暂淡出该提醒，等尾音消退再确认用户是否仍在说话；确认成功才停止提醒、接收问题。最多保留最近 2 秒的候选录音，连接间隔不足约 350 毫秒的较轻音节，从最早候选前约 100 毫秒开始保留问题开头；总录音仍不超过 12 秒。若提醒此时自然结束，会继续保留起声、完成确认，后续提醒仍等待；只有回声时不发送问题，确认超时后恢复待播队列。静音、后台、停止、替换或状态失效会清空未确认录音。语音提问失败、回答结束或麦克风重新开启后，提醒先等待 240 毫秒的安静观察；观察期间听到用户说话时，提醒继续排队。
+
+每段提醒最多探测两次，失败后间隔 1.5 秒重试。失败时恢复同一段提醒，但静音期间的内容（最多约 1 秒）不补播。未确认开启回声消除时，需等播报结束后提问。较短、较轻的问题可能无法打断；持续噪声和残余回声的实际效果仍需在真实设备上验证。
+
+询问“我这里是分享壶和滤杯吗”时，咖啡师逐件核对当前画面。两件都看清时可以一起确认，只看清滤杯时会说明分享壶还看不清。当前步骤和器具状态都支持放滤纸时，再提示下一步。识别器具的问句会结合语境纠正同音词，明确的颜色和产区问题保留原意。
+
+尚未收到回答分段时，若服务器明确提示“冲煮状态已变化，请重新提问”，且首次发送不足 8 秒，会用同一录音自动重试一次，显示“正在按最新冲煮进度回答”。两次请求共用原有约 60 秒等待上限，期间提醒仍等待。再次过期会提示重新提问并恢复聆听，保留已有回答字幕；其他错误、断线或取消不自动重试。
+
+探测仅淡出教练提醒，不静音回答或麦克风。开启“保存音视频数据”后，录像保存原画面和助手声音（包含提醒淡出效果）。“同时录入麦克风”默认勾选，开录前可取消。获得浏览器授权后，应用将麦克风开启期间的声音混入同一条录像音轨。静音、切到后台、断线或停止时暂停录入麦克风。下载备份以及手动上传的录像都会包含已录入的声音。问答转写和本地视频原音不会写入录像。
+
+问答默认只读冲煮状态。唯一例外是在当前加咖啡粉步骤明确报告“我加入咖啡粉了”等已完成操作，由服务端确认后推进到首次注水，不确认注水、不启动或跳过计时器。
+
+在“加入咖啡粉”步骤，可以用自己的话报告完成，例如“刚把磨好的粉全倒进滤纸里了”。屏幕保留语音识别原文，助手结合当前步骤理解你的意思。明确报告完成后，服务端记录这一步，咖啡师再播报接下来的操作。提问、打算加粉或只倒了一部分时，流程留在当前步骤。意思不清楚时，咖啡师会请你描述刚做了什么。此时也可以问粉量、研磨或产区等问题，咖啡知识答复会单独核对，操作进度由服务端回执确认。
+
+每轮发送随机 UUID `X-Coffee-Turn-Id` 和起声时绑定的 `X-Coffee-Input-Phase`（含提醒打断）；状态抖动重试保留原值。服务端已应用加粉操作时，JSON 或 NDJSON 的唯一音频段携带 `action={type:'grounds_added',id:<本轮 UUID>,from:'grounds',to:'first_pour'}`，正常 context 为 `phase=first_pour,pours=0,timer_deadline=null`。浏览器只对这条严格匹配的回执最多暂存音频与字幕 3 秒，等常规服务端状态同步到目标后再播；不主动写入冲煮状态。若阶段已继续推进、等待超时、会话更换、静音或断线则丢弃；无 action 的回答仍使用原有过期校验。
+
+本地未发布前端验证（2026-11-19）：本次仅修改 `static/voice-qa.js`、`static/app.js`（均位于 `src/coffee_helper/`）、`tests/test_voice_qa.mjs` 及本 README。执行 `node tests/test_voice_qa.mjs`、`node tests/test_voice_capture.mjs`、`node tests/test_startup_audio.mjs` 均通过；对上述两个 JS 源文件和问答测试执行 `node --check` 均通过。覆盖 JSON/NDJSON 两种到达顺序、回执字段拒绝、等待清理、重试及提醒打断起声绑定、重复状态不重复播放、原有播放与过期行为。使用模拟 HTTP、状态及音频节点；当前目录无 Git 元数据，未调用远程服务或 GPU、未部署，真实浏览器与后端联调及主代理架构审查待完成。
+
+现场试听时，可在一条冲煮提示播放中直接问咖啡师问题，检查提示是否让位、问题开头是否清晰，以及现场回声是否造成误触发。
+
+本地未发布验证记录（2026-11-18）：针对本目录 `services/asr_server.py` 与 `tests/test_asr_adapter.py` 执行 `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_asr_adapter.py`，16 项通过（1 项既有 TestClient 依赖弃用警告）。使用内存假引擎与模拟解码器覆盖协议、大小/时长、500 字上限及并发控制；未安装依赖、下载模型或调用远程服务。当前目录无 Git 元数据，当前环境缺少 PyAV，未执行真实媒体解码和模型推理；这些测试不替代用户验证。
+
+本地未发布后端验证记录（2026-11-19）：本目录当前源码新增 WAV 输入能力；仅修改 `src/coffee_helper/voice.py`、`src/coffee_helper/server.py`、`services/asr_server.py`、`tests/test_voice.py`、`tests/test_asr_adapter.py` 和本 README。执行 `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_voice.py tests/test_asr_adapter.py`，126 项通过；同命令省略测试路径执行 Python 全套，134 项通过，均有 1 项既有 TestClient 依赖弃用警告。覆盖最短完整帧、12 秒边界、WAV 头字段/长度/截断/帧对齐/超时长拒绝、RIFF 冒用旧 MIME 拒绝、旧格式及推理选项兼容、配置与权限。使用内存 HTTP 传输、假引擎与模拟解码器，未安装、下载、调用远程或真实模型/GPU、部署，也未验证真实 PyAV 解码和浏览器免手动运行。本目录无 Git 元数据，无法提供提交标识；前端整合及架构审查由主代理完成。
+
+## 可选：安装后检查
+
+```bash
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest -q
+node --test tests/*.mjs
+```
+
+这些检查不需要下载模型；录制上传检查需要 ffmpeg / ffprobe，并且只在临时目录生成测试素材。应用显示版本为 **2.1.2-release**；Python 包元数据使用符合 PEP 440 的 **2.1.2+release**。

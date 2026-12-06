@@ -1,0 +1,29 @@
+{
+  "libavVersion": "6.10.9.0",
+  "commit": "c80e885c3461f7bb7ea565c9631b34243ae0dbf1",
+  "emscripten": "6.0.5",
+  "sourceArchives": {
+    "emfiberthreads-1.3.tar.gz": "0fe933d7742de3b3213608e0fb087a1ae0d060604d5835f7c9cdfcee0fc8cbcb",
+    "ffmpeg-9.0.tar.xz": "7f607a00dd0d28a729d5a4811205812eef01cf6ef6155025febb6f36a9062d52",
+    "lame-3.100.tar.gz": "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e",
+    "opus-1.6.1.tar.gz": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
+  },
+  "config": [
+    "avcodec",
+    "codec-libopus",
+    "encoder-libmp3lame",
+    "decoder-mp3",
+    "codec-aac",
+    "parser-opus",
+    "parser-mpegaudio",
+    "parser-aac"
+  ],
+  "sha256": {
+    "LICENSE-libav.md": "afb8d248e345d343a45f74a5666f850d1920fb5a0006621a5a45e570687933bf",
+    "LICENSES.txt": "e8cb057332f08cda8a18bd7770e88d37779c58bb62c37e4b5c4696a462b66766",
+    "codec-worker.js": "aaf1a986be81b807f52715585f6c4d8ad6e0db7597ce0029d34f240561ae87ab",
+    "libav-6.10.9.0-xiaoke.mjs": "1567d5b1977ff36b6782d057b322e50e152efd1df370ef553537acea408bd4c5",
+    "libav-6.10.9.0-xiaoke.wasm.mjs": "e046bcdf3606b379cb00ffa5976f339389bdbf77ede4895d2482c54a5985b7d2",
+    "libav-6.10.9.0-xiaoke.wasm.wasm": "437559ad6bc8e0f04bd3ad7dff5d26672f330d1f40d2589b03c54d424d656020"
+  }
+}

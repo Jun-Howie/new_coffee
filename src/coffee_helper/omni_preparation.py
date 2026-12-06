@@ -1,0 +1,111 @@
+"""Bind elliptical preparation reports to instructions actually heard this cup."""
+import re
+import time
+
+from . import spoken_confirmation
+
+
+def scope(live, connection):
+    return (connection, live.epoch, live.coach.phase.value, live.coach.phase_since,
+            getattr(live, 'bean_selection_revision', 0))
+
+
+
+def same_scope(left, right):
+    return left[0] is right[0] and left[1:] == right[1:]
+
+
+def instruction_action(text, phase):
+    if not isinstance(text, str) or re.search(
+            r'不要|先别|还没|尚未|不能|别放|如果|假如|咖啡粉|润湿|注水|倒掉', text):
+        return None
+    dripper = bool(re.search(
+        r'(?:把|请).{0,12}滤杯.{0,12}(?:放稳|放好|架|放到).{0,8}分享壶', text))
+    paper = bool(re.search(r'(?:放入|放进|撑开).{0,8}滤纸|滤纸.{0,8}(?:放进|撑开)', text))
+    # A quoted completion prompt may repeat its one object. Distinct requested
+    # actions cannot establish a unique referent for an elliptical reply.
+    if dripper and paper:
+        return None
+    if phase in ('acquire', 'dripper') and dripper:
+        return 'dripper_placed'
+    if phase == 'paper' and paper and not re.search(
+            r'(?:再|然后|并且|还要).{0,8}(?:放|架|摆|加|倒)|(?:把|将)滤杯', text):
+        return 'paper_placed'
+    return None
+
+
+def observe(live, event, connection):
+    kind = event.get('type')
+    unit = event.get('utterance_id')
+    pending = getattr(live, '_omni_prep_units', {})
+    if kind == 'response.utterance':
+        text = event.get('text', '')
+        action = instruction_action(text, live.coach.phase.value)
+        if action is None:
+            if isinstance(text, str) and re.search(r'滤纸|滤杯|分享壶', text):
+                live._omni_prep_offer = None
+                live._omni_prep_units = {}
+            return
+        if isinstance(unit, str):
+            pending[unit] = {'scope': scope(live, connection), 'action': action,
+                'response': event.get('response_id'),
+                'sequence': getattr(live, '_omni_user_sequence', 0)}
+            while len(pending) > 32:
+                pending.pop(next(iter(pending)))
+            live._omni_prep_units = pending
+    elif kind == 'playback.completed':
+        row = pending.pop(unit, None)
+        if row and same_scope(row['scope'], scope(live, connection)):
+            live._omni_prep_offer = dict(row, heard_at=time.monotonic())
+    elif kind == 'playback.clear':
+        ids = event.get('response_ids')
+        if not isinstance(ids, list):
+            ids = [event['response_id']] if event.get('response_id') else None
+        live._omni_prep_units = {k: r for k, r in pending.items()
+                                if ids is not None and r['response'] not in ids}
+        offered = getattr(live, '_omni_prep_offer', None)
+        if offered and (ids is None or offered['response'] in ids):
+            live._omni_prep_offer = None
+
+
+
+def preserve_after_change(live, connection, previous_revision, accepted):
+    """A bean-only correction keeps an already heard same-phase action referent."""
+    offered = getattr(live, '_omni_prep_offer', None)
+    live._omni_prep_offer = None
+    live._omni_prep_units = {}
+    current = scope(live, connection)
+    if (accepted and offered and same_scope(offered['scope'], (*current[:4], previous_revision))
+            and offered['sequence'] == getattr(live, '_omni_user_sequence', 0) - 1
+            and 0 <= time.monotonic() - offered['heard_at'] <= 90):
+        live._omni_prep_offer = dict(offered, scope=current,
+                                   sequence=getattr(live, '_omni_user_sequence', 0))
+
+
+def report(live, text, connection):
+    """Consume the offer for every new input, including questions and negatives."""
+    offered = getattr(live, '_omni_prep_offer', None)
+    live._omni_prep_offer = None
+    text = re.sub(r'[，,、\s]+(?:你)?(?:帮我)?(?:看一下|看看|确认一下)(?:呢|吧)?[。！!]*$', '', text)
+    text = re.sub(r'^(滤纸|滤杯)也', r'\1', text)
+    phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
+    explicit = spoken_confirmation.report(text, phase)
+    if explicit:
+        return explicit
+    if phase == 'discard_rinse' and spoken_confirmation.discard_dripper_returned(text):
+        return 'dripper_returned', None
+    if (offered and same_scope(offered['scope'], scope(live, connection))
+            and offered['sequence'] == getattr(live, '_omni_user_sequence', 0) - 1
+            and 0 <= time.monotonic() - offered['heard_at'] <= 90):
+        if offered.get('clarification') and re.fullmatch(r'(?:是的|对的|是|对|放好了)[。！!]*', text):
+            return offered['action'], None
+        if (offered['action'] == 'paper_placed'
+                and re.fullmatch(r'绿植(?:也)?放好了[。！!]*', text)):
+            log = getattr(live, 'log_voice_session', None)
+            if callable(log):
+                log('omni_contextual_report', transcript=text,
+                    interpreted_action='paper_placed', reason='heard_paper_request_homophone')
+            return 'paper_placed', None
+        if re.fullmatch(r'(?:我)?(?:已经)?(?:放好了|摆好了|架好了)[。！!]*', text):
+            return offered['action'], None
+    return None

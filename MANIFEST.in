@@ -1,0 +1,7 @@
+include README.md pyproject.toml .env.example model-sources.json
+recursive-include src *.py *.js *.css *.html *.json *.jpg *.png *.glb *.mjs *.wasm *.txt *.md
+recursive-include src/coffee_helper/static/stage-webgpu *
+recursive-include scripts *.py *.mjs
+recursive-include services *.py
+recursive-include tests *.py *.mjs
+global-exclude *.pyc

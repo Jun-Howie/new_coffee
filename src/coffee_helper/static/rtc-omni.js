@@ -1,0 +1,461 @@
+/** Native Lizi Omni transport behind the authenticated Coffee Helper relay. */
+const LEGACY_PROTOCOL = 'rt-261021-b573f6970e5d';
+
+function pcm(values) {
+  const bytes = new Uint8Array(values.length * 2);
+  const view = new DataView(bytes.buffer);
+  values.forEach((value, index) => view.setInt16(index * 2,
+    Math.max(-32768, Math.min(32767, Math.round(value * 32768))), true));
+  let text = '';
+  for (let offset = 0; offset < bytes.length; offset += 8192)
+    text += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  return btoa(text);
+}
+
+export function decodePCM(value) {
+  const bytes = Uint8Array.from(atob(value), char => char.charCodeAt(0));
+  if (bytes.length % 2) throw Error('Invalid PCM16 payload');
+  const view = new DataView(bytes.buffer);
+  const samples = new Float32Array(bytes.length / 2);
+  for (let index = 0; index < samples.length; index++)
+    samples[index] = view.getInt16(index * 2, true) / 32768;
+  return samples;
+}
+
+export class OmniClient {
+  constructor(options) {
+    this.options = options;
+    this.listeners = new Map();
+    this.units = new Map();
+    this.pendingAcks = new Map();
+    this.generation = 0;
+    this.connected = false;
+    this.closed = false;
+    this.captureQueue = [];
+    this.retiredResponses = new Set();
+    this.captionScope = null;
+    this.captionParts = [];
+    this.lastVideoSentAt = null;
+  }
+  on(name, listener) {
+    const values = this.listeners.get(name) || new Set();
+    values.add(listener); this.listeners.set(name, values);
+    return () => values.delete(listener);
+  }
+  emit(name, value) {
+    for (const listener of this.listeners.get(name) || []) listener(value);
+  }
+  send(value) {
+    if (!this.socket || this.socket.readyState !== 1 || this.closed) return;
+    this.socket.send(JSON.stringify(value));
+  }
+  fail(error) {
+    if (this.closed) return;
+    this.rejectConnect?.(error);
+    this.emit('error', {message: error.message, recoverable: false});
+    void this.disconnect();
+  }
+  async connect({audio, video = false}) {
+    const abort = new AbortController();
+    this.tokenAbort = abort;
+    let tokenTask, audioTask, videoTask;
+    try {
+      tokenTask = this.options.tokenProvider({signal: abort.signal});
+      this.track = audio;
+      this.context = new AudioContext({latencyHint: 'interactive'});
+      audioTask = this.openAudio(audio);
+      videoTask = video ? this.openVideo(video) : null;
+      const secret = (await Promise.all([tokenTask, audioTask, videoTask]))[0];
+      if (this.closed) throw Error('Connection cancelled');
+      const url = new URL(this.options.endpoint, location.href);
+      url.pathname = url.pathname.replace(/\/$/, '') + '/omni';
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.searchParams.set('token', secret);
+      const ready = new Promise((resolve, reject) => {
+        this.resolveConnect = resolve; this.rejectConnect = reject;
+      });
+      this.socket = new WebSocket(url);
+      this.socket.onmessage = ({data}) => {
+        try {
+          if (typeof data !== 'string' || data.length > 4 * 1024 * 1024) throw Error('Invalid Omni message');
+          this.handle(JSON.parse(data));
+        } catch (error) { this.fail(error); }
+      };
+      this.socket.onerror = () => this.fail(Error('Omni connection failed'));
+      this.socket.onclose = event => {
+        this.rejectConnect?.(Error('Omni connection closed'));
+        if (!this.closed) {
+          this.emit('closed', {code: event.code, reason: event.reason});
+          void this.disconnect();
+        }
+      };
+      this.timeout = setTimeout(() => this.fail(Error('Omni readiness timeout')), 120000);
+      this.ackTimer = setInterval(() => this.flushAcks(), 20);
+      return await ready;
+    } catch (error) {
+      const drained = Promise.allSettled([tokenTask, audioTask, videoTask].filter(Boolean));
+      await this.disconnect();
+      await drained;
+      throw error;
+    }
+  }
+  async openAudio(audio) {
+    await this.context.resume();
+    await this.context.audioWorklet.addModule(new URL('./omni-audio-worklet.js', import.meta.url));
+    if (this.closed) throw Error('Connection cancelled');
+    this.node = new AudioWorkletNode(this.context, 'duplex-audio', {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+    });
+    this.source = this.context.createMediaStreamSource(new MediaStream([audio]));
+    this.source.connect(this.node);
+    this.node.port.postMessage({type: 'outputMuted', muted: !!this.outputMuted});
+    this.node.connect(this.context.destination);
+    this.mix = this.context.createMediaStreamDestination(); this.node.connect(this.mix);
+    this.emit('lipsyncTrack', {track: this.mix.stream.getAudioTracks()[0]});
+    this.node.port.onmessage = ({data}) => this.worklet(data);
+  }
+  async openVideo(video) {
+    if (video.readyState === 'ended') throw Error('摄像头连接已结束，请重新开始体验');
+    this.videoTrack = video;
+    this.video = document.createElement('video');
+    this.video.muted = true; this.video.playsInline = true;
+    this.video.srcObject = new MediaStream([video]);
+    await this.video.play();
+    if (this.closed) throw Error('Connection cancelled');
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 512; this.canvas.height = 288;
+    await this.preencodeBootstrap();
+  }
+  async previewReady() {
+    const video = this.video;
+    const ready = () => video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2;
+    if (ready() || this.closed) return ready();
+    await new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        video.removeEventListener?.('loadeddata', finish);
+        video.removeEventListener?.('resize', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 300);
+      video.addEventListener?.('loadeddata', finish);
+      video.addEventListener?.('resize', finish);
+    });
+    return !this.closed && ready();
+  }
+  async encodeJpeg() {
+    const context = this.canvas.getContext('2d');
+    const scale = Math.min(512 / this.video.videoWidth, 288 / this.video.videoHeight);
+    const width = this.video.videoWidth * scale, height = this.video.videoHeight * scale;
+    context.fillStyle = 'black'; context.fillRect(0, 0, 512, 288);
+    context.drawImage(this.video, (512 - width) / 2, (288 - height) / 2, width, height);
+    let blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .55));
+    if (blob && blob.size > 48 * 1024)
+      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .35));
+    if (blob && blob.size > 48 * 1024)
+      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .25));
+    if (!blob || blob.size > 192 * 1024) throw Error('摄像头画面编码失败，请重新开始体验');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 8192)
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    return btoa(binary);
+  }
+  async preencodeBootstrap() {
+    if (this.closed || !this.video || !this.canvas || !await this.previewReady()) return;
+    try {
+      const jpeg = await this.encodeJpeg();
+      if (!this.closed) this.bootstrapJpeg = jpeg;
+    } catch (_) { /* session.updated falls back to captureVideo */ }
+  }
+  worklet(message) {
+    if (this.closed) return;
+    if (message.type === 'started') {
+      this.origin = performance.now(); this.active = true;
+      if (this.video) {
+        this.videoTimer = setInterval(() => {void this.captureVideo();}, 1000);
+        void this.captureVideo();
+      }
+    } else if (message.type === 'capture') {
+      const lead = this.origin + (message.start_sample + message.mic.byteLength / 4) / 16 - performance.now();
+      if (lead > 200 || this.captureQueue.length >= 25) return this.fail(Error('Audio capture backlog'));
+      this.captureQueue.push(message);
+      if (!this.captureTimer) this.flushCapture();
+      for (const ack of message.acks) {
+        const unit = this.units.get(ack.id);
+        if (!unit) continue;
+        const queue = this.pendingAcks.get(ack.id) || [];
+        queue.push(ack); this.pendingAcks.set(ack.id, queue);
+      }
+    } else if (message.type === 'playback.hold') {
+      this.playbackHeld = message.held;
+      const unit = this.units.get(message.id);
+      if (unit?.started) this.emit('playbackHold', {...this.playbackEvent(unit), held: message.held});
+    } else if (message.type === 'playback.interrupt') {
+      const unit = this.units.get(message.id);
+      if (!unit?.started || message.epoch !== this.epoch || unit.response_id !== message.response_id) {
+        this.node?.port.postMessage({type: 'resume'}); return;
+      }
+      if (this.pendingInterrupt) return;
+      this.pendingInterrupt = {epoch: this.epoch, response_id: unit.response_id, utterance_id: message.id};
+      this.interruptDeadline = performance.now() + 4500;
+      this.send({type: 'coffee.playback.interrupt', epoch: this.epoch,
+        response_id: unit.response_id, utterance_id: message.id});
+      this.interruptTimer = setTimeout(() => this.releaseInterrupt(), 1800);
+    } else if (message.type === 'error') this.fail(Error(message.message));
+  }
+  async captureVideo(bootstrap = false) {
+    if (this.closed || !this.video || this.frameBusy || (!bootstrap && !this.active)) return;
+    if (bootstrap && this.bootstrapSent) return;
+    if (this.videoTrack.readyState === 'ended') {
+      this.fail(Error('摄像头连接已结束，请重新开始体验')); return;
+    }
+    // Assistant audio already queued on this socket outranks another camera frame.
+    // Still send one 512×288 frame at least every 2.5s so vision proof cannot go stale.
+    if (!bootstrap && this.units.size > 0 && this.lastVideoSentAt != null &&
+        performance.now() - this.lastVideoSentAt < 2500) return;
+    if (bootstrap && this.bootstrapJpeg) {
+      if (!this.socket || this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3) {
+        this.retryBootstrap();
+        return;
+      }
+      this.send({type: 'input_video_frame.append', capture_us: 0, jpeg: this.bootstrapJpeg});
+      this.bootstrapSent = true;
+      this.lastVideoSentAt = performance.now();
+      return;
+    }
+    if (!this.video.videoWidth || !this.video.videoHeight || this.video.readyState < 2) {
+      if (bootstrap) this.retryBootstrap();
+      return;
+    }
+    // A few scheduled 20ms packets are normal. Backlog suppresses video, but a
+    // continuously active microphone must not starve all frames after bootstrap.
+    if (!this.socket || this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3) {
+      if (bootstrap) this.retryBootstrap();
+      return;
+    }
+    this.frameBusy = true;
+    const capture = bootstrap ? 0 : Math.max(1, Math.floor((performance.now() - this.origin) * 1000));
+    try {
+      const jpeg = await this.encodeJpeg();
+      if (this.closed || (!bootstrap && !this.active)) return;
+      if (this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3 ||
+          (!bootstrap && performance.now() - this.origin - capture / 1000 > 500)) {
+        if (bootstrap) this.retryBootstrap();
+        return;
+      }
+      this.send({type: 'input_video_frame.append', capture_us: capture, jpeg});
+      this.lastVideoSentAt = performance.now();
+      if (bootstrap) this.bootstrapSent = true;
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.frameBusy = false;
+    }
+  }
+  retryBootstrap() {
+    if (this.closed || this.bootstrapSent || this.bootstrapTimer) return;
+    this.bootstrapRetries = (this.bootstrapRetries || 0) + 1;
+    if (this.bootstrapRetries > 50) {
+      this.fail(Error('无法取得摄像头首帧，请检查镜头权限后重试')); return;
+    }
+    this.bootstrapTimer = setTimeout(() => {
+      this.bootstrapTimer = null;
+      void this.captureVideo(true);
+    }, 100);
+  }
+  flushCapture() {
+    this.captureTimer = null;
+    while (this.captureQueue.length && !this.closed) {
+      const frame = this.captureQueue[0];
+      const wait = this.origin + (frame.start_sample + frame.mic.byteLength / 4) / 16 - performance.now();
+      if (wait > 0) {
+        this.captureTimer = setTimeout(() => this.flushCapture(), Math.ceil(wait)); return;
+      }
+      this.captureQueue.shift();
+      if (this.socket?.bufferedAmount > 256000) return this.fail(Error('Audio upload backlog'));
+      const microphone = new Float32Array(frame.mic);
+      if (this.inputMuted) microphone.fill(0);
+      this.send({type: 'input_audio_buffer.append', start_sample: frame.start_sample,
+        audio: pcm(microphone), playback_reference: pcm(new Float32Array(frame.reference))});
+    }
+  }
+  playbackEvent(unit) {
+    return {playbackId: unit.utterance_id, utteranceId: unit.utterance_id,
+      generation: unit.generation, positionMs: (unit.played || 0) / unit.rate * 1000};
+  }
+  flushAcks() {
+    if (this.closed || !this.context) return;
+    const stamp = this.context.getOutputTimestamp?.();
+    const heard = stamp?.contextTime > 0 ? stamp.contextTime
+      : this.context.currentTime - (this.context.baseLatency || .02) - (this.context.outputLatency || .02);
+    for (const [id, queue] of this.pendingAcks) {
+      const unit = this.units.get(id);
+      if (!unit) {this.pendingAcks.delete(id); continue;}
+      let ack;
+      while (queue.length && queue[0].context_end <= heard) ack = queue.shift();
+      if (!ack || ack.played_samples <= (unit.played || 0)) continue;
+      unit.played = ack.played_samples;
+      if (!unit.started) {
+        unit.started = true;
+        this.emit('audioStart', {});
+        this.emit('playbackStarted', this.playbackEvent(unit));
+      }
+      this.send({type: 'playback.ack', epoch: this.epoch, utterance_id: id, played_samples: unit.played});
+      this.emit('playbackProgress', this.playbackEvent(unit));
+      if (!queue.length) this.pendingAcks.delete(id);
+    }
+  }
+  clear(responses) {
+    if (this.pendingInterrupt && (!responses || responses.includes(this.pendingInterrupt.response_id))) {
+      clearTimeout(this.interruptTimer); this.pendingInterrupt = null;
+    }
+    this.node?.port.postMessage({type: 'clear', response_ids: responses});
+    for (const [id, unit] of this.units) {
+      if (responses && !responses.includes(unit.response_id)) continue;
+      if (unit.started) this.emit('playbackEnded', {...this.playbackEvent(unit), reason: 'interrupted'});
+      this.units.delete(id); this.pendingAcks.delete(id);
+    }
+    if (!this.units.size) this.emit('audioEnd', {});
+  }
+  releaseInterrupt() {
+    clearTimeout(this.interruptTimer); this.pendingInterrupt = null;
+    this.node?.port.postMessage({type: 'resume'});
+  }
+  resetCaption() {
+    this.captionScope = null;
+    this.captionParts = [];
+  }
+  provisionalCaption(event) {
+    const current = event.record?.current;
+    if (current?.rejected !== false || typeof current.text !== 'string' || !current.text) return;
+    const identity = event.source_identity;
+    const epoch = identity?.epoch ?? event.epoch ?? this.epoch;
+    const scope = `${epoch}:${identity?.input_revision}`;
+    if (this.captionScope !== scope) {
+      this.captionScope = scope;
+      this.captionParts = [];
+    }
+    const start = current.start_sample, end = current.end_sample;
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      const part = {start, end, text: current.text};
+      let placed = false;
+      const next = [];
+      for (const prev of this.captionParts) {
+        if (Number.isInteger(prev.start) && Number.isInteger(prev.end) && start <= prev.start && end >= prev.end) {
+          if (!placed) { next.push(part); placed = true; }
+        } else next.push(prev);
+      }
+      if (!placed) next.push(part);
+      this.captionParts = next;
+    } else this.captionParts = [{text: current.text}];
+    const text = this.captionParts.map(part => part.text).join('').slice(0, 300);
+    if (text) this.emit('userCaption', {text, provisional: true});
+  }
+  handle(event) {
+    if (this.closed) return;
+    this.emit('omniEvent', event);
+    if (event.type === 'coffee.playback.interrupt.result') {
+      const pending = this.pendingInterrupt;
+      if (!pending || ['epoch','response_id','utterance_id'].some(key => event[key] !== pending[key])) return;
+      if (event.accepted) {
+        this.retiredResponses.add(`${pending.epoch}:${pending.response_id}`);
+        this.clear([pending.response_id]);
+      } else if (event.reason === 'awaiting_native_input' || event.reason === 'awaiting_native_clear') {
+        // Native input/target evidence is being resolved by the relay. Keep a
+        // reversible pause, bounded from the original request (not each update).
+        clearTimeout(this.interruptTimer);
+        const remaining = this.interruptDeadline - performance.now();
+        if (remaining <= 0) this.releaseInterrupt();
+        else this.interruptTimer = setTimeout(() => this.releaseInterrupt(), remaining);
+      } else this.releaseInterrupt();
+    } else if (event.type === 'session.created') this.epoch = event.epoch;
+    else if (event.type === 'session.updated') {
+      if (this.video && !this.bootstrapSent) void this.captureVideo(true);
+    } else if (event.type === 'session.ready') {
+      this.epoch = event.epoch ?? this.epoch;
+      this.connected = true; clearTimeout(this.timeout);
+      this.node.port.postMessage({type: 'start'});
+      this.emit('mediaState', {state: 'ready'});
+      this.resolveConnect?.({protocolId: LEGACY_PROTOCOL});
+    } else if (event.type === 'response.utterance') {
+      if (event.epoch != null && event.epoch !== this.epoch) return;
+      if (this.retiredResponses.has(`${event.epoch ?? this.epoch}:${event.response_id}`)) return;
+      if (this.units.size >= 64) throw Error('Omni playback queue limit');
+      this.units.set(event.utterance_id, {...event, generation: this.generation, played: 0});
+      this.emit('chat', [{id: event.utterance_id, role: 'assistant', content: event.text}]);
+    } else if (event.type === 'response.audio.delta') {
+      const unit = this.units.get(event.utterance_id);
+      if (!unit || event.epoch !== this.epoch || event.response_id !== unit.response_id) return;
+      unit.rate = event.sampling_rate;
+      const samples = decodePCM(event.audio);
+      this.node.port.postMessage({type: 'audio', id: event.utterance_id, response_id: event.response_id, epoch: event.epoch,
+        offset: event.sample_offset, rate: event.sampling_rate, samples: samples.buffer}, [samples.buffer]);
+    } else if (event.type === 'response.audio.done') {
+      if (!this.units.has(event.utterance_id) || (event.epoch != null && event.epoch !== this.epoch)) return;
+      this.node.port.postMessage({type: 'done', id: event.utterance_id});
+    } else if (event.type === 'playback.completed') {
+      const unit = this.units.get(event.utterance_id);
+      if (unit) {
+        this.emit('playbackEnded', {...this.playbackEvent(unit), reason: 'completed'});
+        this.units.delete(event.utterance_id); this.pendingAcks.delete(event.utterance_id);
+        if (!this.units.size) this.emit('audioEnd', {});
+      }
+    } else if (event.type === 'playback.clear') {
+      if (event.epoch != null && event.epoch < this.epoch) return;
+      this.resetCaption();
+      const changedEpoch = event.epoch != null && event.epoch !== this.epoch;
+      if (changedEpoch) this.retiredResponses.clear();
+      else for (const id of event.response_ids || (event.response_id ? [event.response_id]
+        : [...this.units.values()].map(unit => unit.response_id))) this.retiredResponses.add(`${this.epoch}:${id}`);
+      this.epoch = event.epoch ?? this.epoch;
+      this.clear(changedEpoch ? null : event.response_ids || (event.response_id ? [event.response_id] : null));
+      this.generation++;
+    } else if (event.type === 'input_audio_transcription.finalized') {
+      this.provisionalCaption(event);
+    } else if (event.type === 'input_audio_transcription.committed') {
+      this.resetCaption();
+      const text = event.text || event.transcript || event.record?.current?.text;
+      if (typeof text === 'string') this.emit('chat', [{id: event.item_id || event.turn_id || event.utterance_id || event.id, role: 'user', content: text}]);
+    } else if (event.type === 'chat.state') {
+      const status = event.input === 'speaking' ? '正在倾听'
+        : event.output === 'preparing' || event.output === 'tool' ? '思考中'
+        : event.output === 'speaking' || event.output === 'queued' ? '动作中' : '待机';
+      this.emit('status', {aiStatus: status, input: event.input, output: event.output});
+    } else if (event.type === 'error') this.fail(Error(event.message || 'Omni error'));
+  }
+  getPlaybackSnapshot() {
+    return {playback: [...this.units.values()].some(unit => unit.started),
+      output: {suspended: this.context?.state === 'suspended', blocked: false}};
+  }
+  setInputMuted(muted) {
+    this.inputMuted = muted;
+    this.node?.port.postMessage({type: 'inputMuted', muted: !!muted});
+  }
+  setOutputMuted(muted) {
+    this.outputMuted = muted;
+    this.node?.port.postMessage({type: 'outputMuted', muted: !!muted});
+  }
+  sendRawMessage() {throw Error('Native Omni speech is generated by its conversation model');}
+  sendPlatformText() {throw Error('Native Omni context is owned by the server relay');}
+  async disconnect() {
+    if (this.closed) return;
+    this.closed = true; this.connected = false;
+    this.tokenAbort?.abort(); this.tokenAbort = null;
+    this.bootstrapJpeg = null;
+    this.lastVideoSentAt = null;
+    this.rejectConnect?.(Error('Omni connection closed')); this.rejectConnect = null;
+    clearTimeout(this.timeout); clearTimeout(this.captureTimer); clearInterval(this.ackTimer);
+    clearTimeout(this.interruptTimer);
+    clearTimeout(this.bootstrapTimer); clearInterval(this.videoTimer);
+    this.bootstrapTimer = this.videoTimer = null;
+    this.video?.pause();
+    if (this.video) this.video.srcObject = null;
+    this.clear(null); this.captureQueue = [];
+    this.node?.port.postMessage({type: 'stop'});
+    this.socket?.close(); this.source?.disconnect(); this.node?.disconnect();
+    if (this.context && this.context.state !== 'closed') await this.context.close();
+  }
+}
+
+export const createRealtimeClient = options => new OmniClient(options);
