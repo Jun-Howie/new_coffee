@@ -87,6 +87,7 @@ def report(live, text, connection):
     offered = getattr(live, '_omni_prep_offer', None)
     live._omni_prep_offer = None
     text = re.sub(r'[，,、\s]+(?:你)?(?:帮我)?(?:看一下|看看|确认一下)(?:呢|吧)?[。！!]*$', '', text)
+    text = re.sub(r'[，,、\s]+(?:已经|现在)[。！!]*$', '', text)
     text = re.sub(r'^(滤纸|滤杯)也', r'\1', text)
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
     # Bare "放好了/摆好了/架好了" during setup is only the action just heard.

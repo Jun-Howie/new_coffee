@@ -48,10 +48,14 @@ _FOLLOWUP_TAIL = re.compile(
     r'(?:然后|现在|下一步|接下来)呢'
     r'|(?:你)?教我下一步(?:该)?怎么做'
     r'|(?:下一步|接下来)(?:该)?怎么(?:做|弄|操作)'
+    r'|(?:直接)?(?:告诉我|说说|讲讲)?(?:现在|下一步|接下来)(?:该|要)?(?:干什么|做什么|干啥|做啥)'
+    r'|(?:小熊)?[，,、\s]*继续往下'
     r')'
-    r'(?:吧|呀|呢)?'
+    r'(?:吧|呀|呢|啊)?'
     r'[？?。！!]*$'
 )
+_INVERTED_TAIL = re.compile(r'[，,、\s]+(?:已经|现在)[。！!]*$')
+_COFFEE_WORDS = re.compile(r'滤纸|滤杯|分享壶|壶|水|咖啡|粉|豆|滴|闷蒸|注水|润湿|冲湿|倒|放|加|架|冲|润|注|好|完')
 
 
 def _strip_address(text):
@@ -81,12 +85,22 @@ def report(text, phase=None):
     # "我已经倒掉滤纸水了，现在呢？" and "架好滤杯了，你教我下一步怎么做吧" are
     # completed reports plus a prompt, not questions.
     for _ in range(4):
-        updated = _FOLLOWUP_TAIL.sub('', text).strip()
+        updated = _INVERTED_TAIL.sub('', _FOLLOWUP_TAIL.sub('', text)).strip()
         if updated == text:
             break
         text = updated
     if not text:
         return None
+    # A short non-brew interjection before the report ("哇，要死不活的！我已经倒完了")
+    # must not poison the completed sentence that follows it.
+    sentences = [part for part in re.split(r'(?<=[！!。])', text) if part.strip()]
+    if len(sentences) > 1 and phase is not None:
+        head, last = sentences[:-1], sentences[-1]
+        if all(len(part.strip()) <= 12 and not _COFFEE_WORDS.search(part)
+               and not re.search(r'[?？]', part) for part in head):
+            hit = report(last, phase)
+            if hit:
+                return hit
     if re.search(r'[?？]', text):
         # A finished report may follow a bare visual check ("你看到没有？我已经冲湿了。").
         # An uncertain step question ("贴好了吗？") does not unlock the words after it.
@@ -123,7 +137,7 @@ def report(text, phase=None):
                 return 'prep_ready', None
     completed = bool(re.search(r'已经|(?:了|啦|完|好)[。！!]*$', text))
     text = re.sub(r'[\s，,。！!；;]', '', text)
-    text = re.sub(r'^(?:(?:好的|好|嗯|对|是的|行|我现在|现在|我|都已经|已经|都|也)+)', '', text)
+    text = re.sub(r'^(?:(?:好的|好|嗯|喂|哎|对|是的|行|我现在|现在|我|都已经|已经|都|也)+)', '', text)
     if re.fullmatch(r'(?:把)?(?:加入好|加好|倒好|放好)咖啡粉(?:了|啦)?', text):
         return 'grounds_added', None
     if completed and re.fullmatch(r'(?:把)?(?:加入|倒入|放入)(?:了)?咖啡粉(?:了|啦)?', text):
@@ -161,6 +175,21 @@ def report(text, phase=None):
     # use the same syllables for "the brew is ready".
     if phase in ('paper', 'rinse') and re.fullmatch(r'(?:充好|冲好)(?:了|啦)?|充完(?:了|啦)?', text):
         return 'paper_rinsed', None
+    if phase in ('dripper', 'paper', 'rinse', 'discard_rinse') and re.fullmatch(
+            r'(?:把)?(?:滤纸)?(?:已经)?(?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了)?(?:滤纸)?(?:并|并且|而且|又|也)(?:把)?'
+            r'(?:(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水|水)(?:已经)?倒(?:掉|完|干净)'
+            r'|倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水|水))(?:了|啦)?', text):
+        return 'prep_ready', None
+    if phase in ('paper', 'rinse') and re.fullmatch(
+            r'(?:把)?(?:滤纸)?(?:已经)?(?:重拾|充实|冲石)(?:好了|好啦|完了|完啦|了|啦|好|完)', text):
+        return 'paper_rinsed', None
+    if phase == 'discard_rinse' and re.fullmatch(r'(?:把水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?', text):
+        return 'rinse_prepared', None
+    generic = {'acquire': 'dripper_placed', 'dripper': 'dripper_placed', 'paper': 'paper_placed',
+               'rinse': 'paper_rinsed', 'discard_rinse': 'rinse_prepared', 'grounds': 'grounds_added'}
+    if phase in generic and re.fullmatch(
+            r'(?:这一步|这步|本次的这个)?(?:已经)?(?:做完|做好|弄好|完成)(?:这一步|这步)?(?:了|啦)?', text):
+        return generic[phase], None
     return None
 
 
@@ -214,6 +243,8 @@ def next_instruction(coach):
     if phase == 'rinse' or 'paper_checked' in pending:
         return '润湿并贴好滤纸，倒掉润纸水，再放回滤杯；全部完成后告诉我“滤纸润湿贴好了，润纸水倒掉了，滤杯放回去了”。'
     if phase == 'discard_rinse':
+        if getattr(coach, 'disposal_confirmed', False) and not getattr(coach, 'dripper_returned', False):
+            return '润纸水已倒掉，把滤杯放回分享壶口后告诉我。'
         return '倒掉润纸水并把滤杯放回壶口，完成后告诉我。'
     if phase == 'grounds':
         return '接着加入本次配方的咖啡粉，整理平整后告诉我“咖啡粉加好了”。'

@@ -395,12 +395,12 @@ def test_serve_forwards_lip_sync_and_drops_retired_visemes(monkeypatch):
 
 def test_l1_thresholds_confirm_window_and_strict_discard_order():
     definition = workflow_definition(3, 20)
-    assert definition['confirm_ms'] == 2000
+    assert definition['confirm_ms'] == 1000
     assert definition['observations']['grounds_present']['min_confidence'] == .85
-    assert definition['observations']['paper_seated']['min_confidence'] == .72
-    assert definition['observations']['rinsing']['min_confidence'] == .70
-    assert definition['observations']['paper_wet']['min_confidence'] == .72
-    assert definition['observations']['rinse_discarded']['min_confidence'] == .65
+    assert definition['observations']['paper_seated']['min_confidence'] == .65
+    assert definition['observations']['rinsing']['min_confidence'] == .52
+    assert definition['observations']['paper_wet']['min_confidence'] == .58
+    assert definition['observations']['rinse_discarded']['min_confidence'] == .55
     assert definition['bindings']['discard']['complete'] == {'seen': 'rinse_discarded'}
     assert definition['bindings']['grounds']['ready'] == {'done': 'discard'}
     assert definition['bindings']['grounds']['enter'] == {'all': [

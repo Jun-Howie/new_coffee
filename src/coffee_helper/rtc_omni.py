@@ -112,8 +112,8 @@ CONFIRM_PHASES = {
     'dripper_placed': ('acquire', 'dripper'),
     'paper_placed': ('paper',),
     'paper_rinsed': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
-    'prep_ready': ('rinse', 'discard_rinse', 'first_pour'),
-    'rinse_discarded': ('discard_rinse', 'first_pour'),
+    'prep_ready': ('dripper', 'paper', 'rinse', 'discard_rinse', 'first_pour'),
+    'rinse_discarded': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
     'dripper_returned': ('discard_rinse', 'first_pour'),
     'rinse_prepared': ('discard_rinse', 'first_pour'),
     'grounds_added': ('grounds', 'rinse', 'discard_rinse'),
@@ -2219,6 +2219,9 @@ class GuidanceGate:
             self.inputs.pop(old, None)
             self.checked.pop(old, None)
         self.inputs[key] = (required, self.phase(live))
+        if current_input.get('key') == key and current_input.get('confirmed_action'):
+            # The fast path already advanced this step from the user's own report.
+            self.checked[key] = self.phase(live)
 
     def note_tool(self, live, event):
         key = source_key(event)

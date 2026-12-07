@@ -32,28 +32,28 @@ OBSERVATIONS = {
         'yes': 'An opened conical paper filter visibly lines the inside of the dripper.',
         'no': 'Bare empty dripper with no paper filter inside, or paper still folded outside.',
         'unknown': 'Not visible or uncertain.',
-        'min_confidence': .72,
+        'min_confidence': .65,
     },
     'rinsing': {
         'question': 'Is the kettle spout positioned over the EMPTY paper filter for rinsing, not over coffee grounds?',
         'yes': 'A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.',
         'no': 'Kettle is away/resting, or pouring onto coffee grounds.',
         'unknown': 'Not visible or uncertain.',
-        'min_confidence': .70,
+        'min_confidence': .52,
     },
     'paper_wet': {
         'question': 'Is the empty paper filter visibly wet, with no coffee grounds yet?',
         'yes': 'The empty paper filter looks visibly darkened, wet, and clinging to the dripper wall with NO coffee grounds.',
         'no': 'Dry stiff paper or coffee grounds inside.',
         'unknown': 'Not visible or uncertain.',
-        'min_confidence': .72,
+        'min_confidence': .58,
     },
     'rinse_discarded': {
         'question': 'Has rinse water left the receiving jug, either by being poured out now or because the jug is already empty and the dripper is seated back on top?',
         'yes': 'Rinse water is actively being poured OUT of the receiving vessel, or the receiving jug or carafe is already empty of standing rinse water with the dripper seated back on top.',
         'no': 'Standing rinse water is still visible inside the jug, or water is being poured from a kettle INTO the dripper.',
         'unknown': 'The jug, rinse water, or dripper is not clear enough to tell.',
-        'min_confidence': .65,
+        'min_confidence': .55,
     },
     'grounds_present': {
         'question': 'At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?',
@@ -119,7 +119,7 @@ def workflow_definition(rounds=3, bloom_seconds=20):
 
     add('setup', '先把分享壶放稳，再把滤杯稳稳架在壶口。', seen('dripper_seated'), enter=seen('dripper_seated'))
     add('paper', '把滤纸撑开放进滤杯，贴住杯壁。', seen('paper_seated'), ready=done('setup'), enter=seen('paper_seated'))
-    add('rinse', '用细水流润湿空滤纸四周，贴合后停水。', {'not': seen('rinsing')}, ready=done('paper'), enter=both(done('paper'), seen('rinsing'), seen('paper_wet'), {'not': done('grounds')}))
+    add('rinse', '用细水流润湿空滤纸四周，贴合后停水。', {'any': [{'not': seen('rinsing')}, seen('rinse_discarded')]}, ready=done('paper'), enter=both(done('paper'), {'any': [seen('rinsing'), seen('paper_wet'), seen('rinse_discarded')]}, {'not': done('grounds')}))
     add('discard', '倒掉分享壶里的润纸水，再把滤杯放回去。', seen('rinse_discarded'),
         ready=done('rinse'), enter=both(done('rinse'), seen('rinse_discarded')))
     add('grounds', '把称好的咖啡粉加入滤纸，轻轻整平。', seen('grounds_present'),
@@ -146,7 +146,7 @@ def workflow_definition(rounds=3, bloom_seconds=20):
     return {'format': 'mm-omni/pipecat-workflow/1', 'id': WORKFLOW_ID, 'version': '2',
         'title': '小熊咖啡实时视觉引导', 'flow': {'initial_node': 'setup', 'nodes': nodes},
         'bindings': bindings, 'observations': {key: dict(value) if isinstance(value, dict) else value for key, value in OBSERVATIONS.items()},
-        'provider': {'kind': 'resident'}, 'interval_ms': 1000, 'confirm_ms': 2000,
+        'provider': {'kind': 'resident'}, 'interval_ms': 1000, 'confirm_ms': 1000,
         'timeout_seconds': 900, 'finish_when': both(done(f'pour_{rounds}'), finish)}
 
 

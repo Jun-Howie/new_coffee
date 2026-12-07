@@ -399,3 +399,66 @@ def test_repeated_paper_report_keeps_visual_fact_provenance():
     assert confirm(coach,'paper_rinsed')
     assert coach.observed_steps['rinse']=='observed'
     assert coach.observed_steps['paper_quality']=='visual'
+
+
+@pytest.mark.parametrize('text', [
+    '我已经倒完了，接下来干什么？',
+    '我已经倒完了，现在。',
+    '喂，我倒完了。',
+    '哇，要死不活的！我已经倒完了，接下来干什么？',
+    '我已经做完这一步了，下一步干什么？',
+])
+def test_live_discard_rinse_reports_advance_to_grounds(text):
+    action = report(text, 'discard_rinse')
+    assert action == ('rinse_prepared', None)
+    coach = Coach()
+    coach.phase = Phase.DISCARD
+    coach.quality_confirmed = True
+    assert coach.confirm_spoken(action[0], turn_id='live')
+    assert coach.phase is Phase.GROUNDS
+
+
+def test_live_rinse_homophone_and_generic_completion():
+    assert report('我已经重拾了。', 'rinse') == ('paper_rinsed', None)
+    assert report('我已经做完这一步了，下一步干什么？', 'rinse') == ('paper_rinsed', None)
+    assert report('我已经做完这一步了，下一步干什么？', 'paper') == ('paper_placed', None)
+    coach = Coach()
+    coach.phase = Phase.RINSE
+    assert coach.confirm_spoken('paper_rinsed', turn_id='h')
+    assert coach.phase is Phase.DISCARD
+
+
+@pytest.mark.parametrize('phase,start', [('paper', Phase.PAPER), ('rinse', Phase.RINSE)])
+@pytest.mark.parametrize('text,action', [
+    ('我已经倒掉滤纸水了，直接告诉我下一步干什么吧。', 'rinse_discarded'),
+    ('我已经润湿滤纸并倒掉滤纸水了，直接告诉我下一步干什么。', 'prep_ready'),
+])
+def test_early_disposal_report_catches_up_to_grounds_not_beyond(phase, start, text, action):
+    parsed = report(text, phase)
+    assert parsed == (action, None)
+    coach = Coach()
+    coach.phase = start
+    coach.pending_actions.add('paper_checked')
+    assert coach.confirm_spoken(parsed[0], turn_id='catchup')
+    assert coach.phase is Phase.GROUNDS
+    assert coach.pour_count == 0 and not coach.powder_added
+
+
+@pytest.mark.parametrize('text', [
+    '我还没倒完', '你看看我放好了吗？', '滤杯里的水要到哪里？', '我已经加咖啡粉了吗？',
+])
+def test_live_negative_and_question_guards_stay_rejected(text):
+    for phase in ('paper', 'rinse', 'discard_rinse', 'grounds'):
+        assert report(text, phase) is None
+
+
+def test_elliptical_report_with_inverted_already_uses_heard_offer():
+    import time
+    from types import SimpleNamespace
+    from coffee_helper import omni_preparation
+    coach = SimpleNamespace(phase=Phase.DRIPPER, phase_since=1.0)
+    live = SimpleNamespace(epoch=1, coach=coach, bean_selection_revision=0, _omni_user_sequence=2)
+    marker = object()
+    live._omni_prep_offer = {'scope': omni_preparation.scope(live, marker), 'action': 'dripper_placed',
+                             'sequence': 1, 'heard_at': time.monotonic()}
+    assert omni_preparation.report(live, '我放好了，已经。', marker) == ('dripper_placed', None)

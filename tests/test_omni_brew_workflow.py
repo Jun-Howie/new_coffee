@@ -339,10 +339,10 @@ def test_pending_preparation_report_blocks_old_run_phase_publication():
 
 def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     definition = workflow_definition(3, 20)
-    assert definition['confirm_ms'] == 2000
+    assert definition['confirm_ms'] == 1000
     observation = definition['observations']['rinse_discarded']
     assert set(observation) == {'question', 'yes', 'no', 'unknown', 'min_confidence'}
-    assert observation['min_confidence'] == .65
+    assert observation['min_confidence'] == .55
     assert 'poured OUT' in observation['yes'] and 'empty of standing rinse water' in observation['yes']
     assert 'dripper seated back on top' in observation['yes']
     assert 'Standing rinse water is still visible' in observation['no']
@@ -354,18 +354,23 @@ def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     assert 'empty cone without coffee grounds' in grounds['no']
     assert grounds['unknown'] == 'The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.'
     paper = definition['observations']['paper_seated']
-    assert paper['min_confidence'] == .72
+    assert paper['min_confidence'] == .65
     assert paper['yes'] == 'An opened conical paper filter visibly lines the inside of the dripper.'
     assert paper['no'] == 'Bare empty dripper with no paper filter inside, or paper still folded outside.'
     rinsing = definition['observations']['rinsing']
-    assert rinsing['min_confidence'] == .70
+    assert rinsing['min_confidence'] == .52
     assert rinsing['yes'] == 'A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.'
     assert rinsing['no'] == 'Kettle is away/resting, or pouring onto coffee grounds.'
     wet = definition['observations']['paper_wet']
-    assert wet['min_confidence'] == .72
+    assert wet['min_confidence'] == .58
     assert 'NO coffee grounds' in wet['yes']
     assert wet['no'] == 'Dry stiff paper or coffee grounds inside.'
     bindings = definition['bindings']
+    assert bindings['rinse']['enter'] == {'all': [
+        {'done': 'paper'},
+        {'any': [{'seen': 'rinsing'}, {'seen': 'paper_wet'}, {'seen': 'rinse_discarded'}]},
+        {'not': {'done': 'grounds'}}]}
+    assert {'seen': 'rinse_discarded'} in bindings['rinse']['complete']['any']
     assert bindings['discard']['complete'] == {'seen': 'rinse_discarded'}
     assert {'seen': 'grounds_present'} not in bindings['discard']['complete'].get('any', [])
     assert bindings['grounds']['complete'] == {'seen': 'grounds_present'}

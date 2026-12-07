@@ -787,8 +787,8 @@ class Coach:
             'dripper_placed': (Phase.ACQUIRE, Phase.DRIPPER),
             'paper_placed': (Phase.PAPER,),
             'paper_rinsed': (Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
-            'prep_ready': (Phase.RINSE, Phase.DISCARD, Phase.FIRST),
-            'rinse_discarded': (Phase.DISCARD, Phase.FIRST),
+            'prep_ready': (Phase.DRIPPER, Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
+            'rinse_discarded': (Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
             'dripper_returned': (Phase.DISCARD, Phase.FIRST),
             'rinse_prepared': (Phase.DISCARD, Phase.FIRST),
             'grounds_added': (Phase.GROUNDS, Phase.RINSE, Phase.DISCARD),
@@ -844,7 +844,7 @@ class Coach:
             self.rinse_guidance.wet(self.clock)
             self.rinse_guidance.moved(self.clock)
             self.pending_actions.discard('paper_checked')
-            for key in ('rinse', 'paper_quality', 'rinse_discarded', 'assembly'):
+            for key in ('dripper', 'paper', 'rinse', 'paper_quality', 'rinse_discarded', 'assembly'):
                 if self.observed_steps.get(key) not in ('observed', 'visual'):
                     self.observed_steps[key] = 'user_confirmed'
             if self.phase != Phase.FIRST:
@@ -867,6 +867,17 @@ class Coach:
             if self.phase != Phase.FIRST:
                 self.transition(Phase.DISCARD, 'user_confirmed_rinse')
         elif action in ('rinse_discarded', 'dripper_returned', 'rinse_prepared'):
+            if action == 'rinse_discarded' and self.phase in (Phase.PAPER, Phase.RINSE):
+                # Early catch-up: pouring out rinse water implies the earlier preparation steps.
+                for key in ('paper', 'rinse', 'paper_quality', 'assembly'):
+                    if self.observed_steps.get(key) not in ('observed', 'visual'):
+                        self.observed_steps[key] = 'user_confirmed'
+                self.rinsed = self.rinse_water_seen = self.quality_confirmed = True
+                self.dripper_returned = True
+                self.rinse_active = False
+                self.rinse_stopped_at = self.clock
+                self.rinse_guidance.wet(self.clock)
+                self.pending_actions.discard('paper_checked')
             if action in ('rinse_discarded', 'rinse_prepared'):
                 self.disposal_confirmed = True
                 self.rinse_guidance.required = True
