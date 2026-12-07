@@ -60,7 +60,7 @@ OBSERVATIONS = {
         'yes': 'Clearly visible dark-brown granular coffee grounds or a wet coffee bed filling the bottom of the paper filter.',
         'no': 'The paper filter is empty (white or translucent wet paper), or only shows shadows, paper creases, dark dripper walls, rinse water, or an empty cone without coffee grounds.',
         'unknown': 'The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.',
-        'min_confidence': .85,
+        'min_confidence': .80,
     },
     'pouring': {
         'question': 'At the latest end of the clip, is water being dispensed onto the grounds inside the dripper? The kettle body may be outside the frame; inspect the spout and changes on the grounds.',
@@ -73,7 +73,7 @@ OBSERVATIONS = {
         'yes': 'The bed is visible with little or no free water above it.',
         'no': 'A deep standing pool remains above the coffee bed.',
         'unknown': 'The coffee bed or water surface cannot be seen clearly.',
-        'min_confidence': .7,
+        'min_confidence': .58,
     },
     'coffee_visible': {
         'question': 'What is inside the receiving jug or cup?',

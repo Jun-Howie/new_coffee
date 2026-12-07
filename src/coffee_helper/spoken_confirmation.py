@@ -63,7 +63,7 @@ def _strip_address(text):
     text = text.strip()
     for _ in range(4):
         updated = re.sub(
-            r'^(?:(?:你好|您好|嗨|哈喽)[，,、:\s]*)?(?:' + _VOCATIVE + r')[，,、:\s]*',
+            r'^(?:(?:OK|ok|Ok|好的|好了|好|啊|嗯|喂|哎|你好|您好|嗨|哈喽)[，,、:!！\s]*)*(?:' + _VOCATIVE + r')[，,、:\s]*',
             '', text, count=1).strip()
         updated = re.sub(
             r'[，,、\s]*(?:' + _VOCATIVE + r')[。！!]*$',
@@ -96,7 +96,7 @@ def report(text, phase=None):
     sentences = [part for part in re.split(r'(?<=[！!。])', text) if part.strip()]
     if len(sentences) > 1 and phase is not None:
         head, last = sentences[:-1], sentences[-1]
-        if all(len(part.strip()) <= 12 and not _COFFEE_WORDS.search(part)
+        if all(len(part.strip()) <= 22 and not _COFFEE_WORDS.search(part)
                and not re.search(r'[?？]', part) for part in head):
             hit = report(last, phase)
             if hit:
@@ -137,7 +137,9 @@ def report(text, phase=None):
                 return 'prep_ready', None
     completed = bool(re.search(r'已经|(?:了|啦|完|好)[。！!]*$', text))
     text = re.sub(r'[\s，,。！!；;]', '', text)
-    text = re.sub(r'^(?:(?:好的|好|嗯|喂|哎|对|是的|行|我现在|现在|我|都已经|已经|都|也)+)', '', text)
+    text = re.sub(
+        r'^(?:(?:好了|好的|好|嗯|喂|哎|对|是的|行|我现在|现在|我们|我|都已经|已经|都|也|OK|ok|Ok|啊|其实)+)',
+        '', text)
     if re.fullmatch(r'(?:把)?(?:加入好|加好|倒好|放好)咖啡粉(?:了|啦)?', text):
         return 'grounds_added', None
     if completed and re.fullmatch(r'(?:把)?(?:加入|倒入|放入)(?:了)?咖啡粉(?:了|啦)?', text):
@@ -160,9 +162,9 @@ def report(text, phase=None):
         if re.fullmatch(pattern, text):
             return action, None
     verb_first = re.fullmatch(
-        r'(?:注完|住完|倒完)第([一二三四五12345])(?:轮|次)(?:水|注水)?(?:了|啦)?', text)
+        r'(?:注完|住完|倒完|做完|做做完)第([一二三四五12345])(?:轮|次)(?:水|注水|做水)?(?:了|啦)?', text)
     pouring = verb_first or re.fullmatch(
-        r'第([一二三四五12345])(?:轮|次)(?:注水|水)(?:已经)?(?:注完|住完|倒完|完成|结束|停下|停水|停了|完了|完)(?:了|啦)?',
+        r'第([一二三四五12345])(?:轮|次)(?:注水|做水|水)(?:已经)?(?:注完|住完|倒完|做完|完成|结束|停下|停水|停了|完了|完)(?:了|啦)?',
         text)
     if pouring:
         number = pouring.group(1)
@@ -181,7 +183,15 @@ def report(text, phase=None):
             r'|倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水|水))(?:了|啦)?', text):
         return 'prep_ready', None
     if phase in ('paper', 'rinse') and re.fullmatch(
-            r'(?:把)?(?:滤纸)?(?:已经)?(?:重拾|充实|冲石)(?:好了|好啦|完了|完啦|了|啦|好|完)', text):
+            r'(?:把)?(?:(?:放好|放入|放进)(?:了|啦)?滤纸(?:并|并且|而且|也|又)(?:已经)?(?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了|啦)?'
+            r'|滤纸(?:已经)?(?:放好|放入|放进)(?:了|啦)?(?:并|并且|而且|也|又)(?:已经)?(?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了|啦)?)',
+            text):
+        return 'paper_rinsed', None
+    if phase in ('paper', 'rinse') and re.fullmatch(
+            r'(?:把)?(?:(?:滤纸)?(?:已经)?(?:重拾|充实|冲石)(?:好了|好啦|完了|完啦|了|啦|好|完)'
+            r'|滤纸(?:已经)?认识(?:好了|好啦|完了|完啦|了|啦|好|完)?'
+            r'|认识(?:了|啦)?滤纸(?:了|啦)?)',
+            text):
         return 'paper_rinsed', None
     if phase == 'discard_rinse' and re.fullmatch(r'(?:把水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?', text):
         return 'rinse_prepared', None

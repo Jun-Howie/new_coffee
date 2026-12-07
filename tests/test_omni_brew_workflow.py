@@ -348,7 +348,7 @@ def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     assert 'Standing rinse water is still visible' in observation['no']
     assert 'kettle INTO the dripper' in observation['no']
     grounds = definition['observations']['grounds_present']
-    assert grounds['min_confidence'] == .85
+    assert grounds['min_confidence'] == .80
     assert grounds['question'] == 'At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?'
     assert grounds['yes'] == 'Clearly visible dark-brown granular coffee grounds or a wet coffee bed filling the bottom of the paper filter.'
     assert 'empty cone without coffee grounds' in grounds['no']

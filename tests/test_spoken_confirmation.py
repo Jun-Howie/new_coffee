@@ -452,6 +452,29 @@ def test_live_negative_and_question_guards_stay_rejected(text):
         assert report(text, phase) is None
 
 
+@pytest.mark.parametrize('text,phase,expected', [
+    ('OK，好，小熊，我们已经放好咖啡粉了，接下来干什么？', 'grounds', ('grounds_added', None)),
+    ('啊，小熊，我们已经放好咖啡粉了，接下来干什么？', 'grounds', ('grounds_added', None)),
+    ('我们放好咖啡粉了，接下来干什么？', 'grounds', ('grounds_added', None)),
+    ('我已经放好滤纸并润湿了。', 'paper', ('paper_rinsed', None)),
+    ('因为你是会的嘛，所以你跑的会比较快。啊，我已经认识滤纸了。', 'rinse', ('paper_rinsed', None)),
+    ('好了，我们第二轮做水结束了，小熊。', 'next_pour', ('pour_ended', 2)),
+    ('嗯，其实是能识别到的。小熊，我们其实做做完第二轮水了，接下来要做什么？', 'next_pour', ('pour_ended', 2)),
+])
+def test_asr_shells_homophones_and_chat_prefix(text, phase, expected):
+    assert report(text, phase) == expected
+
+
+@pytest.mark.parametrize('text,phase', [
+    ('我们还没放好咖啡粉', 'grounds'),
+    ('我们还要第三轮吗？', 'next_pour'),
+    ('认识滤纸吗？', 'rinse'),
+    ('我已经认识滤纸了', None),
+])
+def test_asr_shell_negatives_stay_rejected(text, phase):
+    assert report(text, phase) is None
+
+
 def test_elliptical_report_with_inverted_already_uses_heard_offer():
     import time
     from types import SimpleNamespace
