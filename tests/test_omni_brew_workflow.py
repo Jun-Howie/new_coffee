@@ -337,8 +337,9 @@ def test_pending_preparation_report_blocks_old_run_phase_publication():
     asyncio.run(run())
 
 
-def test_rinse_discard_keeps_lasting_empty_jug_and_grounds_recover_the_step():
+def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     definition = workflow_definition(3, 20)
+    assert definition['confirm_ms'] == 2000
     observation = definition['observations']['rinse_discarded']
     assert set(observation) == {'question', 'yes', 'no', 'unknown', 'min_confidence'}
     assert observation['min_confidence'] == .65
@@ -346,10 +347,74 @@ def test_rinse_discard_keeps_lasting_empty_jug_and_grounds_recover_the_step():
     assert 'dripper seated back on top' in observation['yes']
     assert 'Standing rinse water is still visible' in observation['no']
     assert 'kettle INTO the dripper' in observation['no']
+    grounds = definition['observations']['grounds_present']
+    assert grounds['min_confidence'] == .85
+    assert grounds['question'] == 'At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?'
+    assert grounds['yes'] == 'Clearly visible dark-brown granular coffee grounds or a wet coffee bed filling the bottom of the paper filter.'
+    assert 'empty cone without coffee grounds' in grounds['no']
+    assert grounds['unknown'] == 'The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.'
+    paper = definition['observations']['paper_seated']
+    assert paper['min_confidence'] == .72
+    assert paper['yes'] == 'An opened conical paper filter visibly lines the inside of the dripper.'
+    assert paper['no'] == 'Bare empty dripper with no paper filter inside, or paper still folded outside.'
+    rinsing = definition['observations']['rinsing']
+    assert rinsing['min_confidence'] == .70
+    assert rinsing['yes'] == 'A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.'
+    assert rinsing['no'] == 'Kettle is away/resting, or pouring onto coffee grounds.'
+    wet = definition['observations']['paper_wet']
+    assert wet['min_confidence'] == .72
+    assert 'NO coffee grounds' in wet['yes']
+    assert wet['no'] == 'Dry stiff paper or coffee grounds inside.'
     bindings = definition['bindings']
-    assert bindings['discard']['complete'] == {'any': [
-        {'seen': 'rinse_discarded'}, {'seen': 'grounds_present'}]}
+    assert bindings['discard']['complete'] == {'seen': 'rinse_discarded'}
+    assert {'seen': 'grounds_present'} not in bindings['discard']['complete'].get('any', [])
     assert bindings['grounds']['complete'] == {'seen': 'grounds_present'}
-    assert bindings['grounds']['ready'] == {'any': [
-        {'done': 'discard'}, {'seen': 'grounds_present'}]}
-    assert bindings['grounds']['enter'] == {'seen': 'grounds_present'}
+    assert bindings['grounds']['ready'] == {'done': 'discard'}
+    assert bindings['grounds']['enter'] == {'all': [{'done': 'discard'}, {'seen': 'grounds_present'}]}
+
+
+def test_progressed_run_restarts_on_grounds_or_same_dripper_rollback():
+    from coffee_helper.domain import Phase
+    from coffee_helper.omni_brew_workflow import PREPARATION_NODES, workflow_definitions
+    assert PREPARATION_NODES['dripper'] == 'setup'
+    identifiers = [item['id'] for item in workflow_definitions(3, 20)]
+    assert identifiers.count(WORKFLOW_ID) == 1
+    assert WORKFLOW_ID + '-setup' not in identifiers
+    live, flow, sent, updates, _ = setup()
+
+    async def run():
+        await start(live, flow, sent)
+        await flow.observe(node('grounds', 'completed', 2))
+        assert updates[-1]['phase'] == 'first_pour'
+        assert flow.nodes
+        live.omni_preparation_override = 'grounds'
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'native-run'
+        assert flow.definition['id'] == WORKFLOW_ID + '-grounds'
+        assert flow.initial_phase == 'grounds'
+        assert live.omni_preparation_override is None
+        assert not flow.nodes
+    asyncio.run(run())
+
+    live, flow, sent, updates, _ = setup()
+
+    async def same_entry():
+        await start(live, flow, sent)
+        count = len(sent)
+        live.omni_preparation_override = 'dripper'
+        await flow.tick(greeting_done=True)
+        assert len(sent) == count
+        assert live.omni_preparation_override is None
+        assert flow.definition['id'] == WORKFLOW_ID
+        await flow.observe(node('setup', 'completed', 2))
+        assert flow.nodes
+        live.coach.phase = Phase.FIRST
+        live.omni_preparation_override = 'dripper'
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert flow.definition['id'] == WORKFLOW_ID
+        assert flow.definition['flow']['initial_node'] == 'setup'
+        assert flow.initial_phase == 'dripper'
+        assert not flow.nodes
+    asyncio.run(same_entry())

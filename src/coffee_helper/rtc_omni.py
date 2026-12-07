@@ -132,6 +132,17 @@ CONFIRM_TOOL = {'type': 'function', 'function': {
         'round_number': {'type': 'integer', 'description': '注水轮次。仅在报告某一轮注水结束时提供。'},
     }, 'required': ['action', 'transcript', 'evidence'], 'additionalProperties': False},
 }}
+ROLLBACK_PHASES = ('dripper', 'paper', 'rinse', 'discard_rinse', 'grounds')
+ROLLBACK_TOOL_NAME = 'rollback_brew_step'
+ROLLBACK_TOOL = {'type': 'function', 'function': {
+    'name': ROLLBACK_TOOL_NAME,
+    'description': '用户明确说某一步还没做（还没、没倒、没加、没放、没润），或说退回、回到、跳太快、跳过了时，把冲煮退回到该准备步骤。transcript和evidence必须逐字来自当前用户原话。假设、建议、疑问和引述不能退回。',
+    'parameters': {'type': 'object', 'properties': {
+        'target_phase': {'type': 'string', 'enum': list(ROLLBACK_PHASES)},
+        'transcript': {'type': 'string', 'description': '当前用户完整原话，逐字复制，不改写。'},
+        'evidence': {'type': 'string', 'description': '当前用户原话中表示还没做或要求退回的逐字片段。'},
+    }, 'required': ['target_phase', 'transcript', 'evidence'], 'additionalProperties': False},
+}}
 DEMONSTRATE_STAGE_IDS = (
     'place_dripper', 'place_paper', 'rinse', 'discard_rinse', 'add_grounds',
     'pour', 'bloom', 'wait_level', 'drawdown', 'serve',
@@ -179,6 +190,8 @@ def session_tools(live):
         tools.append(CHOOSE_TOOL)
     tools.append(RESTART_TOOL)
     tools.append(CONFIRM_TOOL)
+    if not getattr(live, 'choosing_bean', False):
+        tools.append(ROLLBACK_TOOL)
     tools.append(DEMONSTRATE_TOOL)
     return tools
 
@@ -237,6 +250,7 @@ def configuration(live, *, capabilities=None):
             '用户明确报告当前步骤已经完成时调用confirm_brew_step，给出action、逐字transcript和evidence；'
             '自然口语也算完成报告，例如“弄好了”“杯子和壶都架稳啦”“纸折好放进去了”“绿植放好了”“滤纸冲湿贴紧了”“停水了”“全都滴完了”。'
             '只有accepted=true才可以说进入下一步；未调用confirm_brew_step并收到accepted=true（或coffee_state已推进）前，禁止口头说这一步就算确认啦或提前教下一步；bean_not_selected或step_not_applicable时只复述返回的当前真实步骤，不能越步。'
+            '用户说某一步还没做或跳太快（例如“我还没加咖啡粉呢”“你跳太快了”）时调用rollback_brew_step，给出target_phase、逐字transcript和evidence；只有accepted=true且reason=rolled_back才可以说已经退回，并立刻只引导返回的当前步骤。'
             '用户要求演示、示范、展示或再看一遍任何冲煮步骤时'
             '（例如“你演示一下怎么润湿滤纸”“放滤纸”“倒水”“倒粉”“注水”“闷蒸”“再演示一遍”），'
             '你必须调用demonstrate_brew_step，并用第一人称简短口头配合讲解，例如“我这就给你演示一下……”。'
@@ -1829,6 +1843,105 @@ async def _confirm_from_tool(live, event, connection):
     return result
 
 
+_ROLLBACK_CUE = re.compile(r'还没|没(?:有)?倒|没(?:有)?加|没(?:有)?放|没(?:有)?润|退回|回到|跳太快|跳过了')
+_ROLLBACK_BLOCK = re.compile(
+    r'如果|假如|建议|推荐|要不要|是不是|[?？]|吗|说过|他说|她说|你说|[“”"「」《》]')
+
+
+def rollback_cue(text):
+    """A present rollback or 'not yet' report, not a question, plan, quote, or recommendation."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _ROLLBACK_BLOCK.search(text):
+        return False
+    if re.search(r'准备|打算', text) and not re.search(r'还没|没(?:有)?(?:倒|加|放|润)', text):
+        return False
+    return _ROLLBACK_CUE.search(text) is not None
+
+
+def _rollback_phase(live):
+    if getattr(live, 'choosing_bean', False):
+        return 'choose_bean'
+    return getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
+
+
+def _rollback_reject(live, reason, *, reply=None):
+    instruction = ''
+    coach = getattr(live, 'coach', None)
+    if coach is not None and hasattr(coach, 'pending_actions'):
+        instruction = brew_instruction(live)
+    if reply is None:
+        reply = '不能退回这一步。只说当前步骤：' + instruction
+    return {'accepted': False, 'reason': reason, 'operation': 'rollback_step',
+            'phase': _rollback_phase(live), 'instruction': instruction, 'terminal': True,
+            'reply_instruction': reply}
+
+
+def _rollback_argument_error(proposal):
+    if not isinstance(proposal, dict) or set(proposal) != {'target_phase', 'transcript', 'evidence'}:
+        return 'invalid_proposal'
+    if proposal.get('target_phase') not in ROLLBACK_PHASES:
+        return 'invalid_proposal'
+    if not isinstance(proposal.get('transcript'), str) or not isinstance(proposal.get('evidence'), str):
+        return 'invalid_proposal'
+    return None
+
+
+async def rollback_from_tool(live, event, *, connection=None):
+    lock = getattr(live, '_omni_selection_lock', None)
+    if lock is None:
+        lock = live._omni_selection_lock = asyncio.Lock()
+    async with lock:
+        return await _rollback_from_tool(live, event, connection)
+
+
+async def _rollback_from_tool(live, event, connection):
+    proposal = event.get('arguments')
+    current = getattr(live, '_omni_latest_input', None)
+    key = source_key(event)
+    if (not getattr(live, 'active', False) or not current or key is None
+            or current.get('connection') is not connection or current.get('epoch') != live.epoch
+            or key != current.get('key')):
+        return _rollback_reject(live, 'stale_input')
+    invalid = _rollback_argument_error(proposal)
+    if invalid:
+        return remember_operation(live, current, _rollback_reject(live, invalid))
+    target = proposal['target_phase']
+    raw, supplied, evidence = current.get('text'), proposal.get('transcript'), proposal.get('evidence')
+    if verbatim_text(supplied) != verbatim_text(raw):
+        return remember_operation(live, current, _rollback_reject(live, 'transcript_mismatch'))
+    if not verbatim_text(evidence) or verbatim_text(evidence) not in verbatim_text(raw):
+        return remember_operation(live, current, _rollback_reject(live, 'unsupported_evidence'))
+    if not rollback_cue(raw) or not rollback_cue(evidence):
+        return remember_operation(live, current, _rollback_reject(live, 'unsupported_evidence'))
+    if getattr(live, 'choosing_bean', False):
+        return remember_operation(live, current, _rollback_reject(
+            live, 'bean_not_selected', reply='还没有提交咖啡豆。不要退回冲煮步骤。'))
+    existing = current.get('last_operation')
+    if (isinstance(existing, dict) and existing.get('accepted') is True
+            and existing.get('operation') == 'rollback_step' and existing.get('reason') == 'rolled_back'
+            and existing.get('phase') == target):
+        return existing
+    turn = current.get('turn')
+    rollback = getattr(live, 'rollback_brew_step', None)
+    if not isinstance(turn, str) or not turn or not callable(rollback):
+        return remember_operation(live, current, _rollback_reject(live, 'state_changed'))
+    accepted = await rollback(target, turn_id=turn, transcript=raw, evidence=evidence)
+    if current is not getattr(live, '_omni_latest_input', None) or current.get('epoch') != live.epoch:
+        return _rollback_reject(live, 'stale_input')
+    if not accepted:
+        result = _rollback_reject(live, 'step_not_applicable')
+        log = getattr(live, 'log_voice_session', None)
+        if callable(log):
+            log('brew_rollback', accepted=False, reason='step_not_applicable')
+        return remember_operation(live, current, result)
+    instruction = brew_instruction(live)
+    result = {'accepted': True, 'reason': 'rolled_back', 'operation': 'rollback_step',
+              'phase': target, 'instruction': instruction, 'next_instruction': instruction,
+              'terminal': True, 'reply_instruction': '步骤已退回。只引导当前这一步：' + instruction}
+    return remember_operation(live, current, result)
+
+
 def source_key(event):
     identity = event.get('source_identity', event)
     if not isinstance(identity, dict):
@@ -1928,6 +2041,16 @@ class GuidanceGate:
                           reply_instruction=result.get('reply_instruction') or (
                               '步骤已更新。只说当前动作：' + instruction))
             return self._remember(live, event, result)
+        if result.get('operation') == 'rollback_step':
+            instruction = result.get('instruction') or result.get('next_instruction') or brew_instruction(live)
+            if result.get('accepted') is True:
+                self._release_verified(live, event)
+            else:
+                self.note_tool(live, event)
+            lead = '步骤已退回。只引导当前这一步：' if result.get('accepted') else '不能退回这一步。只说当前步骤：'
+            result.update(terminal=True, instruction=instruction, next_instruction=instruction,
+                          reply_instruction=result.get('reply_instruction') or (lead + instruction))
+            return self._remember(live, event, result)
         if result.get('accepted') is True:
             self.note_tool(live, event)
             if result.get('reason') == 'replaced':
@@ -2013,6 +2136,10 @@ class GuidanceGate:
                 self.terminal[key] = result
         elif name == CONFIRM_TOOL_NAME:
             result = self.terminal_result(live, await confirm_from_tool(live, event, connection=connection), event)
+            if result.get('terminal'):
+                self.terminal[key] = result
+        elif name == ROLLBACK_TOOL_NAME:
+            result = self.terminal_result(live, await rollback_from_tool(live, event, connection=connection), event)
             if result.get('terminal'):
                 self.terminal[key] = result
         elif name == RESTART_TOOL_NAME:

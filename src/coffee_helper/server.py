@@ -549,6 +549,37 @@ class Live:
             await self.publish()
             return True
 
+    async def rollback_brew_step(self, target_phase, *, turn_id, transcript, evidence):
+        """Rewind one preparation step and tell the browser. Same lock as bean selection."""
+        async with self.bean_selection_lock:
+            if not self.active or self.choosing_bean:
+                return False
+            if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 256:
+                return False
+            seen = getattr(self, '_rollback_turns', None)
+            if not isinstance(seen, dict):
+                seen = self._rollback_turns = {}
+            if turn_id in seen:
+                return seen[turn_id] == target_phase and self.coach.phase.value == target_phase
+            if not self.coach.rewind_preparation(target_phase):
+                return False
+            if len(seen) >= 64:
+                seen.pop(next(iter(seen)))
+            seen[turn_id] = target_phase
+            self.omni_preparation_override = target_phase
+            self.omni_visual = None
+            spoken = transcript if isinstance(transcript, str) else ''
+            proof = evidence if isinstance(evidence, str) else ''
+            self.log('rollback.jsonl', {
+                'event': 'brew_rollback', 'accepted': True, 'reason': 'rolled_back',
+                'target_phase': target_phase, 'turn_id': turn_id,
+                'transcript': spoken[:2000], 'evidence': proof[:2000],
+                'phase': self.coach.phase.value, 'epoch': self.epoch, 'at': time.time(),
+            })
+            self.log_voice_session('brew_rollback', accepted=True, reason='rolled_back', transcript=spoken)
+            await self.publish()
+            return True
+
     def record_brew_timing(self, value):
         seconds=value.get('seconds')
         if (self.brew_timing_recorded or self.coach.phase.value!='done' or not self.selected_bean

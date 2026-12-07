@@ -141,7 +141,7 @@ test('video bootstrap precedes readiness and later video uses the audio capture 
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(sent.length,1);
   assert.deepEqual(sent[0],{type:'input_video_frame.append',capture_us:0,jpeg:'/9j/2Q=='});
-  assert.deepEqual(draws[1],['frame',0,0,512,288]);
+  assert.deepEqual(draws[1],['frame',0,0,960,540]);
   assert.equal(messages.length,0,'bootstrap must not begin microphone capture');
   client.handle({type:'session.updated',epoch:1});
   await new Promise(resolve=>setImmediate(resolve));
@@ -184,7 +184,7 @@ test('normal scheduled audio packets do not starve ongoing video', async () => {
   assert.equal(sent.length,1,'queued socket bytes still suppress another video frame');
 });
 
-test('openVideo encodes a 512 by 288 frame and later frames yield while audio units are active', async () => {
+test('openVideo encodes a 960 by 540 frame and later frames yield while audio units are active', async () => {
   const previous = {document: globalThis.document, MediaStream: globalThis.MediaStream};
   const qualities = [];
   const video = {
@@ -204,9 +204,9 @@ test('openVideo encodes a 512 by 288 frame and later frames yield while audio un
   const {client, sent} = fixture();
   try {
     await client.openVideo({readyState: 'live'});
-    assert.equal(canvas.width, 512);
-    assert.equal(canvas.height, 288);
-    assert.deepEqual(qualities, [0.55]);
+    assert.equal(canvas.width, 960);
+    assert.equal(canvas.height, 540);
+    assert.deepEqual(qualities, [0.78]);
     client.active = true;
     client.origin = performance.now() - 1000;
     client.units.set('speaking', {});
@@ -214,19 +214,42 @@ test('openVideo encodes a 512 by 288 frame and later frames yield while audio un
     assert.deepEqual(sent, [{type: 'input_video_frame.append', capture_us: 0, jpeg: '/9j/2Q=='}]);
     await client.captureVideo(false);
     assert.equal(sent.length, 1);
-    assert.deepEqual(qualities, [0.55], 'a busy audio unit must not encode another frame');
+    assert.deepEqual(qualities, [0.78], 'a busy audio unit must not encode another frame');
     client.units.clear();
     await client.captureVideo(false);
     assert.equal(sent.length, 2);
     assert.equal(sent[1].type, 'input_video_frame.append');
     assert.ok(sent[1].capture_us >= 1000000);
-    assert.deepEqual(qualities, [0.55, 0.55]);
+    assert.deepEqual(qualities, [0.78, 0.78]);
   } finally {
     if (previous.document === undefined) delete globalThis.document;
     else globalThis.document = previous.document;
     if (previous.MediaStream === undefined) delete globalThis.MediaStream;
     else globalThis.MediaStream = previous.MediaStream;
   }
+});
+
+test('encodeJpeg steps from 0.78 to 0.42 and rejects a frame above 240 KiB', async () => {
+  const {client} = fixture();
+  const qualities = [];
+  const sizes = [];
+  client.video = {videoWidth: 1280, videoHeight: 720, readyState: 2};
+  client.canvas = {
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+    toBlob(callback, _type, quality) {
+      qualities.push(quality);
+      const size = sizes[qualities.length - 1];
+      callback({size, async arrayBuffer() { return Uint8Array.of(255, 216, 255, 217).buffer; }});
+    },
+  };
+  sizes.push(130 * 1024, 130 * 1024, 80 * 1024);
+  await client.encodeJpeg();
+  assert.deepEqual(qualities, [0.78, 0.6, 0.42]);
+  qualities.length = 0;
+  sizes.length = 0;
+  sizes.push(250 * 1024, 250 * 1024, 250 * 1024);
+  await assert.rejects(() => client.encodeJpeg(), /编码失败/);
+  assert.deepEqual(qualities, [0.78, 0.6, 0.42]);
 });
 
 test('disconnect abandons pending image encoding and releases only owned preview elements', async () => {

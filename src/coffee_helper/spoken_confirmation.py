@@ -31,11 +31,12 @@ _WHOLE_REJECT = re.compile(r'如果|假如|说过|你说|他说|她说|你刚|[�
 _CLAUSE_REJECT = re.compile(r'[?？]|吗|么|没|未|不|准备|打算|等会|待会|要不要|是不是|有没有')
 _DISCARD_RETURN = re.compile(
     r'(?:(?:好的|好|嗯|对|是的|行|我|现在|都已经|已经|都|也)[，,、\s]*)*'
-    r'放回(?:来|去)了(?:呀|啊)?[。！!]*')
+    r'(?:(?:分享壶|滤杯)(?:架回|放回|嫁回)(?:来|去)?了|放回(?:来|去)了)'
+    r'(?:呀|啊)?[。！!]*')
 
 
 def discard_dripper_returned(text):
-    """Elliptical “放回来了” during discard, when the dripper itself is not named."""
+    """Return after rinse discard: elliptical “放回来了”, or the dripper/carafe named as back."""
     return isinstance(text, str) and _DISCARD_RETURN.fullmatch(text.strip()) is not None
 
 
@@ -128,14 +129,15 @@ def report(text, phase=None):
     if completed and re.fullmatch(r'(?:把)?(?:加入|倒入|放入)(?:了)?咖啡粉(?:了|啦)?', text):
         return 'grounds_added', None
     patterns = (
-        ('rinse_prepared', r'(?:把)?(?:滤纸水|润纸水|分享壶里的水|壶里的水|水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?(?:并且|然后|也|又)?(?:把)?(?:滤杯)?(?:已经)?放回(?:分享壶|壶口|来|去)?(?:了|啦)?'),
+        ('rinse_prepared', r'(?:把)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水|水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?(?:并且|然后|也|又)?(?:把)?(?:分享壶|滤杯)?(?:已经)?(?:放回|架回|嫁回)(?:分享壶|壶口|来|去)?(?:了|啦)?'),
         ('dripper_returned', r'(?:把)?滤杯(?:已经)?放回(?:分享壶|壶口|来|去)?(?:了|啦)?'),
+        ('dripper_returned', r'(?:把)?(?:分享壶|滤杯)(?:已经)?(?:架回|放回|嫁回)(?:来|去)?(?:了|啦)?'),
         ('dripper_placed', r'(?:把)?(?:(?:架好|加好|放好|放稳)(?:了|啦)?(?:分享壶和)?滤杯(?:了|啦)?|(?:分享壶和)?滤杯(?:已经)?(?:(?:放好|放稳|架好|加好)(?:了|啦)?(?:在分享壶上|在壶口)?|(?:架|放)在分享壶上|放到分享壶上)(?:了|啦)?)'),
         ('paper_placed', r'(?:把)?(?:(?:放好|放入|放进)(?:了|啦)?滤纸(?:了|啦)?|滤纸(?:已经)?(?:放好|放进滤杯|放进去了|放好了|放进来)(?:了|啦)?)'),
         ('paper_rinsed', r'(?:把)?滤纸(?:已经)?(?:润湿|淋湿|打湿|冲湿|充湿)(?:好|了)?(?:并且|并|而且|也)?(?:撑开|贴合|贴好|贴住杯壁)了?'),
         # A finished rinse need not also say the paper was pressed to the wall.
         ('paper_rinsed', r'(?:把)?(?:滤纸(?:已经)?(?:冲湿|润湿|淋湿|打湿|充湿)(?:好了|好啦|了|啦|完了|完啦|完|好)|(?:冲湿|润湿|淋湿|打湿|充湿)(?:好|了|啦|完)?滤纸(?:了|啦)|(?:冲湿|润湿|淋湿|打湿|充湿)(?:好了|好啦|了|啦|完了|完啦|完|好))'),
-        ('rinse_discarded', r'(?:(?:把)?(?:滤纸水|润纸水|分享壶里的水|壶里的水)(?:已经)?倒(?:掉|完|干净)|(?:把)?倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|分享壶里的水|壶里的水))(?:了|啦)?'),
+        ('rinse_discarded', r'(?:(?:把)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水)(?:已经)?倒(?:掉|完|干净)|(?:把)?倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水))(?:了|啦)?'),
         ('grounds_added', r'(?:把)?(?:咖啡粉|粉)(?:已经)?(?:加好|加完|加入|倒好|倒完|放好|放入|放进去)(?:滤杯|了)?了?'),
         ('surface_low', r'(?:水面|水位)(?:已经)?(?:降下来了|降下去|降下|回落|下降)(?:了)?'),
         ('brew_finished', r'(?:最后一滴|咖啡|滴滤)(?:已经)?(?:滴完|滴完了|完成|结束)(?:了)?'),
@@ -143,7 +145,11 @@ def report(text, phase=None):
     for action, pattern in patterns:
         if re.fullmatch(pattern, text):
             return action, None
-    pouring = re.fullmatch(r'第([一二三四五12345])(?:轮|次)(?:注水|水)(?:已经)?(?:注完|倒完|完成|结束|停下|停水|停了)(?:了)?', text)
+    verb_first = re.fullmatch(
+        r'(?:注完|住完|倒完)第([一二三四五12345])(?:轮|次)(?:水|注水)?(?:了|啦)?', text)
+    pouring = verb_first or re.fullmatch(
+        r'第([一二三四五12345])(?:轮|次)(?:注水|水)(?:已经)?(?:注完|住完|倒完|完成|结束|停下|停水|停了|完了|完)(?:了|啦)?',
+        text)
     if pouring:
         number = pouring.group(1)
         return 'pour_ended', int(number) if number.isdigit() else '一二三四五'.index(number) + 1

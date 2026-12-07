@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from coffee_helper import rtc_omni, rtc_relay, rtc_voice
-from coffee_helper.domain import Coach, Recipe
-from coffee_helper.omni_brew_workflow import WORKFLOW_ID, BrewWorkflow
+from coffee_helper import server
+from coffee_helper.domain import Coach, Phase, Recipe
+from coffee_helper.omni_brew_workflow import PREPARATION_NODES, WORKFLOW_ID, BrewWorkflow, workflow_definition
 
 
 def test_omni_endpoint_defaults_and_rejects_unsafe_urls(monkeypatch):
@@ -390,3 +391,210 @@ def test_serve_forwards_lip_sync_and_drops_retired_visemes(monkeypatch):
                     if file == 'omni-events.jsonl' and value.get('type') == 'response.lip.failed']
     assert [item.get('reason') for item in lip_failures] == ['tracker_reset', 'after_retire']
     assert not any(value.get('type') == 'notice' for _, value in logs if isinstance(value, dict))
+
+
+def test_l1_thresholds_confirm_window_and_strict_discard_order():
+    definition = workflow_definition(3, 20)
+    assert definition['confirm_ms'] == 2000
+    assert definition['observations']['grounds_present']['min_confidence'] == .85
+    assert definition['observations']['paper_seated']['min_confidence'] == .72
+    assert definition['observations']['rinsing']['min_confidence'] == .70
+    assert definition['observations']['paper_wet']['min_confidence'] == .72
+    assert definition['observations']['rinse_discarded']['min_confidence'] == .65
+    assert definition['bindings']['discard']['complete'] == {'seen': 'rinse_discarded'}
+    assert definition['bindings']['grounds']['ready'] == {'done': 'discard'}
+    assert definition['bindings']['grounds']['enter'] == {'all': [
+        {'done': 'discard'}, {'seen': 'grounds_present'}]}
+    assert PREPARATION_NODES['dripper'] == 'setup'
+
+
+def test_coach_rewind_preparation_records_phase_and_resets_the_open_step():
+    coach = Coach()
+    coach.phase = Phase.FIRST
+    coach.clock = 6.5
+    coach.phase_since = 1
+    coach.powder_added = True
+    coach.voice_confirmation = {'action': 'grounds_added', 'source': 'user'}
+    coach.pending_actions.update({'paper_checked', 'next_ready'})
+    coach.quality_confirmed = coach.disposal_confirmed = coach.dripper_returned = True
+    assert coach.rewind_preparation('rinse')
+    assert coach.phase is Phase.RINSE
+    assert coach.phase_since == 6.5
+    assert coach.voice_confirmation is None
+    assert coach.powder_added is False
+    assert coach.quality_confirmed is False and coach.disposal_confirmed is False
+    assert 'paper_checked' in coach.pending_actions
+    assert 'next_ready' not in coach.pending_actions
+    assert coach.events[-1].payload == {'previous': 'first_pour', 'reason': 'user_rollback'}
+    assert coach.rewind_preparation('first_pour') is False
+    assert coach.rewind_preparation('dripper')
+    assert coach.phase is Phase.DRIPPER
+    assert 'paper_checked' not in coach.pending_actions
+    blocked = Coach()
+    blocked.phase = Phase.FIRST
+    blocked.pour_count = 1
+    assert blocked.rewind_preparation('grounds') is False
+    assert blocked.phase is Phase.FIRST and blocked.events == []
+
+
+def _rollback_live(phase=Phase.FIRST):
+    published = []
+    logs = []
+    coach = Coach()
+    coach.phase = phase
+    coach.clock = 4
+    coach.powder_added = phase is Phase.FIRST
+    live = type('Live', (), {})()
+    live.active = True
+    live.choosing_bean = False
+    live.epoch = 1
+    live.coach = coach
+    live.bean_selection_lock = asyncio.Lock()
+    live.omni_preparation_override = None
+    live.omni_visual = {'proof': {'facts': {}}}
+    live.selected_bean = {'id': 'yunnan', 'name': '云南'}
+    live.log = lambda file, value: logs.append((file, value))
+    live.log_voice_session = lambda *args, **kwargs: logs.append(('voice', args, kwargs))
+
+    async def publish():
+        published.append(coach.phase.value)
+
+    live.publish = publish
+    live.published = published
+    live.logs = logs
+    return live
+
+
+def _rollback_call(text, evidence, target, revision=7):
+    return {'type': 'response.tool.call', 'name': rtc_omni.ROLLBACK_TOOL_NAME,
+            'epoch': 1, 'configuration_revision': 1, 'input_revision': revision,
+            'response_id': 'rollback',
+            'arguments': {'target_phase': target, 'transcript': text, 'evidence': evidence}}
+
+
+def test_rollback_brew_step_accepts_a_real_not_yet_and_rejects_a_hypothetical():
+    live = _rollback_live()
+    text = '我还没加咖啡粉呢'
+    live._omni_latest_input = {'text': text, 'key': (1, 1, 7), 'epoch': 1,
+                               'turn': 'omni:grounds', 'connection': None}
+
+    async def rollback(target_phase, *, turn_id, transcript, evidence):
+        return await server.Live.rollback_brew_step(
+            live, target_phase, turn_id=turn_id, transcript=transcript, evidence=evidence)
+
+    live.rollback_brew_step = rollback
+
+    async def run():
+        result = await rtc_omni.rollback_from_tool(live, _rollback_call(text, '还没加咖啡粉', 'grounds'))
+        assert result['accepted'] is True
+        assert result['reason'] == 'rolled_back'
+        assert result['phase'] == 'grounds'
+        assert result['terminal'] is True
+        assert '咖啡粉' in result['instruction']
+        assert live.coach.phase is Phase.GROUNDS
+        assert live.omni_preparation_override == 'grounds'
+        assert live.omni_visual is None
+        assert live.published == ['grounds']
+        assert live.logs[0][0] == 'rollback.jsonl'
+        assert live.logs[0][1]['reason'] == 'rolled_back'
+        assert live.coach.events[-1].payload['reason'] == 'user_rollback'
+        repeat = await rtc_omni.rollback_from_tool(live, _rollback_call(text, '还没加咖啡粉', 'grounds'))
+        assert repeat == result
+        assert len(live.coach.events) == 1
+        fast = '你跳太快了'
+        live._omni_latest_input = {'text': fast, 'key': (1, 1, 8), 'epoch': 1,
+                                   'turn': 'omni:fast', 'connection': None}
+        live.coach.phase = Phase.FIRST
+        live.coach.powder_added = True
+        jumped = await rtc_omni.GuidanceGate().dispatch_tool(
+            live, _rollback_call(fast, '跳太快', 'grounds', revision=8), connection=None)
+        assert jumped['accepted'] is True and jumped['terminal'] is True
+        assert jumped['phase'] == 'grounds'
+        assert live.coach.phase is Phase.GROUNDS
+        hypothetical = '如果我还没加咖啡粉'
+        live._omni_latest_input = {'text': hypothetical, 'key': (1, 1, 9), 'epoch': 1,
+                                   'turn': 'omni:if', 'connection': None}
+        phase = live.coach.phase
+        rejected = await rtc_omni.rollback_from_tool(
+            live, _rollback_call(hypothetical, '还没加咖啡粉', 'grounds', revision=9))
+        assert rejected['accepted'] is False
+        assert rejected['reason'] == 'unsupported_evidence'
+        assert rejected['phase'] == phase.value
+        assert live.coach.phase is phase
+        quoted = '“我还没加咖啡粉呢”'
+        live._omni_latest_input = {'text': quoted, 'key': (1, 1, 10), 'epoch': 1,
+                                   'turn': 'omni:quote', 'connection': None}
+        quoted_result = await rtc_omni.rollback_from_tool(
+            live, _rollback_call(quoted, '还没加咖啡粉', 'paper', revision=10))
+        assert quoted_result['accepted'] is False and quoted_result['phase'] == 'grounds'
+        later = _rollback_live(Phase.POURING)
+        later.coach.pour_count = 1
+        later._omni_latest_input = {'text': text, 'key': (1, 1, 7), 'epoch': 1,
+                                    'turn': 'omni:pouring', 'connection': None}
+        later.rollback_brew_step = lambda target_phase, *, turn_id, transcript, evidence: server.Live.rollback_brew_step(
+            later, target_phase, turn_id=turn_id, transcript=transcript, evidence=evidence)
+        blocked = await rtc_omni.rollback_from_tool(later, _rollback_call(text, '还没加', 'grounds'))
+        assert blocked['accepted'] is False and blocked['reason'] == 'step_not_applicable'
+        assert blocked['phase'] == 'pouring'
+        assert later.coach.phase is Phase.POURING
+        assert later.omni_preparation_override is None
+    asyncio.run(run())
+
+
+def test_brew_workflow_switches_back_to_grounds_after_visual_progress():
+    sent, updates = [], []
+    live = type('Live', (), {'id': 'cup', 'epoch': 1, 'active': True, 'choosing_bean': True,
+                             'selected_bean': None, 'coach': Coach(Recipe(pours=3, bloom_seconds=20))})()
+
+    async def send(message):
+        sent.append(message)
+
+    async def apply(state):
+        updates.append(state)
+
+    live.apply_omni_visual_state = apply
+    flow = BrewWorkflow(live, send)
+
+    async def run():
+        await flow.observe({'type': 'session.ready'})
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'yunnan'}
+        await flow.tick(greeting_done=True)
+        request = sent[-1]['request_id']
+        await flow.observe({'type': 'workflow.result', 'request_id': request,
+                            'result': {'workflow_id': WORKFLOW_ID, 'run_id': 'native-run', 'state': 'running'}})
+        await flow.observe({'type': 'workflow.node', 'workflow_id': WORKFLOW_ID, 'run_id': 'native-run',
+                            'node': 'grounds', 'status': 'completed', 'seq': 2, 'time_ms': 2000})
+        assert updates[-1]['phase'] == 'first_pour'
+        assert flow.initial_phase == 'dripper' and flow.nodes
+        live.coach.phase = Phase.FIRST
+        live.omni_preparation_override = 'grounds'
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert flow.definition['id'] == WORKFLOW_ID + '-grounds'
+        assert flow.initial_phase == 'grounds'
+        assert live.omni_preparation_override is None
+        assert not flow.nodes
+        live.omni_preparation_override = 'dripper'
+        live.coach.phase = Phase.GROUNDS
+        await flow.tick(greeting_done=True)
+        assert flow.definition['id'] == WORKFLOW_ID
+        assert flow.definition['flow']['initial_node'] == 'setup'
+        assert flow.initial_phase == 'dripper'
+    asyncio.run(run())
+
+
+def test_prompt_tells_xiaoxiong_to_roll_back_when_a_step_was_skipped():
+    brewing = type('Live', (), {'choosing_bean': False, 'omni_stage': False, 'omni_video': False,
+                                'epoch': 1, 'selected_bean': None, 'coach': Coach()})()
+    choosing = type('Live', (), {'choosing_bean': True, 'omni_stage': False, 'omni_video': False,
+                                 'epoch': 1, 'selected_bean': None, 'coach': Coach()})()
+    brewing_names = [tool['function']['name'] for tool in rtc_omni.session_tools(brewing)]
+    choosing_names = [tool['function']['name'] for tool in rtc_omni.session_tools(choosing)]
+    assert 'rollback_brew_step' in brewing_names
+    assert brewing_names[-1] == 'demonstrate_brew_step'
+    assert 'rollback_brew_step' not in choosing_names
+    prompt = rtc_omni.configuration(brewing)['session']['system_prompt']
+    assert 'rollback_brew_step' in prompt
+    assert '我还没加咖啡粉呢' in prompt
+    assert '你跳太快了' in prompt

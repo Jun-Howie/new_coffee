@@ -1158,7 +1158,7 @@ def test_semantic_tool_declared_only_while_choosing():
     assert names == ['coffee_state', 'choose_coffee_bean', 'restart_brew', 'confirm_brew_step', 'demonstrate_brew_step']
     live.choosing_bean = False
     names = [tool['function']['name'] for tool in rtc_omni.configuration(live)['session']['tools']]
-    assert names == ['coffee_state', 'restart_brew', 'confirm_brew_step', 'demonstrate_brew_step']
+    assert names == ['coffee_state', 'restart_brew', 'confirm_brew_step', 'rollback_brew_step', 'demonstrate_brew_step']
 
 
 @pytest.mark.parametrize('change', ['new_input', 'closed', 'epoch'])

@@ -126,7 +126,7 @@ export class OmniClient {
     await this.video.play();
     if (this.closed) throw Error('Connection cancelled');
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 512; this.canvas.height = 288;
+    this.canvas.width = 960; this.canvas.height = 540;
     await this.preencodeBootstrap();
   }
   async previewReady() {
@@ -148,16 +148,16 @@ export class OmniClient {
   }
   async encodeJpeg() {
     const context = this.canvas.getContext('2d');
-    const scale = Math.min(512 / this.video.videoWidth, 288 / this.video.videoHeight);
+    const scale = Math.min(960 / this.video.videoWidth, 540 / this.video.videoHeight);
     const width = this.video.videoWidth * scale, height = this.video.videoHeight * scale;
-    context.fillStyle = 'black'; context.fillRect(0, 0, 512, 288);
-    context.drawImage(this.video, (512 - width) / 2, (288 - height) / 2, width, height);
-    let blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .55));
-    if (blob && blob.size > 48 * 1024)
-      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .35));
-    if (blob && blob.size > 48 * 1024)
-      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .25));
-    if (!blob || blob.size > 192 * 1024) throw Error('摄像头画面编码失败，请重新开始体验');
+    context.fillStyle = 'black'; context.fillRect(0, 0, 960, 540);
+    context.drawImage(this.video, (960 - width) / 2, (540 - height) / 2, width, height);
+    let blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .78));
+    if (blob && blob.size > 120 * 1024)
+      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .60));
+    if (blob && blob.size > 120 * 1024)
+      blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .42));
+    if (!blob || blob.size > 240 * 1024) throw Error('摄像头画面编码失败，请重新开始体验');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     let binary = '';
     for (let offset = 0; offset < bytes.length; offset += 8192)
@@ -215,7 +215,7 @@ export class OmniClient {
       this.fail(Error('摄像头连接已结束，请重新开始体验')); return;
     }
     // Assistant audio already queued on this socket outranks another camera frame.
-    // Still send one 512×288 frame at least every 2.5s so vision proof cannot go stale.
+    // Still send one 960×540 frame at least every 2.5s so vision proof cannot go stale.
     if (!bootstrap && this.units.size > 0 && this.lastVideoSentAt != null &&
         performance.now() - this.lastVideoSentAt < 2500) return;
     if (bootstrap && this.bootstrapJpeg) {

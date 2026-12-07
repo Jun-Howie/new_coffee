@@ -12,6 +12,9 @@ import time
 WORKFLOW_ID = 'coffee-live-guide'
 GENERIC_WAIT = 'Pending required input; review on new conversation or task evidence.'
 PREPARATION_NODES = {
+    # dripper re-enters the full setup graph. workflow_definitions() does not
+    # register a second copy of WORKFLOW_ID for that entry.
+    'dripper': 'setup',
     'paper': 'paper', 'rinse': 'rinse', 'discard_rinse': 'discard',
     'grounds': 'grounds', 'first_pour': 'start_pour_1',
 }
@@ -26,18 +29,24 @@ OBSERVATIONS = {
     },
     'paper_seated': {
         'question': 'Is an opened paper filter visibly seated inside the dripper?',
-        'yes': 'Clearly yes.', 'no': 'Clearly no.', 'unknown': 'Not visible or uncertain.',
-        'min_confidence': .6,
+        'yes': 'An opened conical paper filter visibly lines the inside of the dripper.',
+        'no': 'Bare empty dripper with no paper filter inside, or paper still folded outside.',
+        'unknown': 'Not visible or uncertain.',
+        'min_confidence': .72,
     },
     'rinsing': {
         'question': 'Is the kettle spout positioned over the EMPTY paper filter for rinsing, not over coffee grounds?',
-        'yes': 'Clearly yes.', 'no': 'Clearly no.', 'unknown': 'Not visible or uncertain.',
-        'min_confidence': .6,
+        'yes': 'A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.',
+        'no': 'Kettle is away/resting, or pouring onto coffee grounds.',
+        'unknown': 'Not visible or uncertain.',
+        'min_confidence': .70,
     },
     'paper_wet': {
         'question': 'Is the empty paper filter visibly wet, with no coffee grounds yet?',
-        'yes': 'Clearly yes.', 'no': 'Clearly no.', 'unknown': 'Not visible or uncertain.',
-        'min_confidence': .65,
+        'yes': 'The empty paper filter looks visibly darkened, wet, and clinging to the dripper wall with NO coffee grounds.',
+        'no': 'Dry stiff paper or coffee grounds inside.',
+        'unknown': 'Not visible or uncertain.',
+        'min_confidence': .72,
     },
     'rinse_discarded': {
         'question': 'Has rinse water left the receiving jug, either by being poured out now or because the jug is already empty and the dripper is seated back on top?',
@@ -47,9 +56,11 @@ OBSERVATIONS = {
         'min_confidence': .65,
     },
     'grounds_present': {
-        'question': 'Are coffee grounds visibly inside the paper filter?',
-        'yes': 'Clearly yes.', 'no': 'Clearly no.', 'unknown': 'Not visible or uncertain.',
-        'min_confidence': .7,
+        'question': 'At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?',
+        'yes': 'Clearly visible dark-brown granular coffee grounds or a wet coffee bed filling the bottom of the paper filter.',
+        'no': 'The paper filter is empty (white or translucent wet paper), or only shows shadows, paper creases, dark dripper walls, rinse water, or an empty cone without coffee grounds.',
+        'unknown': 'The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.',
+        'min_confidence': .85,
     },
     'pouring': {
         'question': 'At the latest end of the clip, is water being dispensed onto the grounds inside the dripper? The kettle body may be outside the frame; inspect the spout and changes on the grounds.',
@@ -109,11 +120,10 @@ def workflow_definition(rounds=3, bloom_seconds=20):
     add('setup', '先把分享壶放稳，再把滤杯稳稳架在壶口。', seen('dripper_seated'), enter=seen('dripper_seated'))
     add('paper', '把滤纸撑开放进滤杯，贴住杯壁。', seen('paper_seated'), ready=done('setup'), enter=seen('paper_seated'))
     add('rinse', '用细水流润湿空滤纸四周，贴合后停水。', {'not': seen('rinsing')}, ready=done('paper'), enter=both(done('paper'), seen('rinsing'), seen('paper_wet'), {'not': done('grounds')}))
-    add('discard', '倒掉分享壶里的润纸水，再把滤杯放回去。',
-        {'any': [seen('rinse_discarded'), seen('grounds_present')]},
+    add('discard', '倒掉分享壶里的润纸水，再把滤杯放回去。', seen('rinse_discarded'),
         ready=done('rinse'), enter=both(done('rinse'), seen('rinse_discarded')))
     add('grounds', '把称好的咖啡粉加入滤纸，轻轻整平。', seen('grounds_present'),
-        ready={'any': [done('discard'), seen('grounds_present')]}, enter=seen('grounds_present'))
+        ready=done('discard'), enter=both(done('discard'), seen('grounds_present')))
     add('start_pour_1', '可以开始第一轮注水，细水流从中心慢慢画圈。', seen('pouring'), ready=done('grounds'), enter=both(done('grounds'), seen('pouring')))
     add('pour_1', '保持细水流，粉床均匀湿透后停水。', {'not': seen('pouring')}, ready=done('start_pour_1'), enter=both(done('start_pour_1'), seen('pouring')))
     add('bloom', f'先放下水壶，闷蒸{bloom_seconds:g}秒，到点继续。计时从观察到停水开始。', {'elapsed': {'node': 'pour_1', 'seconds': bloom_seconds}}, ready=done('pour_1'), enter=done('pour_1'))
@@ -136,7 +146,7 @@ def workflow_definition(rounds=3, bloom_seconds=20):
     return {'format': 'mm-omni/pipecat-workflow/1', 'id': WORKFLOW_ID, 'version': '2',
         'title': '小熊咖啡实时视觉引导', 'flow': {'initial_node': 'setup', 'nodes': nodes},
         'bindings': bindings, 'observations': {key: dict(value) if isinstance(value, dict) else value for key, value in OBSERVATIONS.items()},
-        'provider': {'kind': 'resident'}, 'interval_ms': 1000, 'confirm_ms': 500,
+        'provider': {'kind': 'resident'}, 'interval_ms': 1000, 'confirm_ms': 2000,
         'timeout_seconds': 900, 'finish_when': both(done(f'pour_{rounds}'), finish)}
 
 
@@ -165,7 +175,9 @@ def workflow_definitions(rounds=3, bloom_seconds=20):
             return {'not': child}
         return deepcopy(expression)
 
-    for initial in PREPARATION_NODES.values():
+    for initial in dict.fromkeys(PREPARATION_NODES.values()):
+        if initial == 'setup':
+            continue
         definition = deepcopy(full)
         removed = set(order[:order.index(initial)])
         definition['id'] = WORKFLOW_ID + '-' + initial
@@ -216,7 +228,9 @@ class BrewWorkflow:
         self.live.omni_workflow_paused = self.paused
         self.pause_notified = False
         self.initial_phase = phase if initial else 'dripper'
-        identifier = WORKFLOW_ID + '-' + initial if initial else WORKFLOW_ID
+        # 'dripper' maps to setup, which is already WORKFLOW_ID. A second id would
+        # duplicate that graph in workflow_definitions().
+        identifier = WORKFLOW_ID if initial in (None, 'setup') else WORKFLOW_ID + '-' + initial
         recipe = self.cup.recipe
         self.definition = next(definition for definition in workflow_definitions(recipe.pours, recipe.bloom_seconds)
                                if definition['id'] == identifier)
@@ -236,6 +250,18 @@ class BrewWorkflow:
         self.last_source_t = -1.
         self._choose_definition(phase)
 
+    def _preparation_override_restarts(self, override):
+        """Restart when a rollback targets a preparation entry, including the one this run opened on."""
+        if override not in PREPARATION_NODES:
+            return False
+        if override != self.initial_phase:
+            return True
+        if self.nodes:
+            return True
+        phase = getattr(getattr(self.live, 'coach', None), 'phase', None)
+        phase = getattr(phase, 'value', phase)
+        return isinstance(phase, str) and phase not in (self.initial_phase, 'acquire')
+
     def _request(self, action):
         self.serial += 1
         return f'coffee-visual-{self.live.id}-{self.live.epoch}-{self.serial}-{action}'
@@ -248,7 +274,7 @@ class BrewWorkflow:
             self.cup = self.live.coach
             phase = override or getattr(getattr(self.cup, 'phase', None), 'value', None)
             await self._switch(phase)
-        elif override in PREPARATION_NODES and override != self.initial_phase:
+        elif self._preparation_override_restarts(override):
             await self._switch(override)
         if override in PREPARATION_NODES:
             self.live.omni_preparation_override = None
@@ -293,7 +319,7 @@ class BrewWorkflow:
                 await self._publish()
             return
         override = getattr(self.live, 'omni_preparation_override', None)
-        if override in PREPARATION_NODES and override != self.initial_phase:
+        if self._preparation_override_restarts(override):
             # Request/cancel acknowledgements above remain consumable while the
             # next tick retires the old run. Its late state must not rewind a report.
             return
@@ -426,7 +452,7 @@ class BrewWorkflow:
 
     async def _publish(self):
         override = getattr(self.live, 'omni_preparation_override', None)
-        if self.live.coach is not self.cup or override in PREPARATION_NODES and override != self.initial_phase:
+        if self.live.coach is not self.cup or self._preparation_override_restarts(override):
             return
         projection = self._projection()
         if projection == self.last_projection:

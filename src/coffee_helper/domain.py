@@ -736,6 +736,51 @@ class Coach:
             return True
         return False
 
+    def rewind_preparation(self, target_phase: str) -> bool:
+        """Roll the cup back to an earlier preparation step before any pour has started."""
+        order = ('dripper', 'paper', 'rinse', 'discard_rinse', 'grounds')
+        current = self.phase.value
+        if (not isinstance(target_phase, str) or target_phase not in order
+                or current not in ('paper', 'rinse', 'discard_rinse', 'grounds', 'first_pour')
+                or self.pour_count != 0):
+            return False
+        current_index = 5 if current == 'first_pour' else order.index(current)
+        target_index = order.index(target_phase)
+        if target_index >= current_index:
+            return False
+        self.powder_added = False
+        self.voice_preparation_pending = False
+        self.pour_started = None
+        self.deadline = None
+        self.drain_deadline = None
+        self.voice_confirmation = None
+        if target_index <= order.index('discard_rinse'):
+            self.disposal_confirmed = False
+            self.dripper_returned = False
+        if target_index <= order.index('rinse'):
+            self.quality_confirmed = False
+            self.rinsed = False
+            self.rinse_water_seen = False
+            self.rinse_active = False
+        drop = ['grounds']
+        if target_index <= order.index('discard_rinse'):
+            drop.extend(('rinse_discarded', 'assembly'))
+        if target_index <= order.index('rinse'):
+            drop.extend(('rinse', 'paper_quality'))
+        if target_index <= order.index('paper'):
+            drop.append('paper')
+        if target_index == 0:
+            drop.append('dripper')
+        for key in drop:
+            self.observed_steps.pop(key, None)
+        self.pending_actions.discard('next_ready')
+        if target_phase == 'rinse':
+            self.pending_actions.add('paper_checked')
+        else:
+            self.pending_actions.discard('paper_checked')
+        self.transition(Phase(target_phase), 'user_rollback')
+        return True
+
     def confirm_spoken(self, action, *, turn_id, evidence=None, round_number=None):
         """Apply a specific user report without manufacturing camera evidence."""
         allowed = {

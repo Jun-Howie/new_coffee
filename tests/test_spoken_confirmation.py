@@ -281,6 +281,116 @@ def test_added_grounds_still_names_the_powder():
     assert report('加好滤杯了', 'grounds') != ('grounds_added', None)
 
 
+@pytest.mark.parametrize('text', [
+    '润脂水倒掉了',
+    '我已经倒掉润脂水了',
+    '把润脂水倒干净了',
+    '倒掉润脂水了',
+])
+def test_rinse_fat_homophone_is_discarded_water(text):
+    assert report(text) == ('rinse_discarded', None)
+    assert report(text, 'discard_rinse') == ('rinse_discarded', None)
+
+
+@pytest.mark.parametrize('text', [
+    '润脂水倒掉了，滤杯放回去了',
+    '润脂水已经倒掉了，分享壶架回来了',
+    '润脂水倒掉了然后分享壶放回来了',
+])
+def test_rinse_fat_water_plus_return_is_prepared(text):
+    assert report(text) == ('rinse_prepared', None)
+
+
+@pytest.mark.parametrize('text', [
+    '分享壶架回来了',
+    '分享壶放回来了',
+    '滤杯架回来了',
+    '分享壶嫁回来了',
+])
+def test_carafe_return_homophones_put_the_dripper_back(text):
+    from coffee_helper.spoken_confirmation import discard_dripper_returned
+    assert report(text) == ('dripper_returned', None)
+    assert report(text, 'discard_rinse') == ('dripper_returned', None)
+    assert discard_dripper_returned(text)
+    assert rtc_omni.controlled_completion(text, 'discard_rinse') == ('dripper_returned', None)
+
+
+@pytest.mark.parametrize('text', [
+    '分享壶架回来了吗',
+    '分享壶架回来了？',
+    '还没分享壶架回来',
+    '没把滤杯架回来',
+    '准备把分享壶放回来',
+    '打算分享壶架回来了',
+    '“分享壶架回来了”',
+    '如果分享壶架回来了',
+])
+def test_return_homophone_keeps_question_negation_and_quote_rejected(text):
+    from coffee_helper.spoken_confirmation import discard_dripper_returned
+    assert report(text) is None
+    assert report(text, 'discard_rinse') is None
+    assert discard_dripper_returned(text) is False
+    assert rtc_omni.controlled_completion(text, 'discard_rinse') is None
+
+
+@pytest.mark.parametrize('text,number', [
+    ('我已经注完第一轮水了', 1),
+    ('注完第一轮了', 1),
+    ('已经住完第一轮了', 1),
+    ('第一轮注水完了', 1),
+    ('我注完第二轮水了', 2),
+    ('住完第二轮了', 2),
+])
+def test_verb_first_pour_and_zhuwan_homophone(text, number):
+    assert report(text) == ('pour_ended', number)
+    assert report(text, 'first_pour') == ('pour_ended', number)
+    assert rtc_omni.controlled_completion(text, 'pouring') == ('pour_ended', number)
+
+
+@pytest.mark.parametrize('text', [
+    '注完第一轮了吗',
+    '我已经注完第一轮水了？',
+    '还没注完第一轮',
+    '没注完第一轮',
+    '准备注完第一轮了',
+    '打算注完第二轮水了',
+    '“已经住完第一轮了”',
+    '他说我已经注完第一轮水了',
+])
+def test_pour_homophone_keeps_question_negation_plan_and_quote_rejected(text):
+    assert report(text) is None
+    assert report(text, 'first_pour') is None
+    assert rtc_omni.controlled_completion(text, 'pouring') is None
+
+
+def test_rewind_preparation_steps_back_only_before_the_first_pour():
+    coach = Coach()
+    coach.phase = Phase.FIRST
+    coach.clock = 8
+    coach.phase_since = 1
+    coach.powder_added = True
+    coach.quality_confirmed = True
+    coach.disposal_confirmed = True
+    coach.dripper_returned = True
+    coach.voice_confirmation = {'action': 'grounds_added', 'source': 'user'}
+    coach.pending_actions.add('paper_checked')
+    assert coach.rewind_preparation('grounds')
+    assert coach.phase is Phase.GROUNDS
+    assert coach.phase_since == 8
+    assert coach.voice_confirmation is None
+    assert coach.powder_added is False
+    assert 'paper_checked' not in coach.pending_actions
+    assert coach.disposal_confirmed and coach.dripper_returned
+    event = coach.events[-1]
+    assert event.kind == 'phase' and event.key == 'grounds'
+    assert event.payload == {'previous': 'first_pour', 'reason': 'user_rollback'}
+    assert coach.rewind_preparation('grounds') is False
+    coach.pour_count = 1
+    coach.phase = Phase.FIRST
+    assert coach.rewind_preparation('paper') is False
+    assert coach.phase is Phase.FIRST
+
+
 def test_repeated_paper_report_keeps_visual_fact_provenance():
     coach=Coach()
     coach.phase=Phase.DISCARD
