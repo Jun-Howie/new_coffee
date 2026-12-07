@@ -1302,7 +1302,7 @@ class _ScriptedConnect:
 def test_warm_prefix_sends_the_camera_configuration_and_bootstrap_jpeg(monkeypatch, last):
     import io
     from PIL import Image
-    from coffee_helper.vision import validate_jpeg
+    validate_jpeg = rtc_omni.validate_jpeg
     socket = _ScriptedSocket([
         json.dumps({'type': 'session.created', 'epoch': 1}),
         json.dumps({'type': 'session.updated'}),

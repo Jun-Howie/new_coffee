@@ -89,7 +89,10 @@ def report(live, text, connection):
     text = re.sub(r'[，,、\s]+(?:你)?(?:帮我)?(?:看一下|看看|确认一下)(?:呢|吧)?[。！!]*$', '', text)
     text = re.sub(r'^(滤纸|滤杯)也', r'\1', text)
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
-    explicit = spoken_confirmation.report(text, phase)
+    # Bare "放好了/摆好了/架好了" during setup is only the action just heard.
+    # spoken_confirmation still accepts those phrases when the caller passes the phase.
+    elliptical = re.fullmatch(r'(?:我)?(?:已经)?(?:放好了|摆好了|架好了)[。！!]*', text)
+    explicit = None if elliptical and phase in ('acquire', 'dripper') else spoken_confirmation.report(text, phase)
     if explicit:
         return explicit
     if phase == 'discard_rinse' and spoken_confirmation.discard_dripper_returned(text):

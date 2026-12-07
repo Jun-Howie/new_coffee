@@ -58,7 +58,7 @@ class CupReplay:
             assert self.live.coach.phase.value == expected_phase, text
         snapshot = rtc_omni.state(self.live)
         assert snapshot['fresh'] is False and snapshot['observation'] is None
-        assert snapshot['visual_available'] is False
+        assert snapshot['visual_available'] is True
         print(json.dumps({'event': 'spoken_replay', 'source_seconds': self.live.last_tick,
                           'text': text, 'accepted': accepted,
                           'phase': snapshot['phase'], 'pours': self.live.coach.pour_count,

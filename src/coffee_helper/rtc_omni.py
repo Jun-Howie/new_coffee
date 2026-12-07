@@ -5,6 +5,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import io
 import json
 import os
 import re
@@ -13,12 +14,19 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
+from PIL import Image
 from websockets.asyncio.client import connect
 
 from . import bean_dialogue, rtc_relay, spoken_confirmation, focused_question, omni_preparation, omni_clarification
 from .beans import BEANS
 from . import omni_brew_workflow
-from .vision import validate_jpeg
+
+def validate_jpeg(data: bytes):
+    if not 100<len(data)<=2*1024*1024:raise ValueError('invalid frame size')
+    with Image.open(io.BytesIO(data)) as image:
+        if image.format!='JPEG' or image.width*image.height>4096*2160:raise ValueError('invalid image')
+        image.verify()
+
 
 ENDPOINT = 'ws://127.0.0.1:30015/v1/realtime'
 # Lip frames and camera JSON can exceed the previous 512 KiB downlink cap.
@@ -479,9 +487,11 @@ def accept_step_report(live, action, *, turn_id, round_number):
         criterion = NATIVE_PREPARATION_FACTS.get(action)
         facts = (current_native_proof(live) or {}).get('facts', {})
         visual = facts.get(criterion) if criterion else None
+        # A fresh yes/no owns that preparation fact. Pour, level, and finish
+        # reports have no camera criterion, so speech still advances them.
         # Distant frames often miss wet white paper or clear rinse water disposal.
         subtle_prep_spoken = action in ('paper_rinsed', 'rinse_prepared', 'rinse_discarded') and visual == 'no'
-        if not subtle_prep_spoken and (not criterion or visual in ('yes', 'no')):
+        if criterion and not subtle_prep_spoken and visual in ('yes', 'no'):
             return False
     accepted = live.coach.confirm_spoken(action, turn_id=turn_id, evidence={}, round_number=round_number)
     if accepted and stage and live.coach.phase != previous:

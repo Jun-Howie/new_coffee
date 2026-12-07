@@ -1,5 +1,6 @@
 """Read-only interpretation of the tasting menu before a brew is selected."""
 import re
+import secrets
 
 from .beans import BEANS
 
@@ -77,6 +78,38 @@ def safe_fallback_proposal(text, proposal):
 
 
 PLAYFUL_REFUSAL = '你他妈故意来找茬是不是？信不信我找一车牛来弄你丫的！'
+
+
+BREW_OPENING = '别管桌上其他家伙事儿，先把玻璃分享壶放稳，再把白色滤杯稳稳架在壶口，咱们马上开冲！'
+SETUP_OPENING = '先把玻璃分享壶放稳，再把白色滤杯稳稳架在壶口，咱们马上开冲！'
+
+
+def bean_opening(bean):
+    notes = bean.get('tastingNotes') or []
+    flavor = notes[0] if notes else '自己的风味'
+    if secrets.randbelow(8) == 0:
+        greeting = secrets.choice((
+            '今天给自己留点喝咖啡的时间，咱们慢慢来。',
+            '这杯你来动手，我来陪聊，冲完一起看看成果。',
+            '咖啡豆已经选好了，今天的小小期待就从这一杯开始。',
+        ))
+        taste = f'这支豆有{flavor}的风味线索，等会儿一起尝尝。' if notes else '等会儿一起尝尝这支豆的滋味。'
+        invitation = secrets.choice((
+            '拿不准就直接问我。',
+            '想插句话随时开口，我听着呢。',
+            '每一步我陪着你，咱们轻松开冲。',
+        ))
+        return '好，今天选' + bean['name'] + '。' + greeting + taste + invitation + SETUP_OPENING
+    openings = (
+        BREW_OPENING,
+        f'别看说明书啦，咱先打个赌，一滴糖不加，一起试着把这支豆子的{flavor}和甜感冲出来。'
+        '你平时喝咖啡是怕酸还是怕苦？' + SETUP_OPENING,
+        '上场前先验验货，我说话时你随时可以插嘴，咖啡问题尽管问，咱们边聊边冲。'
+        + SETUP_OPENING,
+        '新手有个容易踩的坑：润完滤纸忘了倒掉壶里的水。今天我陪你盯着步骤，'
+        '该停水就提醒你，有问题随时张嘴问。' + SETUP_OPENING,
+    )
+    return '好，今天选' + bean['name'] + '。' + secrets.choice(openings)
 
 
 def playful_refusal(text, context, used=False):

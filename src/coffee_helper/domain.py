@@ -283,6 +283,16 @@ class Coach:
         self.speech_delivery[str(event_id)]={'state':str(status),'t':float(t)}
         if len(self.speech_delivery)>100:self.speech_delivery.pop(next(iter(self.speech_delivery)))
 
+    def release_bloom(self, t):
+        """Move from bloom wait to the next pour once that timer has elapsed.
+
+        This does not invent a pour, a water level, or a finish. Those stay
+        spoken or visual reports.
+        """
+        if self.phase==Phase.WAIT and self.deadline is not None and t>=self.deadline:
+            self.transition(Phase.NEXT,'bloom_timer_elapsed')
+            self.say(self.readiness_key('ready'),priority=1,evidence_t=self.deadline,timer_deadline=self.deadline)
+
     def tick(self,t):
         if not math.isfinite(t) or t < self.clock:return []
         start=len(self.events);self.clock=t
@@ -292,9 +302,7 @@ class Coach:
             self.resume_pending=False;self.drain_deadline=self.saved_drain_deadline
             self.saved_drain_deadline=None;self.resume_suspected_at=None
             self._event('timer','drawdown_suspicion_expired')
-        if self.phase==Phase.WAIT and self.deadline is not None and t>=self.deadline:
-            self.transition(Phase.NEXT,'bloom_timer_elapsed')
-            self.say(self.readiness_key('ready'),priority=1,evidence_t=self.deadline,timer_deadline=self.deadline)
+        self.release_bloom(t)
         if self.phase==Phase.DRAIN and self.drain_deadline is not None and t>=self.drain_deadline and not self.timed_completion:
             self.timed_completion=True
             # This is an anticipatory message, NOT physical completion.

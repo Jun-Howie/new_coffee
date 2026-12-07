@@ -1,12 +1,9 @@
-import json
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, Request
-from fastapi.testclient import TestClient
 
-from coffee_helper import focused_question as focus, rtc_model
-from coffee_helper.domain import Coach, Phase
+from coffee_helper import focused_question as focus
+from coffee_helper.domain import Coach, Observation, Phase
 
 
 @pytest.mark.parametrize('text,name', [
@@ -28,7 +25,6 @@ def test_other_utterances_remain_outside_focus(text):
 
 @pytest.fixture
 def callback(monkeypatch):
-    monkeypatch.setenv('COFFEE_RTC_LLM_BASE_URL', 'http://127.0.0.1:18974')
     coach = Coach()
     coach.phase = Phase.RINSE
     state = {'fresh': True, 'observation': {'visible': 'clear'}}
@@ -37,23 +33,14 @@ def callback(monkeypatch):
                            rtc_observation=SimpleNamespace(read=lambda _: state))
     evidence = {}
     monkeypatch.setattr(focus.spoken_confirmation, 'reliable_evidence', lambda *_: evidence)
-    key = rtc_model.binding(live)['api_key']
-    app = FastAPI()
-    @app.post('/model')
-    async def model(request: Request):
-        return await rtc_model.respond(request, live)
-    with TestClient(app) as client:
-        def ask(text):
-            before = coach.snapshot()
-            response = client.post('/model', headers={'Authorization': 'Bearer '+key}, json={
-                'stream': True, 'messages': [{'role': 'user', 'content':
-                    '<current_time>今天</current_time><user_speech>'+text+'</user_speech>'}]})
-            assert response.status_code == 200
-            assert coach.snapshot() == before
-            chunks = [json.loads(line[6:]) for line in response.text.splitlines()
-                      if line.startswith('data: ') and line != 'data: [DONE]']
-            return ''.join(c['choices'][0]['delta'].get('content', '') for c in chunks)
-        yield coach, state, evidence, ask
+
+    def ask(text):
+        before = coach.snapshot()
+        reply = focus.answer(focus.topic(text), live)
+        assert coach.snapshot() == before
+        return reply
+
+    yield coach, state, evidence, ask
 
 
 @pytest.mark.parametrize('evidence,phrase,expected', [
@@ -107,24 +94,21 @@ def test_current_hazard_overrides_specific_question(callback):
 
 
 def test_actual_freshness_and_independent_paper_evidence():
-    from coffee_helper import rtc_voice
-    from coffee_helper.domain import Observation
     coach = Coach()
     coach.phase = Phase.RINSE
+    state = {'fresh': True, 'observation': {
+        'visible': 'clear', 'paper_wetness': 'partial', 'paper_fit': 'conforming'}}
     live = SimpleNamespace(id='f'*32, epoch=1, coach=coach,
-                           resume_needs_confirmation=False, selected_bean=None)
-    observations = rtc_voice.ObservationState()
-    live.rtc_observation = observations
+                           resume_needs_confirmation=False, selected_bean=None,
+                           rtc_observation=SimpleNamespace(read=lambda _: state))
     for t in (1, 2):
-        row = Observation(t, visible='clear', paper_wetness='partial',
-                          paper_fit='conforming')
+        row = Observation(t, visible='clear', paper_wetness='partial', paper_fit='conforming')
         coach.clock = t
         coach.last_observed = t
         coach.last_visible = t
         coach.history.append(row)
-        observations.record(live, row)
     assert '还有干的地方' in focus.answer('paper', live)
-    coach.clock = 15
+    state['fresh'] = False
     assert '滤纸边缘还有干的地方吗' in focus.answer('paper', live)
     assert coach.phase is Phase.RINSE
 

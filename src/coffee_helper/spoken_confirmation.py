@@ -87,15 +87,19 @@ def report(text, phase=None):
     if not text:
         return None
     if re.search(r'[?？]', text):
-        # Allow declarative completion after an inspection question such as "你看到没有？我已经冲湿了。"
+        # A finished report may follow a bare visual check ("你看到没有？我已经冲湿了。").
+        # An uncertain step question ("贴好了吗？") does not unlock the words after it.
         parts = re.split(r'(?<=[？?。！!；;\n])', text)
-        for part in parts:
-            part = part.strip()
-            if not part or re.search(r'[?？]', part):
-                continue
-            hit = report(part, phase)
-            if hit:
-                return hit
+        questions = [part.strip() for part in parts if part.strip() and re.search(r'[?？]', part)]
+        inspection = re.compile(r'^(?:你)?(?:看到没有|看到了吗|看见了吗|看见没有)[？?]+$')
+        if questions and all(inspection.fullmatch(part) for part in questions):
+            for part in parts:
+                part = part.strip()
+                if not part or re.search(r'[?？]', part):
+                    continue
+                hit = report(part, phase)
+                if hit:
+                    return hit
         return None
     if _CLAUSE_REJECT.search(text):
         return None

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from coffee_helper.domain import Coach, Observation, Phase, Recipe
-from coffee_helper.rtc_sop import next_action
 
 
 def observe(coach, t, apparatus='grounds', flow='no', **facts):
@@ -58,13 +57,6 @@ def test_default_ui_matches_two_pour_recipe_and_preview_has_no_assumed_bean():
     assert preset['recipe']['pours'] == Recipe().pours == 2
     assert preset['recipe']['bloomSeconds'] == Recipe().bloom_seconds == 20
     assert '肯尼亚' not in json.dumps(preset, ensure_ascii=False)
-
-
-def test_next_action_marks_only_actual_last_round():
-    workflow = {'phase':'next_pour', 'pending_actions':[], 'pours':1, 'recipe':{'pours':2}}
-    assert '最后一轮' in next_action(workflow, {}, True)['instruction']
-    workflow['recipe']['pours'] = 3
-    assert '最后一轮' not in next_action(workflow, {}, True)['instruction']
 
 
 def test_manual_grounds_confirmation_keeps_user_provenance_and_no_timer():

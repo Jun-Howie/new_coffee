@@ -77,9 +77,9 @@ def test_omni_lip_sync_flag_and_public_config(monkeypatch, value, enabled):
     assert public['provider'] == 'omni'
     assert public['lipSync'] is enabled
     assert public['transport'] == 'websocket'
-    monkeypatch.setenv('COFFEE_RTC_PROVIDER', 'legacy')
-    legacy = rtc_voice.public_config() or {}
-    assert 'lipSync' not in legacy
+    monkeypatch.setenv('COFFEE_RTC_PROVIDER', 'off')
+    disabled = rtc_voice.public_config() or {}
+    assert disabled == {} and 'lipSync' not in disabled
 
 
 def _live():
@@ -311,7 +311,7 @@ class _Params:
 def test_serve_forwards_lip_sync_and_drops_retired_visemes(monkeypatch):
     from websockets.asyncio.server import serve as serve_ws
 
-    relay = rtc_relay.RelayState()
+    relay = rtc_relay.RelaySession()
     issued = relay.issue(
         {'value': 'upstream-secret', 'expires_at': int(time.time()) + 60},
         'https://localhost', 1, 'omni')
