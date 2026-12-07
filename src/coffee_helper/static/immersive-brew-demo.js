@@ -1,43 +1,33 @@
-import {createBrewDemo as createLegacyDemo} from './brew-demo.js';
 import {createImmersiveStageAdapter} from './immersive-stage-adapter.js';
 
-/** Keep the live stage independent from the voice connection and preview controls. */
+/** WebGPU stage only. A missing GPU or a failed scene never mounts a WebGL rig. */
 export function createBrewDemo(host, options = {}) {
-  const {preview = false, loadStage = () => import('./stage-webgpu/index.js'),
-    createAdapter = createImmersiveStageAdapter, createLegacy = createLegacyDemo,
+  const {loadStage = () => import('./stage-webgpu/index.js'),
+    createAdapter = createImmersiveStageAdapter,
     supportsWebGPU = () => globalThis.isSecureContext && Boolean(globalThis.navigator?.gpu),
-    ...legacyOptions} = options;
-  if (preview || !supportsWebGPU()) return createLegacy(host, {...legacyOptions,
-    onStatus: event => {
-      if (event.status === 'ready') host.dataset.rigRenderer = 'webgl';
-      options.onStatus?.(event);
-    }});
+  } = options;
 
-  let legacy = null, stage = null, adapter = null, loading = null, generation = 0;
+  let stage = null, adapter = null, loading = null, generation = 0;
   let state = null, stateOptions = {}, track = null, speaking = 0, mood = null;
   let lastPlayback = null, lastHold = null, voiceStatus = null, held = false;
   let lipMode = null, lipFrame = null, lipWeights = null;
-  let motionContext = {}, lastShown = null;
+  let motionContext = {};
   let pendingStage = null;
   let pendingStageDemo = null;
-  const fallback = () => {
-    if (!legacy) {
-      legacy = createLegacy(host, {...legacyOptions, onStatus: event => {
-        if (event.status === 'ready') host.dataset.rigRenderer = 'webgl';
-        options.onStatus?.({...event, fallback: true});
-      }});
-      legacy.setLipsyncTrack?.(track);
-      legacy.setSpeaking?.(speaking);
-      if (mood) legacy.setMood?.(mood);
-    }
-    return legacy;
-  };
+  let unavailable = false;
+
   function status(value) {
     host.dataset.rigStatus = value;
-    options.onStatus?.({status: value, fallback: value === 'unavailable'});
+    options.onStatus?.({status: value, fallback: false});
   }
+  function markUnavailable() {
+    unavailable = true;
+    status('unavailable');
+  }
+  if (!supportsWebGPU()) markUnavailable();
+
   async function ensure() {
-    if (stage || legacy) return stage || legacy;
+    if (unavailable || stage) return stage;
     if (loading) return loading;
     const own = generation;
     status('loading');
@@ -45,17 +35,17 @@ export function createBrewDemo(host, options = {}) {
       let candidate;
       try {
         const module = await loadStage();
-        if (own !== generation) return null;
+        if (own !== generation || unavailable) return null;
         candidate = module.createBrewStage(host, {fitViewport: true});
         pendingStage = candidate;
         await candidate.ready;
-        if (own !== generation) return null;
+        if (own !== generation || unavailable) return null;
         pendingStage = null;
         stage = candidate;
         const enterStage = stage.enterStage.bind(stage);
-        stage.enterStage = (id, options) => {
+        stage.enterStage = (id, stageOptions) => {
           host.dataset.stage = id;
-          return enterStage(id, options);
+          return enterStage(id, stageOptions);
         };
         adapter = createAdapter(stage);
         host.dataset.rigRenderer = 'webgpu';
@@ -83,13 +73,11 @@ export function createBrewDemo(host, options = {}) {
         return stage;
       } catch (_) {
         if (own !== generation) return null;
-        candidate?.dispose?.();
+        try { candidate?.dispose?.(); } catch (_) {}
         pendingStage = null;
         stage = adapter = null;
-        status('unavailable');
-        const model = fallback();
-        if (state) model.show?.(legacyStep(state), {});
-        return model;
+        markUnavailable();
+        return null;
       } finally {
         if (own === generation) loading = null;
       }
@@ -112,36 +100,24 @@ export function createBrewDemo(host, options = {}) {
     stage?.setLipFrame52?.(null);
     pendingStage?.setLipFrame52?.(null);
   }
-  function legacyStep(snapshot) {
-    return ({acquire:'dripper',dripper:'dripper',paper:'paper',rinse:'rinse',
-      discard_rinse:'discard',grounds:'grounds',first_pour:'first_pour',
-      pouring:snapshot.pours > 1 ? 'next_pour' : 'first_pour',wait:'bloom',
-      intermediate_wait:'next_pour',next_pour:'next_pour',drawdown:'drawdown',done:'drawdown'})[snapshot.phase] || 'dripper';
-  }
   return {
     prepareStart() {
       clearLipFrame();
-      if (stage) return 'webgpu';
-      generation++;
-      pendingStage?.dispose(); pendingStage = null;
-      loading = null;
-      const model = fallback();
-      if (lastShown) model.show(lastShown.step, lastShown.context);
-      else if (state) model.show?.(legacyStep(state), motionContext);
-      return 'webgl';
+      if (unavailable) return 'unavailable';
+      return 'webgpu';
     },
     applyServerState(next, nextOptions = {}) {
-      state = next; stateOptions = {...nextOptions, interrupted: nextOptions.interrupted || Boolean(globalThis.document?.hidden)};
+      state = next;
+      stateOptions = {...nextOptions, interrupted: nextOptions.interrupted || Boolean(globalThis.document?.hidden)};
       if (adapter) adapter.applyServerState(next, stateOptions);
-      else if (!legacy && nextOptions.active !== false) void ensure();
+      else if (!unavailable && nextOptions.active !== false) void ensure();
     },
     applyPlayback(event) {
       if (event.type === 'start') {
         lastPlayback = event; lastHold = null; held = false;
         host.dataset.rigSpeaking = String(speaking > 0);
         stage?.setSpeaking(speaking);
-      }
-      else if (event.type === 'end' && lastPlayback?.playbackId === event.playbackId) {
+      } else if (event.type === 'end' && lastPlayback?.playbackId === event.playbackId) {
         lastPlayback = lastHold = null;
       }
       if (event.type === 'hold') {
@@ -153,40 +129,40 @@ export function createBrewDemo(host, options = {}) {
       } else if (event.type === 'end') held = false;
       adapter?.applyPlayback(event);
     },
-    show(step, context) {
-      lastShown = {step, context};
-      if (legacy) return legacy.show(step, context);
+    show() {
+      if (unavailable) return;
       if (!state?.phase && stateOptions.active !== false) void ensure();
     },
-    play(step, settings) {
-      lastShown = {step, context: settings?.context || motionContext};
-      if (legacy) return legacy.play(step, settings);
-      if (!state?.phase && stateOptions.active !== false) void ensure();
-      return Promise.resolve({reason: 'completed'});
+    play() {
+      if (!unavailable && !state?.phase && stateOptions.active !== false) void ensure();
+      return Promise.resolve({reason: unavailable ? 'unavailable' : 'completed'});
     },
     applyVoiceStatus(value) { voiceStatus = value; forwardVoiceStatus(value); },
-    demonstrateStage(stageId, options = {}) {
-      if (adapter?.demonstrate) return adapter.demonstrate(stageId, options);
-      if (legacy) return;
-      pendingStageDemo = {stageId, options};
+    demonstrateStage(stageId, stageOptions = {}) {
+      if (unavailable) return;
+      if (adapter?.demonstrate) return adapter.demonstrate(stageId, stageOptions);
+      pendingStageDemo = {stageId, options: stageOptions};
       if (stateOptions.active !== false) void ensure();
     },
+    highlight(target, highlightOptions) {
+      if (stage?.highlight) return stage.highlight(target, highlightOptions);
+      return false;
+    },
     replay() { return stage?.replay(); },
-    stop() { legacy?.stop(); },
     pause() {
       clearLipFrame();
-      legacy?.stop();
       if (state && adapter) adapter.applyServerState(state, {...stateOptions, interrupted: true});
     },
-    setContext(context) { motionContext = {...context}; legacy?.setContext?.(context); },
+    stop() {},
+    setContext(context) { motionContext = {...context}; },
     setLipsyncTrack(value) {
       track = value?.readyState === 'ended' ? null : value;
-      stage?.setLipsyncTrack(track); legacy?.setLipsyncTrack?.(track);
+      stage?.setLipsyncTrack(track);
     },
     setSpeaking(value) {
       speaking = Math.max(0, Math.min(1, Number(value) || 0));
       host.dataset.rigSpeaking = String(!held && speaking > 0);
-      stage?.setSpeaking(held ? 0 : speaking); legacy?.setSpeaking?.(held ? 0 : speaking);
+      stage?.setSpeaking(held ? 0 : speaking);
     },
     setLipFrame52(values) {
       lipMode = 'frame';
@@ -200,19 +176,17 @@ export function createBrewDemo(host, options = {}) {
       stage?.setLipWeights?.(lipWeights);
       pendingStage?.setLipWeights?.(lipWeights);
     },
-    highlight(target, options) {
-      if (stage?.highlight) return stage.highlight(target, options);
-      return false;
-    },
-    setMood(value, holdMs) { mood = value; stage?.setMood(value, holdMs); legacy?.setMood?.(value, holdMs); },
-    setPaperCue(value) { legacy?.setPaperCue?.(value); },
+    setMood(value, holdMs) { mood = value; stage?.setMood(value, holdMs); },
+    setPaperCue() {},
     dispose() {
       generation++;
       clearLipFrame();
       pendingStage?.dispose(); pendingStage = null;
-      adapter?.dispose?.(); stage?.dispose(); legacy?.dispose();
-      stage = adapter = legacy = loading = null; pendingStageDemo = null;
-      state = lastPlayback = lastHold = track = voiceStatus = null; motionContext = {}; lastShown = null; speaking = 0; held = false;
+      adapter?.dispose?.(); stage?.dispose();
+      stage = adapter = loading = null;
+      pendingStageDemo = null;
+      state = lastPlayback = lastHold = track = voiceStatus = null;
+      motionContext = {}; speaking = 0; held = false;
       delete host.dataset.rigRenderer;
       delete host.dataset.stage;
       host.dataset.rigSpeaking = 'false';

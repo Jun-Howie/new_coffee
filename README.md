@@ -16,7 +16,7 @@
                                                               │ immersive-frontend           │
                                                               │ WebGPU 3D 舞台 · 11 个阶段    │
                                                               │ ARKit 52 → aa/ee/ih/oh/ou    │
-                                                              │ 无 WebGPU 时回退旧 WebGL 演示 │
+                                                              │ 无 WebGPU 时标记不可用，不回退 WebGL │
                                                               └──────────────────────────────┘
 ```
 
@@ -27,7 +27,7 @@
 - Python 3.12（`pyproject.toml` 声明 `>=3.10`，本机按 3.12 建虚拟环境）
 - Node.js `>= 22.13.0`
 - `corepack pnpm`（`frontend/package.json` 的 `packageManager` 为 pnpm 11）
-- 支持 WebGPU 的 Chrome / Edge。页面必须走 `https://` 或 `localhost` / `127.0.0.1`。明文局域网 IP 没有 `navigator.gpu`，舞台会落到旧 WebGL 演示
+- 支持 WebGPU 的 Chrome / Edge。页面必须走 `https://` 或 `localhost` / `127.0.0.1`。明文局域网 IP 没有 `navigator.gpu`，舞台标记为不可用，步骤文字和 Omni 语音仍可使用
 
 ## 安装
 
@@ -124,7 +124,7 @@ cd frontend && node --test tests/*.mjs
 ## 现场验收
 
 - [ ] `http://127.0.0.1:18875/stage` 登录后画布铺满容器。缩放窗口时小熊和九件器具不被裁成一条。
-- [ ] 开发者工具里舞台宿主为 `data-rig-renderer="webgpu"`。关掉 WebGPU 或用非安全来源打开时，同一页面落到 `webgl`，服务不报 500。
+- [ ] 开发者工具里舞台宿主为 `data-rig-renderer="webgpu"`。关掉 WebGPU 或用非安全来源打开时，宿主为 `data-rig-status="unavailable"`，不创建 WebGL，服务不报 500。
 - [ ] 选豆阶段舞台是 `idle`。滤杯放到分享壶口后进入 `place_dripper`，之后纸、润纸、倒废水、加粉、注水、闷蒸、等水位、滴滤、出杯与 [阶段表](docs/INTERFACE_AUDIT.md) 一致。
 - [ ] 注水过程中段循环不断流。正常停水后小熊先收壶，再进入闷蒸，而不是硬切静止帧。
 - [ ] 注水中触发停水告警（`owner` 为 `safety`）时水流停下。同时有语音（`rtc-voice`）时，告警解除后倾听或回答还在。

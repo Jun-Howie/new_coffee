@@ -1,10 +1,4 @@
 import {createBrewDemo} from './immersive-brew-demo.js';
-import {
-  GOLDEN_OPENINGS,
-  BEAR_POKE_LINES,
-  createSoundEffects,
-  createBearistaVoice,
-} from './bearista-voice.js';
 
 const $ = id => document.getElementById(id);
 
@@ -139,7 +133,8 @@ export function createAutoPreview({steps, voice, onStep = () => {}, onState = ()
   return {start, stop, state};
 }
 
-export async function createBrewGuide({preview = false, voice} = {}) {
+export async function createBrewGuide() {
+  const preview = false;
   const response = await fetch('/static/brew-guide.json?v=2', {credentials: 'same-origin'});
   if (!response.ok) throw Error('教学内容暂时无法加载，请刷新重试。');
   const {steps, recipe = {grams: 20, bloomSeconds: 20, pours: 2}} = await response.json();
@@ -162,7 +157,7 @@ export async function createBrewGuide({preview = false, voice} = {}) {
     retiredPlaybacks.add(id);
     if (retiredPlaybacks.size > 64) retiredPlaybacks.delete(retiredPlaybacks.values().next().value);
   }
-  let selectedGoldenId = GOLDEN_OPENINGS[0].id;
+  let selectedGoldenId = null;
 
   const SPEECH_KEY_MAP = {
     start: {stepId: 'dripper', mood: 'happy', tag: '🎙️ 小熊开场带冲'},
@@ -210,10 +205,8 @@ export async function createBrewGuide({preview = false, voice} = {}) {
   };
 
 
-  const sfx = createSoundEffects();
-  // Local tones must never overlap the live RTC microphone/playback path.
-  sfx.setMuted(true);
-  const bearVoice = createBearistaVoice({voice, canSpeak: () => preview});
+  const sfx = {setMuted() {}, celebrate() {}, stepChange() {}, pop() {}, giggle() {}, bargeIn() {}, tick() {}, stopCallout() {}};
+  const bearVoice = {speak() {}, cancel() {}, setEnabled() {}, isEnabled() { return false; }, isAvailable() { return false; }, canAwait() { return false; }};
   for (const element of document.querySelectorAll('[data-preview-only]')) {
     element.hidden = !preview;
     if ('disabled' in element) element.disabled = !preview;

@@ -123,7 +123,7 @@ createBrewStage(hostElement, {
 | 契约 | 实现 | 状态 |
 | --- | --- | --- |
 | `highlight(target, { selection })` 返回布尔。十个目标：`carafe`、`kettle`、`dripper`、`paper`、`mat`、`dock`、`rack`、`pail`、`dose_cup`、`cup` | `scene-controller.js` 的 `targets` 与手册同名。未知目标返回 `false`。`selection: true` 时高亮队列只留最新项 | 对齐 |
-| 页面转发 | `immersive-brew-demo.highlight` 在 WebGPU 舞台上调用；旧 WebGL 演示返回 `false` | 对齐 |
+| 页面转发 | `immersive-brew-demo.highlight` 在 WebGPU 舞台就绪后调用；舞台未就绪时返回 `false` | 对齐 |
 | `updateTelemetry({ remaining, stepElapsed })` 不打断动作 | 适配器每拍把 `state.remaining`、`state.step_elapsed`（有限数）送入。闷蒸剩余也可由工作流投影 `remaining` 提供 | 对齐 |
 | `setMood(mood, holdMs = 3600)`：`listening`/`alert`、`happy`、`excited`/`playful`、`warm`、`null`。动作、飞跃或 `speaking > 0` 时手势让位 `Idle`。`holdMs <= 0` 一直保持 | `brew-stage.js` `setMood` 用定时器保持；`immersive-brew-demo` 在舞台就绪后补发缓存的情绪。口播层 `brew-guide.js` 仍调用 `setMood` | 对齐 |
 
@@ -183,7 +183,7 @@ createMultiVowelApplier
 | 七帧着色器预热，且帧间让出事件循环 | `scene-controller.js` 的 `warmupFrames` 共 7 帧：放杯、润纸、两帧首轮注水、等水位、倒废水、出杯。每帧前 `await new Promise(resolve => setTimeout(resolve, 0))`，让 RTC 采集和 `playback.ack` 插队。预热姿势与顺序不变 | 对齐 |
 | WebGPU 需要安全上下文 | `immersive-brew-demo.js`：`isSecureContext && navigator.gpu`。明文局域网 HTTP 不会进 WebGPU | 对齐 |
 | 舞台内部不做 WebGL 渲染 | `createPourScene` 发现后端不是 WebGPU 就抛错；`renderer: 'webgl'` 抛错 | 对齐于手册 |
-| 页面级旧舞台降级 | `stage.ready` reject，或环境没有 WebGPU 时，`createBrewDemo` 改挂 `brew-demo.js`，`dataset.rigRenderer = 'webgl'` | 扩展。降级发生在沉浸适配器外，不在 `createBrewStage` 内 |
+| 页面不回退 WebGL | `!supportsWebGPU()` 或 `stage.ready` reject 时，`createBrewDemo` 设 `dataset.rigStatus = 'unavailable'`，并调用 `onStatus({ status: 'unavailable', fallback: false })`。不创建旧 WebGL rig | 对齐 |
 | `AudioContext` 要用户手势后才 `running` | `createLipsync` 在挂轨时 `resume()`。原生口型不依赖分析器，RMS 回退依赖 context 已运行 | 对齐 |
 | 画中画尺寸 | 宽为画布 30%，宽高比 1.5，距顶 11%，距左右 2.5% | 对齐 |
 

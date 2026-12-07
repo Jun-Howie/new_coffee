@@ -27,13 +27,10 @@
       </div>
     </div>
     <div class="header-right">
-      <button id="bearVoiceToggle" data-preview-only hidden type="button" class="pill-btn voice-toggle-btn" aria-pressed="true">🔊 小熊语音：开</button>
-      <button id="toggleGoldenStage" data-preview-only hidden type="button" class="pill-btn golden-toggle-btn" aria-expanded="true">✨ 黄金 15 秒开场</button>
       <div class="header-actions live-only">
         <button id="start" class="primary" disabled>开始体验</button>
         <button id="stop" disabled>结束冲煮</button>
       </div>
-      <a id="openGuidePreview" class="preview-link" href="/?guidePreview=1">体验小熊互动演练 <span aria-hidden="true">↗</span></a>
       <div class="account-bar">
         <span id="account"></span>
         <button id="logout">退出登录</button>
@@ -49,71 +46,12 @@
   </section>
 
 
-  <div id="previewBanner" class="preview-banner" hidden>
-    <div class="preview-banner-copy">
-      <span class="preview-badge">🐻 拟人互动演练</span>
-      <strong>沉浸体验 Bearista 小熊带冲</strong>
-      <span>可切换 3 套黄金 15 秒开场、测试打断/拿错器具纠错，并带语音播报演练 9 个手冲步骤。</span>
-    </div>
-    <a id="exitGuidePreview" href="/">返回实时模式</a>
-  </div>
-
-  <!-- 演练预设：器具用到哪样讲哪样 -->
+  <!-- 本次冲煮预设 -->
   <section class="preset-strip" aria-label="本次冲煮预设">
     <div class="preset-chip"><span>🫘</span><strong>咖啡粉 20g</strong><small>已提前称好</small></div>
     <div class="preset-chip"><span>⚙️</span><strong>绿色磨豆机 7.0</strong><small>刻度已调好</small></div>
     <div class="preset-chip"><span>🌡️</span><strong>提前备好热水</strong><small>按实际配方准备</small></div>
     <div class="preset-chip preset-chip-accent"><span>🎙️</span><strong>免唤醒全双工语音</strong><small>器具用到再讲 · 全程卡秒</small></div>
-  </section>
-
-  <!-- 3 套「黄金 15 秒」开场互动舞台 -->
-  <section id="goldenStage" data-preview-only hidden class="golden-stage" aria-label="黄金 15 秒开场互动">
-    <div class="golden-header">
-      <div class="golden-title-block">
-        <span class="golden-eyebrow">⚡ 黄金 15 秒破冰 · 零科普直击反常识风味</span>
-        <h2>选一套开场白，体验预设互动脚本</h2>
-      </div>
-      <div id="goldenTabs" class="golden-tabs" role="tablist" aria-label="开场方案切换"></div>
-    </div>
-
-    <div class="golden-body">
-      <div class="golden-bear-column">
-        <button id="goldenBearBtn" type="button" class="golden-bear-card" title="点我戳一戳小熊">
-          <div class="golden-bear-ring">
-            <img src="/static/bearista-icon.png" alt="Bearista 小熊" class="golden-bear-img">
-          </div>
-          <span id="goldenMoodBadge" class="golden-mood-badge">🐻 正在看你拿豆袋…</span>
-        </button>
-        <span id="goldenTriggerHint" class="golden-trigger-hint"></span>
-      </div>
-
-      <div class="golden-dialogue-column">
-        <div class="golden-quote-card">
-          <div class="golden-quote-head">
-            <span id="goldenSchemeBadge" class="scheme-badge">方案 1 · 转化率最高</span>
-            <button id="goldenSpeakBtn" type="button" class="mini-speak-btn">🔊 播报开场白</button>
-          </div>
-          <p id="goldenQuote" class="golden-quote-text"></p>
-        </div>
-
-        <div class="golden-play-label">点击下方动作查看预设脚本（非真实识物或延迟测量）：</div>
-        <div id="goldenActions" class="golden-actions"></div>
-
-        <div id="goldenFeedback" class="golden-feedback" hidden aria-live="polite">
-          <div class="feedback-meta">
-            <span id="goldenFeedbackBadge" class="feedback-badge"></span>
-            <span id="goldenFeedbackLatency" class="feedback-latency"></span>
-          </div>
-          <p id="goldenFeedbackUser" class="feedback-user"></p>
-          <p id="goldenFeedbackReply" class="feedback-reply"></p>
-        </div>
-
-        <div class="golden-footer-cta">
-          <button id="goldenStartBrew" type="button" class="primary start-brew-cta">🚀 开始手冲演练</button>
-          <button id="goldenCollapseBtn" type="button" class="ghost-btn">收起开场舞台</button>
-        </div>
-      </div>
-    </div>
   </section>
 
   <section id="brewGuide" class="studio-grid" aria-labelledby="guideTitle">
@@ -136,9 +74,6 @@
             </div>
           </div>
           <div class="stage-controls">
-            <button id="autoVoiceBrewBtn" data-preview-only hidden type="button" class="pill-btn auto-brew-btn">▶ 自动预演 9 步</button>
-            <button id="bearPokeBtn" data-preview-only hidden type="button" class="pill-btn poke-btn" aria-label="戳一戳小熊互动">🐾 戳一戳</button>
-            <button id="bearSpeakStep" data-preview-only hidden type="button" class="pill-btn speak-step-btn" aria-label="语音播报当前步骤">🔊 听小熊讲</button>
             <button id="guideReplay" type="button" class="pill-btn" aria-label="重播当前手冲动作">↻ 重播这一步</button>
           </div>
         </div>
@@ -252,7 +187,6 @@
           <button type="button" data-guide-question="why">为什么这样做？</button>
           <button type="button" data-guide-question="check">怎样才算完成？</button>
           <button type="button" data-guide-question="next">下一步做什么？</button>
-          <button type="button" id="quickBargeInBtn" data-preview-only hidden class="barge-in-chip">⚡ 中途打断插嘴</button>
         </div>
       </section>
     </div>
@@ -300,23 +234,13 @@
           <p id="guideFallback" hidden></p>
         </div>
 
-        <!-- 演练模式专属：卡秒喊停互动倒计时 -->
-        <div id="simTimerBar" class="sim-timer-bar" hidden>
-          <button id="simCountdownBtn" type="button" class="sim-countdown-btn">⏱️ 体验小熊 5 秒卡秒喊停</button>
-          <span id="simCountdownReadout" class="sim-countdown-readout">准备卡秒</span>
-        </div>
-
         <div class="guide-buttons">
           <button id="guideWhy" type="button" aria-expanded="false">为什么这样做？</button>
           <button id="guideAsk" type="button">直接问小熊</button>
         </div>
         <div id="guideExplanation" class="guide-explanation" hidden aria-live="polite"></div>
 
-        <div class="preview-controls" id="guidePreviewControls" hidden>
-          <button id="guidePrevious" type="button">上一步</button>
-          <button id="guideNext" type="button" class="primary">我完成了，下一步 →</button>
-        </div>
-      </section>
+        </section>
 
       <!-- 视觉降级为紧凑型「环境感知输入」模块 -->
       <section class="vision-sensor-card live-only" aria-label="环境视觉感知输入">

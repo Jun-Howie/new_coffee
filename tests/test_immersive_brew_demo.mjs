@@ -41,20 +41,28 @@ test('dispose during loading releases late scene without reattaching state', asy
   assert.equal(calls.filter(row=>row[0]==='state').length,0);
 });
 
-test('preview and unsupported GPU use existing renderer', () => {
-  const legacy={show() {}};
-  for (const options of [{preview:true},{supportsWebGPU:()=>false}]) {
-    assert.equal(createBrewDemo(host(),{createLegacy:()=>legacy,...options}),legacy);
-  }
+test('missing WebGPU reports unavailable and does not build a fallback rig', () => {
+  const events=[];
+  const target=host();
+  let loads=0;
+  const demo=createBrewDemo(target,{supportsWebGPU:()=>false,onStatus:event=>events.push(event),
+    loadStage:async()=>{loads++;throw Error('must not load');}});
+  assert.equal(target.dataset.rigStatus,'unavailable');
+  assert.deepEqual(events.at(-1),{status:'unavailable',fallback:false});
+  demo.applyServerState({phase:'paper'},{active:true});
+  demo.show('dripper');
+  assert.equal(loads,0);
+  assert.equal(demo.highlight('kettle'),false);
 });
 
-test('failed GPU startup falls back after releasing failed scene', async () => {
-  const {demo,calls,stage} = fixture({createLegacy:()=>({show:()=>calls.push(['fallback']),
-    setLipsyncTrack(){},setSpeaking(){}})});
+test('failed GPU startup releases the scene and stays unavailable', async () => {
+  const events=[];
+  const {demo,calls,stage}=fixture({onStatus:event=>events.push(event)});
   stage.ready=Promise.reject(Error('GPU unavailable'));
   demo.applyServerState({phase:'paper'},{active:true}); await tick();
   assert.equal(calls.filter(row=>row[0]==='dispose').length,1);
-  assert.equal(calls.filter(row=>row[0]==='fallback').length,1);
+  assert.equal(calls.filter(row=>row[0]==='fallback').length,0);
+  assert.equal(events.filter(event=>event.status==='unavailable'&&event.fallback===false).length,1);
 });
 
 test('temporary microphone hold closes and restores mouth without stopping capture', async () => {
@@ -96,24 +104,21 @@ test('beats retain guide context and pause applies the existing state as interru
   assert.equal(calls.filter(x=>x[0]==='state').length,2);
 });
 
-test('start keeps a ready GPU scene and pins fallback during unfinished warmup', async () => {
+test('start keeps a ready or still-loading WebGPU scene', async () => {
   const ready=fixture();
   ready.demo.applyServerState({phase:'acquire'},{active:true});await tick();
   assert.equal(ready.demo.prepareStart(),'webgpu');
   assert.equal(ready.calls.filter(x=>x[0]==='dispose').length,0);
 
   let resolve;
-  const shown=[];
-  const slow=fixture({createLegacy:()=>({show:(...args)=>shown.push(args),setLipsyncTrack(){},
-    setSpeaking(){},dispose(){}})});
+  const slow=fixture();
   slow.stage.ready=new Promise(r=>{resolve=r;});
   slow.demo.show('paper',{grams:18});await tick();
-  assert.equal(slow.demo.prepareStart(),'webgl');
-  assert.deepEqual(shown,[['paper',{grams:18}]]);
-  assert.equal(slow.calls.filter(x=>x[0]==='dispose').length,1);
+  assert.equal(slow.demo.prepareStart(),'webgpu');
+  assert.equal(slow.calls.filter(x=>x[0]==='dispose').length,0);
   resolve();await tick();
   slow.demo.applyServerState({phase:'rinse'},{active:true});
-  assert.equal(slow.calls.filter(x=>x[0]==='state').length,0);
+  assert.equal(slow.calls.filter(x=>x[0]==='state').length,1);
 });
 
 test('inactive update after disposal does not restart GPU loading', async () => {

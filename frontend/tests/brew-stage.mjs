@@ -1243,53 +1243,38 @@ test('all 11 STAGE_IDS have valid declarative targetWorldState in both play and 
   }
 });
 
-test('brew-demo.js mounts createBrewStage + createServerStateAdapter when stage renderer exports them', async () => {
-  const { createBrewDemo } = await import('../../src/coffee_helper/static/brew-demo.js');
+test('the live page mounts the WebGPU stage and does not fall back to WebGL', async () => {
+  const source = await readFile(new URL('../../src/coffee_helper/static/immersive-brew-demo.js', import.meta.url), 'utf8');
+  assert.equal(source.includes('brew-demo.js'), false);
+  assert.equal(source.includes("rigRenderer = 'webgl'"), false);
+  const { createBrewDemo } = await import('../../src/coffee_helper/static/immersive-brew-demo.js');
   const host = { dataset: {} };
   const calls = [];
   const fakeStage = {
     ready: Promise.resolve({ renderer: 'webgpu' }),
-    on: () => () => {},
-    enterStage: (id, opts) => { calls.push(['enterStage', id, opts]); return Promise.resolve({ reason: 'completed' }); },
-    finishCurrentAction: () => { calls.push(['finishCurrentAction']); return Promise.resolve({ reason: 'completed' }); },
-    repositionUtensils: (t, o) => { calls.push(['repositionUtensils', t, o]); return Promise.resolve({ reason: 'completed' }); },
-    setInset: (p, o) => calls.push(['setInset', p, o]),
-    setInteraction: (k, o) => calls.push(['setInteraction', k, o]),
-    clearInteraction: o => calls.push(['clearInteraction', o]),
-    setHardBlocked: v => calls.push(['setHardBlocked', v]),
-    reset: o => { calls.push(['reset', o]); return Promise.resolve({ reason: 'completed' }); },
-    updateTelemetry: d => calls.push(['updateTelemetry', d]),
-    highlight: (t, o) => { calls.push(['highlight', t, o]); return true; },
-    pulseHighlight: (t, o) => { calls.push(['highlight', t, o]); return true; },
-    setLipsyncTrack: t => calls.push(['setLipsyncTrack', t]),
-    setSpeaking: s => calls.push(['setSpeaking', s]),
-    setMood: (m, h) => calls.push(['setMood', m, h]),
-    getState: () => ({ acting: false, flying: false, formation: 'A', stageId: 'idle' }),
+    on() {},
+    enterStage(id) { calls.push(['enterStage', id]); },
+    setLipsyncTrack() {},
+    setSpeaking() {},
+    setMood() {},
+    getState: () => ({ acting: false }),
     dispose: () => calls.push(['dispose']),
   };
   const demo = createBrewDemo(host, {
-    loadStageRenderer: async () => ({
-      createBrewStage: () => fakeStage,
-      createServerStateAdapter,
-    }),
+    supportsWebGPU: () => true,
+    loadStage: async () => ({ createBrewStage: () => fakeStage }),
+    createAdapter: stage => {
+      assert.equal(stage, fakeStage);
+      return { applyServerState(state) { calls.push(['state', state.phase]); }, applyPlayback() {} };
+    },
   });
-  await demo.enterStage('rinse');
+  demo.applyServerState({ phase: 'rinse' }, { active: true });
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(host.dataset.rigRenderer, 'webgpu');
-  assert.equal(demo.hasBrewStage(), true);
-  assert.equal(demo.getStage(), fakeStage);
-  assert.ok(calls.some(c => c[0] === 'enterStage' && c[1] === 'rinse'));
-
-  calls.length = 0;
-  demo.applyServerState({ phase: 'pouring', pours: 2, target_pours: 3 }, { active: true });
-  const pourCall = calls.find(c => c[0] === 'enterStage');
-  assert.equal(pourCall[1], 'pour');
-  assert.equal(pourCall[2].round, 2);
-  assert.equal(pourCall[2].loopMiddle, true);
-
-  demo.setInset('coffee_bed', { mode: 'pinned' });
-  assert.ok(calls.some(c => c[0] === 'setInset' && c[1] === 'coffee_bed'));
+  assert.equal(host.dataset.rigStatus, 'ready');
+  assert.deepEqual(calls.find(call => call[0] === 'state'), ['state', 'rinse']);
   demo.dispose();
-  assert.ok(calls.some(c => c[0] === 'dispose'));
+  assert.ok(calls.some(call => call[0] === 'dispose'));
 });
 
 test('filter paper stays flat-folded on the rack and never jumps after completing or switching steps', async () => {

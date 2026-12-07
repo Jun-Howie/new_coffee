@@ -3,64 +3,26 @@ let beanSelectionRevision=0,beanChangeAllowed=false,authoritativeBean=null,lastB
 let choosingBean=false,beanActivation=null,experienceStartedAt=null,experienceReady=null,lateRecordingReleases=[];
 import {createBrewGuide} from './brew-guide.js';
 import {completionTiming} from './brew-timing.js';
-import {createCoffeeAvatar} from './coffee-avatar.js';
 import {RecordingLibrary} from './recording.js';
-import {HttpTransport, SmartTransport} from './http-transport.js';
-import {waitForStartupAudio} from './startup-audio.js';
-import {VoiceQA, voicePriority} from './voice-qa.js';
-import {RTCVoice, RTCPreview, monitorMicrophone} from './rtc-voice.js';
+import {HttpTransport} from './http-transport.js';
+import {RTCVoice, monitorMicrophone} from './rtc-voice.js';
 import {createStageLiveView} from './stage-live.js';
 const $=id=>document.getElementById(id),video=$('video');
 const stageLive=createStageLiveView(document,location);
-let guidePreview=false,guide,avatar,liveGuide=false;
-let previewAuthorization=Promise.resolve(null);
+let guide,liveGuide=false;
 let ws,worker,stream,active=false,starting=false,epoch=0,pending=0,callback,clockTimer,sourceKind,startAt,lastCapture=-1;
-let currentState={},queue=[],playing=null,objectURL=null,generation=0,audioContext,audioBus,audioDestination,zeroSource;
-let speechCatalog={},speechBytes=new Map(),speechReady=new Set(),speechBuffers=new Map(),heard=new Set(),displayed=new Set(),latestRoi=null,lastClockSent=-1;
+let currentState={},objectURL=null,generation=0,audioContext,audioBus,audioDestination,zeroSource;
+let displayed=new Set(),latestRoi=null,lastClockSent=-1;
 let framePending=null,latestPreview=null,latestOverview=null,lastOverviewSent=-100,overviewRequested=false,sessionId=null;
 let identity,library,recording=null,stopping=null,uploading=false,deleting=false,previewURL=null,previewRecordId=null;
 let lastStateReceived=0,connectionInterrupted=false,lastHeartbeat=0;
 const visualAlertTerminals=new Set();
-let legacyVoiceConfig={enabled:false},rtcSettings=null,voiceTransport='legacy',rtcPrepared=null,rtcResumeClock=null;
-function rtcOwnsAudio(){return voiceTransport==='rtc';}
+let rtcSettings=null,voiceTransport='rtc',rtcPrepared=null,rtcResumeClock=null;
+function rtcOwnsAudio(){return voiceTransport==='rtc'&&rtcSettings?.provider==='omni';}
 function createLiveTransport(){
-  if(rtcOwnsAudio())return new HttpTransport(identity.csrf);
-  return new URLSearchParams(location.search).get('transport')==='ws'?new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`):new SmartTransport(identity.csrf);
+  return new HttpTransport(identity.csrf);
 }
-const voice=new VoiceQA({
-  snapshot:()=>({available:!rtcOwnsAudio()&&active&&!connectionInterrupted&&!currentState.connection_gap&&!!sessionId,
-    session:sessionId,phase:currentState.phase,pours:currentState.pours,timer_deadline:currentState.timer?.deadline??null}),
-  request:(path,options)=>{
-    discardProactive();
-    return api(path,options);
-  },
-  context:()=>audioContext,
-  recordingDestination:()=>recording?.meta.microphone_opt_in?audioDestination:null,
-  reserve:()=>{
-    discardProactive();
-    if(playing&&playing.item.kind!=='voice'&&!playing.gain){
-      const item=playing.item;playing=null;queue.push(item);pruneQueue();
-    }
-  },
-  enqueue:item=>{queue.push(item);queue.sort((a,b)=>voicePriority(b)-voicePriority(a));void playNext();},
-  drop:()=>{queue=queue.filter(item=>item.kind!=='voice');if(playing?.item.kind==='voice')haltPlaying('obsolete');},
-  telemetry:metric=>console.debug('[voice-latency]',metric),
-  render:({status,text,latency,question,answer,clear,muted,enabled,warning})=>{
-    if(rtcOwnsAudio())return;
-    if(warning)notice(warning);
-    const elapsed=latency?.since_last_voiced_frame_ms??latency?.since_request_ms;
-    const timing=status==='speaking'&&Number.isFinite(elapsed)?` · ${latency.since_last_voiced_frame_ms===null?'请求':'尾音'}→调度 ${latency.since_last_voiced_frame_ms===null?'':'~'}${(elapsed/1000).toFixed(2)}秒`:'';
-    $('voiceStatus').textContent=text+timing;$('voiceBarista').dataset.status=status;
-    if(clear){$('voiceQuestion').textContent='';$('voiceAnswer').textContent='';}
-    if(question!==undefined)$('voiceQuestion').textContent=question;
-    if(answer!==undefined)$('voiceAnswer').textContent=answer;
-    $('voiceMute').disabled=!enabled||!active;
-    $('voiceMute').textContent=muted?'开启麦克风':'静音麦克风';
-    $('voiceMute').setAttribute('aria-pressed',String(!!muted));
-  },
-});
-voice.wake=()=>{queueMicrotask(()=>{void playNext();});};
-// The SDK analysis track is TTS before output delay/volume, not a physical-speaker recording.
+// The Omni analysis track is model audio before the speaker, not a physical-speaker recording.
 function recordRTCTrack(track,microphone=false){
   if(!recording||microphone&&!recording.meta.microphone_opt_in||!audioContext||!audioDestination)return;
   const source=audioContext.createMediaStreamSource(new MediaStream([track]));
@@ -134,65 +96,10 @@ const rtc=new RTCVoice({request:api,
     $('voiceMute').setAttribute('aria-pressed',String(!!muted));
   },
 });
-const previewVoice=new RTCPreview({request:api,onPlayback:event=>guide?.onRtcPlayback?.(event),authorize:()=>previewAuthorization,
-  recordOutput:track=>followRTCOutput(track),
-  render:({status,text})=>{
-    if(!guidePreview)return;
-    $('voiceStatus').textContent=status==='failed'?'演练语音连接失败，视觉演示仍可使用':status==='idle'?'演练语音未连接':text;
-    $('voiceBarista').dataset.status=status;
-  },
-});
 function notice(text){if(stageLive)stageLive.notice(text);else $('notice').textContent=text;}
 function sourceTime(){if(choosingBean)return 0;return sourceKind==='camera'?(performance.now()-startAt)/1000:video.currentTime;}
 function send(value){if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify(value));}
-function visualAlertReceipt(item,state){
-  const id=item?.event?.payload?.visual_alert_id;
-  if(!id||visualAlertTerminals.has(id))return;
-  if(state!=='started')visualAlertTerminals.add(id);
-  send({type:'playback',key:item.event.key,state,source_time:sourceTime(),speech_id:id,visual_alert_id:id});
-}
-function retainQueue(keep){
-  queue=queue.filter(item=>{
-    if(keep(item))return true;
-    visualAlertReceipt(item,'discarded');
-    return false;
-  });
-}
-function discardProactive(){
-  retainQueue(item=>!item.event?.payload?.proactive);
-  if(playing?.item.event?.payload?.proactive)haltPlaying('interrupted');
-}
-function relevant(event){
-  if(event.payload?.proactive){
-    const context=currentState.proactive_context;
-    return !connectionInterrupted&&!currentState.connection_gap&&!!context&&
-      (!event.payload.correction||currentState.valid_reminders?.includes(event.key))&&
-      (event.payload.visual_revision===undefined||event.payload.visual_revision===currentState.visual_health?.revision)&&
-      event.phase===currentState.phase&&event.payload.phase_since===context.phase_since&&
-      event.payload.turn===context.turn&&event.payload.pours===currentState.pours&&
-      JSON.stringify(event.payload.pending_actions)===JSON.stringify(currentState.pending_actions||[]);
-  }
-  if(event.key==='start')return true;
-  if(connectionInterrupted||currentState.connection_gap)return false;
-  if(event.payload?.timer_deadline!==undefined&&event.payload.timer_deadline===currentState.timer?.deadline&&event.key===currentState.timer?.key)
-    return sourceTime()>=event.payload.timer_deadline&&sourceTime()-event.t<8;
-  if(currentState.valid_reminders&&!currentState.valid_reminders.includes(event.key))return false;
-  // Rinse advice can be queued while quality checking advances to adding grounds.
-  if(['discard_rinse','discard_check'].includes(event.key))return currentState.pours===0&&currentState.rinse_guidance?.moved_at==null&&currentState.rinse_guidance?.status!=='not_needed';
-  if(event.payload?.timer_deadline!==undefined)return event.payload.timer_deadline===currentState.timer?.deadline||
-    (event.key==='done_timer'&&currentState.timed_finish_hint&&event.phase===currentState.phase)||
-    (['ready','ready_preparation_check'].includes(event.key)&&currentState.phase==='next_pour'&&sourceTime()-event.t<8);
-  return event.phase===currentState.phase||event.priority>=3;
-}
 function speechId(event){if(event.payload?.visual_alert_id)return event.payload.visual_alert_id;return event.key==='start'?'start':`${event.key}:${event.payload?.timer_deadline??event.t}`;}
-async function preload(audio){
-  if(!speechBytes.has(audio.url))speechBytes.set(audio.url,fetch(audio.url,{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error('语音下载失败');return r.arrayBuffer();}).then(bytes=>{speechReady.add(audio.url);return bytes;}).catch(error=>{speechBytes.delete(audio.url);throw error;}));
-  return speechBytes.get(audio.url);
-}
-async function audioBuffer(audio){
-  if(!speechBuffers.has(audio.url))speechBuffers.set(audio.url,preload(audio).then(bytes=>audioContext.decodeAudioData(bytes.slice(0))).catch(error=>{speechBuffers.delete(audio.url);throw error;}));
-  return speechBuffers.get(audio.url);
-}
 async function api(path,options={}) {
   const headers={...options.headers};if(identity?.csrf)headers['X-CSRF-Token']=identity.csrf;
   let body=options.body;if(options.json!==undefined){headers['Content-Type']='application/json';body=JSON.stringify(options.json);}
@@ -202,7 +109,6 @@ async function api(path,options={}) {
   let response,data;
   try {
     response=await fetch(path,{method:options.method||'GET',headers,body,credentials:'same-origin',signal:controller.signal,...(options.keepalive?{keepalive:true}:{})});
-    if(response.ok&&options.onPart)return await VoiceQA.readResponse(response,{signal:controller.signal,onPart:options.onPart});
     try {data=await response.json();}catch(_){const error=Error(`服务器暂时不可用（HTTP ${response.status}），请重试。`);error.status=response.status;throw error;}
   }
   finally {clearTimeout(timeout);options.signal?.removeEventListener('abort',abort);}
@@ -270,42 +176,18 @@ async function loadBeans() {
 }
 
 async function boot() {
-  guidePreview=new URLSearchParams(location.search).get('guidePreview')==='1';
   $('start').disabled=true;
-  if(guidePreview){
-    previewAuthorization=(async()=>{
-      try {
-        identity=await api('/api/auth/me');
-        const config=await api('/api/voice/config');
-        if(!config.rtc?.enabled)throw Error('RTC unavailable');
-        return config.rtc;
-      } catch(error) {
-        notice(error.status===401?'演练语音需要登录当前站点；视觉演示仍可使用。':'当前预览无法连接RTC语音；视觉演示仍可使用。');
-        if(error.status===401){const link=document.createElement('a');link.href='/login';link.textContent=' 登录';$('notice').append(link);}
-        return null;
-      }
-    })();
-  }
-  try {guide=await createBrewGuide({preview:guidePreview,...(guidePreview?{voice:{speak:text=>previewVoice.speak(text),speakAndWait:(text,options)=>previewVoice.speakAndWait(text,options),cancel:()=>previewVoice.cancel(),setEnabled:value=>previewVoice.setEnabled(value)}}:{})});}catch(error){notice(error.message);}
-  if(guidePreview){await previewAuthorization;return;}
-  const avatarElement=$('coffeeAvatar');
-  if(avatarElement)avatar=createCoffeeAvatar(avatarElement);
+  try {guide=await createBrewGuide();}catch(error){notice(error.message);}
   try {
     identity=await api('/api/auth/me');$('account').textContent=identity.username;await loadBeans();
     await api('/api/voice/config').then(config=>{
       liveGuide=config.live_guide===true;
-      legacyVoiceConfig=config;rtcSettings=config.rtc;voiceTransport=rtcSettings?.enabled===true?'rtc':'legacy';
-      rtc.configure(rtcSettings);voice.configure(rtcOwnsAudio()?{enabled:false}:config);
-      if(rtcOwnsAudio())rtc.show('idle');
+      rtcSettings=config.rtc?.provider==='omni'?config.rtc:null;
+      voiceTransport=rtcSettings?.enabled===true?'rtc':'off';
+      if(rtcOwnsAudio()){rtc.configure(rtcSettings);rtc.show('idle');}
+      else notice('实时语音未配置。');
       if(liveGuide) $('guideVoiceHelp').textContent='开始后，老师会主动打招呼。你可以直接问手冲、器具、风味和本次配方。';
-    }).catch(()=>voice.configure({enabled:false}));
-    try {speechCatalog=(await api('/api/speech/catalog')).clips;
-      if(!rtcOwnsAudio()&&speechCatalog.start)await preload(speechCatalog.start);
-      void (async()=>{const keys=['paper','paper_check','paper_open','rinse','first','bloom','ready','next','drain','done_timer',...Object.keys(speechCatalog)];
-        const clips=[...new Set(keys)].map(k=>speechCatalog[k]).filter(Boolean);
-        if(rtcOwnsAudio())return;
-        for(let i=0;i<clips.length;i+=4)await Promise.allSettled(clips.slice(i,i+4).map(preload));})().catch(()=>{});
-    } catch(_){/* Server speech remains available if preload fails. */}
+    }).catch(()=>notice('暂时无法读取语音配置。'));
     library=await RecordingLibrary.open(identity.username);await refreshRecordings();
   } catch(error) {
     if(error.status===401){location.replace(stageLive?'/login?view=stage':'/login');return;}
@@ -356,111 +238,13 @@ function appendEvent(event){
   const row=document.createElement('div');row.textContent=`${event.t.toFixed(1)}s · ${event.text}`;
   $('events').prepend(row);while($('events').children.length>80)$('events').lastChild.remove();
 }
-function haltPlaying(reason) {
-  if(!playing)return;
-  const old=playing;playing=null;old.audio.pause();old.node.disconnect();old.gain?.disconnect();
-  avatar?.stop();
-  voice.outputChanged(false,null,reason);
-  if(old.item.kind==='voice'){voice.ended(old.item.turn,reason);return;}
-  if(old.item.event.payload?.visual_alert_id)visualAlertReceipt(old.item,reason);
-  else send({type:'playback',key:old.item.event.key,state:reason,source_time:sourceTime(),speech_id:speechId(old.item.event)});
-  recording?.log('audio.playback',{key:old.item.event.key,state:reason,text:old.item.event.text,source_time:sourceTime()});
-}
-async function playNext(){
-  if(rtcOwnsAudio()){queue=[];return;}
-  if(playing || !active)return;
-  while(queue.length){
-    if(queue[0].kind!=='voice'){if(!voice.canStartReminder())return;}
-    else if(voice.capturing)return;
-    const item=queue.shift();
-    if(item.kind==='voice'){
-      if(!voice.valid(item.turn)){voice.ended(item.turn,'obsolete');continue;}
-      const own=generation,token={item,audio:{pause(){}},node:{disconnect(){}}};playing=token;
-      voice.outputChanged(true);
-      try {
-        const bytes=Uint8Array.from(atob(item.audio),c=>c.charCodeAt(0));item.audio=null;
-        const buffer=await audioContext.decodeAudioData(bytes.buffer);
-        if(!active||own!==generation||playing!==token)return;
-        if(!voice.valid(item.turn)){playing=null;voice.outputChanged(false);voice.ended(item.turn,'obsolete');continue;}
-        const node=audioContext.createBufferSource();node.buffer=buffer;
-        node.connect(audioBus);
-        token.node=node;token.audio={pause:()=>{try{node.stop();}catch(_){}}};
-        node.onended=()=>{if(playing!==token)return;haltPlaying('ended');void playNext();};
-        node.start();const scheduledAt=voice.now();avatar?.play(buffer,()=>audioContext.currentTime);voice.speaking(item.turn,scheduledAt);return;
-      }catch(_){if(own!==generation||playing!==token)return;playing=null;voice.outputChanged(false);voice.ended(item.turn,'failed');continue;}
-    }
-    const id=speechId(item.event);
-    if(heard.has(id))continue;
-    if(sourceTime()>item.expires_at||!relevant(item.event)){visualAlertReceipt(item,'discarded');continue;}
-    const own=generation,token={item,audio:{pause(){}},node:{disconnect(){}}};playing=token;
-    try {
-      const cached=speechReady.has(item.audio.url),buffer=await audioBuffer(item.audio);
-      if(!active||own!==generation||playing!==token){visualAlertReceipt(item,'discarded');return;}
-      if(sourceTime()>item.expires_at || !relevant(item.event)){playing=null;visualAlertReceipt(item,'discarded');continue;}
-      if(!voice.canStartReminder()){playing=null;queue.push(item);pruneQueue();return;}
-      const node=audioContext.createBufferSource(),gain=audioContext.createGain();node.buffer=buffer;
-      node.connect(gain);gain.connect(audioBus);token.gain=gain;
-      token.node=node;token.audio={pause:()=>{try{node.stop();}catch(_){}}};heard.add(id);
-      const t=sourceTime();
-      node.onended=()=>{if(playing!==token)return;haltPlaying('ended');void playNext();};
-      node.start();avatar?.play(buffer,()=>audioContext.currentTime);
-      if(item.event.payload?.proactive){
-        appendEvent(item.event);
-        $('voiceQuestion').textContent='';
-        $('voiceAnswer').textContent=item.event.text;
-      }
-      const session=sessionId,live=()=>active&&own===generation&&playing===token&&sessionId===session;
-      const valid=()=>live()&&relevant(item.event);
-      voice.outputChanged(true,{
-        valid,
-        duck:muted=>{
-          if(!live())return;
-          const t=audioContext.currentTime;
-          gain.gain.cancelScheduledValues(t);gain.gain.setValueAtTime(gain.gain.value,t);
-          gain.gain.linearRampToValueAtTime(muted?0:1,t+.02);
-          avatar?.setQuiet(muted);
-        },
-        cancel:(reason='interrupted')=>{if(!live())return false;haltPlaying(reason);return true;},
-      });
-      if(item.event.payload?.visual_alert_id)visualAlertReceipt(item,'started');
-      else send({type:'playback',key:item.event.key,state:'started',source_time:t,event_t:item.event.t,
-        audio_ready_t:t,cached,speech_id:id,output_latency:audioContext.outputLatency||0});
-      recording?.log('audio.playback',{key:item.event.key,state:'started',text:item.event.text,source_time:t,
-        event_t:item.event.t,cached,speech_id:id,output_latency:audioContext.outputLatency||0});
-    } catch(_){visualAlertReceipt(item,'failed');if(own!==generation||playing!==token)return;playing=null;voice.outputChanged(false);notice('语音播放失败，请查看文字提示。');continue;}
-    return;
-  }
-}
 function localTimers(){
   if(!active||choosingBean)return;
   const timer=currentState.timer,t=sourceTime();
   renderProgress(t);
   if(timer && currentState.phase==='wait' && !connectionInterrupted && !currentState.connection_gap)guide?.updateCountdown?.(Math.max(0,timer.deadline-t));
   if(connectionInterrupted||currentState.connection_gap)return;
-  if(timer){
-    $('timer').innerHTML=Math.ceil(Math.max(0,timer.deadline-t))+'<small>秒</small>';
-    if(t>=timer.deadline&&speechCatalog[timer.key]){
-      const event={kind:'speech',key:timer.key,text:timer.text,t:timer.deadline,phase:timer.phase,priority:timer.key.endsWith('_check')?3:2,
-        evidence_t:timer.deadline,payload:{timer_deadline:timer.deadline}};
-      appendEvent(event);receiveSpeech({event,audio:speechCatalog[timer.key],expires_at:timer.deadline+8});
-    }
-  }
-}
-function receiveSpeech(item){
-  if(rtcOwnsAudio())return;
-  if(item.event.payload?.proactive&&voice.blocking&&!item.event.payload?.visual_alert)return;
-  if(visualAlertTerminals.has(item.event.payload?.visual_alert_id))return;
-  if(sourceTime()>item.expires_at||!relevant(item.event)){visualAlertReceipt(item,'discarded');return;}
-  const id=speechId(item.event);if(heard.has(id)||queue.some(q=>q.kind!=='voice'&&speechId(q.event)===id)||playing?.item.kind!=='voice'&&playing&&speechId(playing.item.event)===id)return;
-  // Begin fetching immediately, even while an earlier sentence is playing.
-  void preload(item.audio).catch(()=>{});
-  if(!voice.blocking&&(item.event.priority>=3||item.event.payload?.timer_deadline!==undefined)&&playing?.item.kind!=='voice'&&playing&&voicePriority(playing.item)<2)haltPlaying('interrupted');
-  retainQueue(q=>q.kind==='voice'||q.event.key!==item.event.key&&relevant(q.event)&&sourceTime()<=q.expires_at);
-  queue.push(item);pruneQueue();void playNext();
-}
-function pruneQueue(){
-  queue.sort((a,b)=>voicePriority(b)-voicePriority(a));
-  let coaches=0;retainQueue(q=>q.kind==='voice'||sourceTime()<=q.expires_at&&relevant(q.event)&&++coaches<=3);
+  if(timer)$('timer').innerHTML=Math.ceil(Math.max(0,timer.deadline-t))+'<small>秒</small>';
 }
 function state(value){
   const revision=Number.isInteger(value.bean_selection_revision)?value.bean_selection_revision:0;
@@ -500,19 +284,15 @@ function state(value){
   if(currentState.phase==='grounds'&&value.phase==='first_pour'&&value.observed_steps?.grounds==='user_reported')
     $('message').textContent='已按你的确认记录加粉完成。';
   currentState=value;renderBeanSelection();if(rtcOwnsAudio()){if(active&&!document.hidden&&!connectionInterrupted&&!value.connection_gap&&rtc.status==='paused'&&(rtcResumeClock===null||value.clock>=rtcResumeClock-.02)){rtcResumeClock=null;void rtc.resume();}rtc.offerProgress(value.rtc_progress);rtc.flushGuidance();}guide?.update(value,{active,interrupted:connectionInterrupted||value.omni_workflow_paused===true});lastStateReceived=performance.now();$('phase').textContent=value.label;renderProgress(sourceTime());
-  voice.sync();
   $('timer').innerHTML=(value.remaining===null?'—':Math.ceil(value.remaining))+'<small>秒</small>';
   $('pourCount').textContent=`已观察注水 ${value.pours} / ${value.target_pours} 次`;
   $('steps').lastElementChild.textContent=value.target_pours>2?'后续注水 / 滴滤':'第二次注水 / 滴滤';
   const phaseIndex={dripper:0,paper:1,rinse:2,discard_rinse:2,grounds:4,first_pour:5,pouring:value.pours===1?5:6,wait:5,intermediate_wait:6,next_pour:6,drawdown:6,done:6}[value.phase];
   [...$('steps').children].forEach((li,i)=>li.classList.toggle('active',i===phaseIndex));
-  retainQueue(q=>q.kind==='voice'?voice.valid(q.turn):relevant(q.event)&&sourceTime()<=q.expires_at);
-  if(playing && (playing.item.kind==='voice'?!voice.valid(playing.item.turn):!relevant(playing.item.event)))haltPlaying('obsolete');
-  void playNext();
 }
 const pendingLabels={paper_checked:'请检查滤纸主要纸面已润湿并撑开',next_ready:'请确认水面已下降'};
 function renderProgress(t){
-  if(rtcOwnsAudio())rtc.show(rtc.status);else $('voiceMute').disabled=!voice.enabled||!active;
+  if(rtcOwnsAudio())rtc.show(rtc.status);else $('voiceMute').disabled=true;
   const elapsed=Math.max(0,(currentState.step_elapsed||0)+Math.max(0,t-(currentState.clock??t)));
   $('stepTime').textContent=currentState.phase?`本步骤已用 ${Math.floor(elapsed)} 秒`:'等待开始';
   $('stepExpected').textContent=currentState.step_expected_seconds?(elapsed>=currentState.step_expected_seconds?'已到进展检查时间':`参考用时 ${currentState.step_expected_seconds} 秒`):'根据画面确认进展';
@@ -538,7 +318,6 @@ async function prepareAudio() {
     zeroSource=audioContext.createConstantSource();zeroSource.offset.value=0;zeroSource.connect(audioBus);zeroSource.start();
   }
   await audioContext.resume();
-  if(!rtcOwnsAudio()&&speechCatalog.start)await audioBuffer(speechCatalog.start);
 }
 async function prepareBrewSource(own){
     let nextStream=null,openedURL=null;
@@ -560,11 +339,10 @@ async function prepareBrewSource(own){
     }
 }
 function bindExperienceTransport(transport,own){
-    transport.onconnectionstate=event=>{if(!active||own!==generation||ws!==transport)return;if(event.state==='connected'&&event.resumed){connectionInterrupted=false;framePending=null;rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;if(!document.hidden)void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}if(event.state==='reconnecting'){connectionInterrupted=true;guide?.update(currentState,{active,interrupted:true});void voice.sync();if(rtcOwnsAudio())rtc.pause();haltPlaying('connection_lost');retainQueue(()=>false);framePending=null;notice('连接中断，正在恢复；本机录制和已有进度保留。');}renderProgress(sourceTime());};
+    transport.onconnectionstate=event=>{if(!active||own!==generation||ws!==transport)return;if(event.state==='connected'&&event.resumed){connectionInterrupted=false;framePending=null;rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;if(!document.hidden)void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}if(event.state==='reconnecting'){connectionInterrupted=true;guide?.update(currentState,{active,interrupted:true});if(rtcOwnsAudio())rtc.pause();framePending=null;notice('连接中断，正在恢复；本机录制和已有进度保留。');}renderProgress(sourceTime());};
     transport.onclose=event=>{if(active&&own===generation&&ws===transport){recording?.log('transport.closed',{code:event.code,reason:event.reason,clean:event.wasClean,buffered_bytes:ws?.bufferedAmount||0});notice(event.code===4401?'登录已过期，本机录制已保留，请重新登录。':'连接已断开，已停止观察和播放，本机录制仍保留。');void stop('connection_lost');}};
 }
 async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
-    const omni=rtcSettings?.provider==='omni';
     if($('saveData').checked&&!library)library=await RecordingLibrary.open(identity.username);
     if(own!==generation)return;
     if(sourceKind!=='camera' && video.currentTime>.001) {
@@ -584,7 +362,7 @@ async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
     if(own!==generation){await recording?.stop('start_cancelled');recording=null;return;}
     choosingBean=false;clearInterval(clockTimer);
     active=true;pending=0;lastCapture=-1;startAt=recording?.started||performance.now();
-    if(typeof visualAlertTerminals!=='undefined')visualAlertTerminals.clear();currentState={};connectionInterrupted=false;guide?.update(currentState,{active});lastStateReceived=performance.now();heard.clear();displayed.clear();latestRoi=null;lastClockSent=-1;
+    if(typeof visualAlertTerminals!=='undefined')visualAlertTerminals.clear();currentState={};connectionInterrupted=false;guide?.update(currentState,{active});lastStateReceived=performance.now();displayed.clear();latestRoi=null;lastClockSent=-1;
     framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;sessionId=ready.session;
     if(preserveRTC){
       for(const track of rtc.current?.stream?.getAudioTracks?.()||[])lateRecordingReleases.push(recordRTCTrack(track,true));
@@ -594,53 +372,17 @@ async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
       if(document.hidden){rtc.session={id:sessionId,config:ready.rtc?.sessionConfig,opening:ready.rtc?.opening,cameraTrack};rtc.pause();}
       else void rtc.start(sessionId,ready.rtc?.sessionConfig,rtcPrepared,ready.rtc?.opening,cameraTrack);
       rtcPrepared=null;
-    }else{void voice.setHidden(document.hidden);void voice.start();}
-    if(!omni){
-    worker=new Worker('/static/archive-worker.js');
-    worker.postMessage({type:'init',transport:ready.transport,lean:location.protocol==='https:',masks:[]});
-    worker.onmessage=({data:m})=>{
-      if(!active)return;
-      if(m.type==='ack'){pending=Math.max(0,pending-1);return;}
-      if(m.type==='preview'){
-        let data=m.data;if(m.objects){const joined=new Uint8Array(data.byteLength+m.objects.byteLength);joined.set(new Uint8Array(data));joined.set(new Uint8Array(m.objects),data.byteLength);data=joined.buffer;}
-        packet({quality:'preview',t:m.t,frame_id:`p:${m.t}`,roi:m.roi,objects_bytes:m.objects?.byteLength||0},data);
-      }
-      if(m.type==='overview')packet({quality:'overview',t:m.t,frame_id:`o:${m.t}`},m.data);
-      if(m.type==='detail')packet({quality:'detail',t:m.t,request_id:m.request_id,frame_id:`d:${m.t}`},m.data);
-      if(m.type==='detail.done')send({type:'detail.done',request_id:m.request_id});
-      if(m.type==='error')notice(m.message);
-      if(m.type==='stats')$('cache').textContent=`本机 ${m.width}×${m.height} · ${m.effective_fps.toFixed(1)} fps ${m.mode==='webcodecs'?'H.264':'JPEG 回退'} · 推理缓存 ${m.seconds.toFixed(0)} 秒 / ${(m.bytes/1048576).toFixed(1)} MB`;
-    };
-    worker.onerror=()=>{notice('客户端缓存发生故障，已停止。');void stop('archive_error');};
-    }else{
-      $('manual').open=true;
-      $('cache').textContent=ready.rtc?.sessionConfig?.videoEnabled
-        ? '麦麦相机问答 · 步骤由口头或按钮确认'
-        : '步骤由口头或按钮确认';
     }
+    $('manual').open=true;
+    $('cache').textContent=ready.rtc?.sessionConfig?.videoEnabled
+      ? '麦麦相机问答 · 步骤由口头或按钮确认'
+      : '步骤由口头或按钮确认';
     $('empty').style.display='none';$('liveBadge').textContent='● 正在观察';$('stop').disabled=false;
     $('source').disabled=true;$('pours').disabled=true;$('saveData').disabled=true;$('uploadData').disabled=true;
     $('events').replaceChildren();notice('');
     await video.play();
-    const startupAudio=await waitForStartupAudio(audioContext,()=>active&&own===generation);
-    if(!startupAudio||!active||own!==generation)return;
-    recording?.log('audio.startup_ready',{...startupAudio,source_time:sourceTime()});
-    const greetingTime=sourceTime();
-    // Queue the local welcome before the first clock can trigger its server copy.
-    if(!rtcOwnsAudio()&&speechCatalog.start){const event={kind:'speech',key:'start',text:speechCatalog.start.text,t:greetingTime,phase:'acquire',priority:2,payload:{}};appendEvent(event);receiveSpeech({event,audio:speechCatalog.start,expires_at:greetingTime+8});}
-    else void playNext();
+    if(!active||own!==generation)return;
     send({type:'clock',t:sourceTime()});
-    const capture=(_,metadata)=>{
-      if(!active)return;callback=video.requestVideoFrameCallback(capture);
-      const t=sourceKind==='camera'?sourceTime():metadata.mediaTime;
-      if(choosingBean || document.hidden || connectionInterrupted || pending>=2 || t-lastCapture<1/15-.002 || video.readyState<2)return;
-      lastCapture=t;const frame=new VideoFrame(video,{timestamp:Math.round(t*1e6)});pending++;
-      worker.postMessage({type:'frame',frame,t},[frame]);
-    };
-    if(!omni){
-      if(!video.requestVideoFrameCallback || !window.VideoFrame)throw Error('请使用支持 WebCodecs 的 Chrome 浏览器。');
-      callback=video.requestVideoFrameCallback(capture);
-    }
     clockTimer=setInterval(()=>{const t=sourceTime();if(performance.now()-lastHeartbeat>4000){lastHeartbeat=performance.now();send({type:'ping'});}if(framePending&&performance.now()-framePending.sent>5000){framePending=null;notice('画面确认延迟，正在重新发送最新画面。');}if(t-lastClockSent>=.25){lastClockSent=t;send({type:'clock',t});}localTimers();flushFrames();},100);
     video.onended=()=>{recording?.log('source.ended',{source_time:video.currentTime});notice('原视频已结束；停止助手后会完成本机保存。');};
     await refreshRecordings();
@@ -681,11 +423,12 @@ function acceptExperienceBean(bean,meta={}){
   renderBeanSelection();
 }
 async function start(){
-  if(guidePreview||active||starting||stopping||uploading||deleting)return;await booted;
-  if(guidePreview||active||starting||stopping||uploading||deleting)return;
+  if(active||starting||stopping||uploading||deleting)return;await booted;
+  if(active||starting||stopping||uploading||deleting)return;
   if(!identity){location.replace(stageLive?'/login?view=stage':'/login');return;}
   if(stageLive&&!stageLive.ready()){notice('正在准备小熊舞台，请稍候再开启。');return;}
-  voiceTransport=rtcSettings?.enabled===true?'rtc':'legacy';
+  if(!rtcOwnsAudio()){notice('实时语音未配置，无法开始体验。');return;}
+  voiceTransport='rtc';
   const experience=rtcOwnsAudio()&&rtcSettings?.voiceBeanSelection===true&&!selectedBeanId;
   if($('source').value==='file'&&!$('file').files[0]){notice('请先选择一个本地视频。');return;}
   if(!selectedBeanId&&!experience){
@@ -737,8 +480,8 @@ async function start(){
     })();
     const ready=(await Promise.all([mediaTask,transportTask]))[1];
     if(own!==generation||!ready){abandon();return;}
-    voiceTransport=ready.voice_transport==='rtc'?'rtc':'legacy';
-    if(!rtcOwnsAudio()){rtc.stop();rtcPrepared=null;voice.configure(legacyVoiceConfig);}else voice.stop();
+    if(ready.voice_transport!=='rtc')throw Error('实时语音未开启。');
+    voiceTransport='rtc';
     bindExperienceTransport(transport,own);
     if(experience){
       const omni=rtcSettings?.provider==='omni';
@@ -778,7 +521,7 @@ function applyCupRestart(m){
   if(!active)return;
   if(Number.isInteger(m.revision)&&m.revision<beanSelectionRevision)return;
   if(Number.isInteger(m.revision))beanSelectionRevision=m.revision;
-  currentState={};heard.clear();displayed.clear();
+  currentState={};displayed.clear();
   beanSelectedAt=m.bean?performance.now():null;brewTimingSent=false;$('brewElapsed').hidden=true;
   if(m.choosing_bean||!m.bean){
     choosingBean=true;authoritativeBean=null;selectedBeanId='';
@@ -800,12 +543,11 @@ function handle(m){
   if(m.type==='cup_restarted'){applyCupRestart(m);return;}
   if(m.type==='stage_demo'){guide?.demonstrateStage?.(m.stage_id, m);return;}
   if(m.type==='bean_selected'){acceptExperienceBean(m.bean,m);return;}
-  if(m.type==='ready'&&m.resumed){epoch=m.epoch;sessionId=m.session;connectionInterrupted=false;currentState.connection_gap=true;guide?.update(currentState,{active});void voice.sync();framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;if(choosingBean){currentState.connection_gap=false;if(!document.hidden)void rtc.resume();}else{send({type:'clock',t:sourceTime()});$('manual').open=true;}return;}
+  if(m.type==='ready'&&m.resumed){epoch=m.epoch;sessionId=m.session;connectionInterrupted=false;currentState.connection_gap=true;guide?.update(currentState,{active});framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;if(choosingBean){currentState.connection_gap=false;if(!document.hidden)void rtc.resume();}else{send({type:'clock',t:sourceTime()});$('manual').open=true;}return;}
   if(m.type==='frame.ack'&&m.session===sessionId&&framePending?.id===m.frame_id){framePending=null;flushFrames();return;}
   if(m.type==='roi'){latestRoi=m;worker?.postMessage(m);drawRoi();flushFrames();}
   if(m.type==='state'){state(m.state);$('network').textContent=`上传低清帧 ${m.stats.previews} · 按需补取 ${m.stats.details} · ${(m.stats.bytes/1048576).toFixed(2)} MB`;}
   if(m.type==='event'&&(!liveGuide||m.event.kind!=='speech'))appendEvent(m.event);
-  if(m.type==='speech')receiveSpeech(m);
   if(m.type==='rtc_guidance'&&rtcOwnsAudio())rtc.offerGuidance(m.guidance);
   if(m.type==='detail.request')worker?.postMessage({type:'fetch',request:m});
   if(m.type==='notice'||m.type==='error'){if(m.code==='resume_confirm')$('manual').open=true;recording?.log('server.notice',{message:m.text,code:m.code});notice(m.text);}
@@ -816,9 +558,9 @@ async function stop(reason='user_stop'){
     ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;
     lateRecordingReleases.splice(0).forEach(release=>release?.());
     guide?.setLipFrame52?.(null);guide?.stop();guide?.update({}, {active:false});framePending=null;latestPreview=null;latestOverview=null;connectionInterrupted=false;$('start').disabled=true;
-    voice.stop();rtc.stop();rtcPrepared=null;
+    rtc.stop();rtcPrepared=null;
     if(callback!==undefined)video.cancelVideoFrameCallback?.(callback);
-    clearInterval(clockTimer);haltPlaying('stopped');retainQueue(()=>false);
+    clearInterval(clockTimer);
     send({type:'stop',...(completedBrewTiming?{brew_timing:completedBrewTiming}:{})});ws?.close();ws=null;
     worker?.postMessage({type:'close'});worker?.terminate();worker=null;
     const saved=recording;recording=null;
@@ -899,13 +641,12 @@ async function uploadSelected() {
   finally{uploading=false;renderBeanSelection();await refreshRecordings();}
 }
 $('start').onclick=()=>stageLive?.needsRecovery()?rtc.toggleMute():start();$('stop').onclick=()=>stop();$('uploadData').onclick=uploadSelected;
-$('voiceMute').onclick=()=>{if(rtcOwnsAudio()){const muting=!rtc.muted&&!!rtc.current?.client&&['connected','speaking','muted'].includes(rtc.status);void rtc.toggleMute();if(muting)guide?.setLipFrame52?.(null);}else void voice.toggleMute();};
+$('voiceMute').onclick=()=>{const muting=!rtc.muted&&!!rtc.current?.client&&['connected','speaking','muted'].includes(rtc.status);void rtc.toggleMute();if(muting)guide?.setLipFrame52?.(null);};
 $('saveData').onchange=()=>{$('recordMic').disabled=!$('saveData').checked;};
 $('source').onchange=()=>{$('file').hidden=$('source').value!=='file';};
 $('logout').onclick=async()=>{await stop('logout');try{await api('/api/auth/logout',{method:'POST',json:{}});}finally{location.replace('/login');}};
 document.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>{if(active&&!choosingBean){recording?.log('manual',{action:element.dataset.action});send({type:'manual',action:element.dataset.action});}else notice('请先开启助手。');});
-window.addEventListener('pagehide',()=>previewVoice.close());
-document.addEventListener('visibilitychange',()=>{if(document.hidden)guide?.pauseMotion?.();if(guidePreview){if(document.hidden)previewVoice.close();return;}if(document.hidden)recording?.flush();if(rtcOwnsAudio()){if(document.hidden)rtc.pause();else if(active&&!connectionInterrupted){rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}}else void voice.setHidden(document.hidden);});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)guide?.pauseMotion?.();if(document.hidden)recording?.flush();if(rtcOwnsAudio()){if(document.hidden)rtc.pause();else if(active&&!connectionInterrupted){rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}}});
 window.addEventListener('beforeunload',event=>{if(recording){event.preventDefault();event.returnValue='';}});
 window.addEventListener('pagehide',()=>{recording?.flush();void stop('page_closed');});
 let selectingRoi=false,dragStart=null,dragBox=null;
