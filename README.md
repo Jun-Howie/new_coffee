@@ -20,7 +20,7 @@
                                                               └──────────────────────────────┘
 ```
 
-接口对照见 [docs/INTERFACE_AUDIT.md](docs/INTERFACE_AUDIT.md)。
+换机启动、冲煮流程、日志排查和现场验收见 [Codex 开发交接文档](docs/CODEX_HANDOFF.md)。接口对照见 [docs/INTERFACE_AUDIT.md](docs/INTERFACE_AUDIT.md)。
 
 ## 环境
 
