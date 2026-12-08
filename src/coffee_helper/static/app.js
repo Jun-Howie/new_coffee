@@ -5,6 +5,7 @@ import {createBrewGuide} from './brew-guide.js';
 import {completionTiming} from './brew-timing.js';
 import {RecordingLibrary} from './recording.js';
 import {HttpTransport} from './http-transport.js';
+import {StageReply} from './stage-reply.js';
 import {RTCVoice, monitorMicrophone} from './rtc-voice.js';
 import {createStageLiveView} from './stage-live.js';
 const $=id=>document.getElementById(id),video=$('video');
@@ -44,10 +45,31 @@ function followRTCOutput(track,record=false){
     }
   };
 }
+const stageReply = new StageReply({
+  cancel: () => window.speechSynthesis?.cancel(),
+  speak(text, turn, reason, done) {
+    if (!active || !stageLive) {done(); return;}
+    $('voiceAnswer').textContent = text;
+    const log = (status, detail) => recording?.log('voice.recovery', {turn, reason, status, detail, text});
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+      log('unavailable'); notice('浏览器语音不可用，请查看回答字幕。'); done(); return;
+    }
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'zh-CN';
+    utterance.onstart = () => log('started');
+    utterance.onend = () => {log('completed'); done();};
+    utterance.onerror = event => {
+      log('error', event.error); done();
+      if (active && event.error !== 'interrupted' && event.error !== 'canceled') notice('语音未能播放，请查看回答字幕。');
+    };
+    window.speechSynthesis.speak(utterance);
+  }
+});
 const rtc=new RTCVoice({request:api,
-  onVoiceStatus:event=>guide?.setVoiceStatus?.(event),
+  onReplyEvent: event => {if (active && stageLive) stageReply.event(event);},
   onLipFrame:event=>guide?.setLipFrame52?.(event?.blendshapes ?? null),
   onPlayback:event=>{
+    if (event?.type === 'start') stageReply.playback(event.coffeeTurn);
     guide?.onRtcPlayback?.(event);
     if(active&&rtcOwnsAudio()&&(event?.type==='start'||event?.type==='end')&&typeof event.playbackId==='string'){
       send({type:'rtc_playback',state:event.type,playback_id:event.playbackId,utterance_kind:event.kind,
@@ -127,8 +149,9 @@ function renderBeanSelection() {
   }
   $('start').textContent='开始体验';
   $('start').disabled=!identity||active||starting||!!stopping||uploading||deleting;
-  stageLive?.render({canStart:!!identity&&!stopping&&!uploading&&!deleting,active,starting,
+  stageLive?.render({canStart:!!identity&&!stopping&&!uploading&&!deleting,active,starting,choosingBean,
     workflowPaused:currentState.omni_workflow_paused===true});
+  stageLive?.progress(choosingBean ? null : currentState);
   reportBeanCard();
 }
 function reportBeanCard(bean, revision){
@@ -177,7 +200,7 @@ async function loadBeans() {
 
 async function boot() {
   $('start').disabled=true;
-  try {guide=await createBrewGuide();}catch(error){notice(error.message);}
+  const guideReady=createBrewGuide().then(value=>{guide=value;}).catch(error=>notice(error.message));
   try {
     identity=await api('/api/auth/me');$('account').textContent=identity.username;await loadBeans();
     await api('/api/voice/config').then(config=>{
@@ -193,6 +216,7 @@ async function boot() {
     if(error.status===401){location.replace(stageLive?'/login?view=stage':'/login');return;}
     notice(error.message+' 若暂不保存，可关闭“保存音视频数据”。');
   }
+  await guideReady;
   renderBeanSelection();
 }
 const booted=boot();
@@ -258,10 +282,11 @@ function state(value){
     });
     if(choosingBean){
       currentState=value;lastStateReceived=performance.now();
+      stageLive?.progress(null);
       guide?.setStageState?.(value,{active,interrupted:connectionInterrupted});
       if(rtcOwnsAudio()&&rtc.status==='paused'&&!document.hidden&&!connectionInterrupted&&!value.connection_gap)void rtc.resume();
       $('phase').textContent='语音选豆';$('timer').innerHTML='—<small>秒</small>';
-      $('message').textContent='告诉小熊你想喝哪支咖啡豆，也可以点选下方豆卡。';
+      $('message').textContent='告诉小熊你想喝哪支咖啡豆，也可以点选豆卡。';
       return;
     }
   }
@@ -307,6 +332,14 @@ function renderProgress(t){
   $('confirmGrounds').disabled=!active||connectionInterrupted||gap||currentState.can_confirm_grounds!==true;
   if(connectionInterrupted)$('liveBadge').textContent='● 连接中断，正在恢复';
   else if(gap)$('liveBadge').textContent='● 进度已保留，请确认离线操作';
+  else if(choosingBean)$('liveBadge').textContent='● 语音选豆';
+  else if(currentState.visual_source==='omni_resident'){
+    const age=currentState.observation_age;
+    $('liveBadge').textContent=currentState.phase==='done'?'● 冲煮完成'
+      :currentState.omni_workflow_paused?'● 视觉引导已暂停'
+      :!Number.isFinite(age)?'● 等待摄像头确认'
+      :age>7?'● 画面更新较慢，请保持器具可见':'● 摄像头识别中';
+  }
   else if(rtcSettings?.provider==='omni')$('liveBadge').textContent='● 麦麦语音 · 口头或手动确认步骤';
   else if(t-(currentState.last_observed>=0?currentState.last_observed:0)>7)$('liveBadge').textContent='● 画面更新较慢，请保持器具可见';
   else $('liveBadge').textContent='● 正在观察';
@@ -342,31 +375,41 @@ function bindExperienceTransport(transport,own){
     transport.onconnectionstate=event=>{if(!active||own!==generation||ws!==transport)return;if(event.state==='connected'&&event.resumed){connectionInterrupted=false;framePending=null;rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;if(!document.hidden)void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}if(event.state==='reconnecting'){connectionInterrupted=true;guide?.update(currentState,{active,interrupted:true});if(rtcOwnsAudio())rtc.pause();framePending=null;notice('连接中断，正在恢复；本机录制和已有进度保留。');}renderProgress(sourceTime());};
     transport.onclose=event=>{if(active&&own===generation&&ws===transport){recording?.log('transport.closed',{code:event.code,reason:event.reason,clean:event.wasClean,buffered_bytes:ws?.bufferedAmount||0});notice(event.code===4401?'登录已过期，本机录制已保留，请重新登录。':'连接已断开，已停止观察和播放，本机录制仍保留。');void stop('connection_lost');}};
 }
-async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
-    if($('saveData').checked&&!library)library=await RecordingLibrary.open(identity.username);
+async function beginRecording(ready,own,clickedAt){
+    if(recording)return;
+    if(!$('saveData').checked){$('recordingStatus').textContent='本次未开启音视频保存';return;}
+    library??=await RecordingLibrary.open(identity.username);
     if(own!==generation)return;
-    if(sourceKind!=='camera' && video.currentTime>.001) {
-      await new Promise(resolve=>{video.addEventListener('seeked',resolve,{once:true});video.currentTime=0;});
-    }
-    if($('saveData').checked) {
-      recording=await library.begin({video,sourceKind,serverSession:ready.session,audioStream:audioDestination.stream,includeMicrophone:$('recordMic').checked,
+    const saved=await library.begin({video,sourceKind,serverSession:ready.session,
+        audioStream:audioDestination.stream,includeMicrophone:$('recordMic').checked,
         onError:error=>{notice(error.message);void stop('recording_error');},
         onStatus:meta=>{
           $('recordingStatus').textContent=`正在本机保存 · ${meta.name} · ${(meta.total_bytes/1048576).toFixed(1)} MB`;
           for(const element of document.querySelectorAll('[data-recording-info]'))if(element.dataset.recordingInfo===meta.record_id)
             element.textContent=`${(meta.total_bytes/1048576).toFixed(1)} MB · ${Math.round(meta.duration_seconds)} 秒 · 录制中`;
         }});
-      recording.log('startup.timing',{click_to_recording_seconds:(recording.started-clickedAt)/1000});
-      $('recordingStatus').textContent=recording.meta.microphone_opt_in?'正在本机保存原画面和助手声音，麦克风开启时同步录入':'正在本机保存原画面和 AI 播放声音';
-    } else $('recordingStatus').textContent='本次未开启音视频保存';
-    if(own!==generation){await recording?.stop('start_cancelled');recording=null;return;}
+    if(own!==generation){await saved.stop('start_cancelled');return;}
+    recording=saved;
+    recording.log('startup.timing',{click_to_recording_seconds:(recording.started-clickedAt)/1000});
+    $('recordingStatus').textContent=recording.meta.microphone_opt_in?'正在本机保存原画面和助手声音，麦克风开启时同步录入':'正在本机保存原画面和 AI 播放声音';
+}
+async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
+    if(sourceKind!=='camera' && video.currentTime>.001) {
+      await new Promise((resolve,reject)=>{video.addEventListener('seeked',resolve,{once:true});video.currentTime=0;});
+    }
+    const alreadyRecording=Boolean(recording);
+    await beginRecording(ready,own,clickedAt);
+    if(own!==generation)return;
     choosingBean=false;clearInterval(clockTimer);
-    active=true;pending=0;lastCapture=-1;startAt=recording?.started||performance.now();
+    active=true;pending=0;lastCapture=-1;startAt=alreadyRecording?performance.now():(recording?.started||performance.now());
+    recording?.log('brew.clock.started',{source_time:0});
     if(typeof visualAlertTerminals!=='undefined')visualAlertTerminals.clear();currentState={};connectionInterrupted=false;guide?.update(currentState,{active});lastStateReceived=performance.now();displayed.clear();latestRoi=null;lastClockSent=-1;
     framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;sessionId=ready.session;
     if(preserveRTC){
-      for(const track of rtc.current?.stream?.getAudioTracks?.()||[])lateRecordingReleases.push(recordRTCTrack(track,true));
-      if(rtcOutputOwner?.track)lateRecordingReleases.push(recordRTCTrack(rtcOutputOwner.track));
+      if(!alreadyRecording){
+        for(const track of rtc.current?.stream?.getAudioTracks?.()||[])lateRecordingReleases.push(recordRTCTrack(track,true));
+        if(rtcOutputOwner?.track)lateRecordingReleases.push(recordRTCTrack(rtcOutputOwner.track));
+      }
     }else if(rtcOwnsAudio()){
       const cameraTrack=ready.rtc?.sessionConfig?.videoEnabled?stream?.getVideoTracks?.()[0]:null;
       if(document.hidden){rtc.session={id:sessionId,config:ready.rtc?.sessionConfig,opening:ready.rtc?.opening,cameraTrack};rtc.pause();}
@@ -374,7 +417,7 @@ async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
       rtcPrepared=null;
     }
     $('manual').open=true;
-    $('cache').textContent=ready.rtc?.sessionConfig?.videoEnabled
+    $('cache').textContent=stageLive ? '摄像头识别或口头确认当前动作后，小熊会提示下一步' : ready.rtc?.sessionConfig?.videoEnabled
       ? '麦麦相机问答 · 步骤由口头或按钮确认'
       : '步骤由口头或按钮确认';
     $('empty').style.display='none';$('liveBadge').textContent='● 正在观察';$('stop').disabled=false;
@@ -429,7 +472,8 @@ async function start(){
   if(stageLive&&!stageLive.ready()){notice('正在准备小熊舞台，请稍候再开启。');return;}
   if(!rtcOwnsAudio()){notice('实时语音未配置，无法开始体验。');return;}
   voiceTransport='rtc';
-  const experience=rtcOwnsAudio()&&rtcSettings?.voiceBeanSelection===true&&!selectedBeanId;
+  const preselectedStageBean=stageLive ? selectedBeanId : null;
+  const experience=Boolean(stageLive)||(rtcOwnsAudio()&&rtcSettings?.voiceBeanSelection===true&&!selectedBeanId);
   if($('source').value==='file'&&!$('file').files[0]){notice('请先选择一个本地视频。');return;}
   if(!selectedBeanId&&!experience){
     const first=$('beanOptions').querySelector('button:not(:disabled)');
@@ -471,7 +515,7 @@ async function start(){
         let settled=false;
         const done=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timeout);settle=()=>{};fn(value);};
         settle=()=>done(reject,Error('cancelled'));
-        transport.onopen=()=>{if(!current()){done(reject,Error('cancelled'));return;}transport.send(JSON.stringify({type:'start',csrf:identity.csrf,bean_id:selectedBeanId,pours:stageLive?3:Number($('pours').value),save_recording:$('saveData').checked,source:sourceKind,...(stageLive?{stage_live:true}:{}),...(experience?{experience:true}:{}),...(rtcOwnsAudio()?{voice_transport:'rtc'}:{})}));};
+        transport.onopen=()=>{if(!current()){done(reject,Error('cancelled'));return;}transport.send(JSON.stringify({type:'start',csrf:identity.csrf,bean_id:experience?null:selectedBeanId,save_recording:$('saveData').checked,source:sourceKind,...(stageLive?{stage_live:true}:{pours:Number($('pours').value)}),...(experience?{experience:true}:{}),...(rtcOwnsAudio()?{voice_transport:'rtc'}:{})}));};
         transport.onerror=()=>done(reject,Error('连接失败，登录可能已过期。请刷新页面。'));
         transport.onclose=()=>done(reject,Error('连接已关闭，请重新登录后再试。'));
         let bound=false;
@@ -491,12 +535,19 @@ async function start(){
       $('beanSelection').textContent=omni?'等待语音选豆':'小熊正在听你选豆';$('liveBadge').textContent='● 语音选豆';
       $('phase').textContent='语音选豆';$('message').textContent=omni?'听完小熊问候后说出豆名，也可以点选豆卡。':'告诉小熊今天想喝哪支咖啡豆，也可以点选豆卡。';
       $('source').disabled=true;$('pours').disabled=true;$('uploadData').disabled=true;
+      renderBeanSelection();
       clockTimer=setInterval(()=>{if(active&&choosingBean)send({type:'ping'});},4000);
       const cameraTrack=ready.rtc?.sessionConfig?.videoEnabled?stream?.getVideoTracks?.()[0]:null;
       if(cameraTrack){
         $('empty').style.display='none';
         await video.play();
         if(own!==generation){abandon();return;}
+        if(stageLive?.autoArchive)await beginRecording(ready,own,clickedAt);
+        if(own!==generation){abandon();return;}
+      }
+      if(preselectedStageBean){
+        globalThis._pageChoseBean=true;
+        send({type:'choose_bean',bean_id:preselectedStageBean});
       }
       if(document.hidden){rtc.session={id:sessionId,config:ready.rtc?.sessionConfig,opening:ready.rtc?.opening,cameraTrack};rtc.pause();}
       else void rtc.start(sessionId,ready.rtc?.sessionConfig,rtcPrepared,ready.rtc?.opening,cameraTrack);
@@ -542,6 +593,11 @@ function handle(m){
   if(m.type==='rtc_user_caption'&&active&&m.session===sessionId&&m.epoch===epoch&&rtcOwnsAudio()){rtc.callbackCaption(m);return;}
   if(m.type==='cup_restarted'){applyCupRestart(m);return;}
   if(m.type==='stage_demo'){guide?.demonstrateStage?.(m.stage_id, m);return;}
+  if(m.type==='notice'&&m.code==='omni_guidance_unverified'&&active){
+    recording?.log('server.notice',{message:m.text,code:m.code});
+    $('voiceAnswer').textContent=m.text;
+    return;
+  }
   if(m.type==='bean_selected'){acceptExperienceBean(m.bean,m);return;}
   if(m.type==='ready'&&m.resumed){epoch=m.epoch;sessionId=m.session;connectionInterrupted=false;currentState.connection_gap=true;guide?.update(currentState,{active});framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;if(choosingBean){currentState.connection_gap=false;if(!document.hidden)void rtc.resume();}else{send({type:'clock',t:sourceTime()});$('manual').open=true;}return;}
   if(m.type==='frame.ack'&&m.session===sessionId&&framePending?.id===m.frame_id){framePending=null;flushFrames();return;}
@@ -555,7 +611,9 @@ function handle(m){
 async function stop(reason='user_stop'){
   if(stopping)return stopping;
   stopping=(async()=>{
+    stageReply.reset();
     ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;
+    selectRoi(false);
     lateRecordingReleases.splice(0).forEach(release=>release?.());
     guide?.setLipFrame52?.(null);guide?.stop();guide?.update({}, {active:false});framePending=null;latestPreview=null;latestOverview=null;connectionInterrupted=false;$('start').disabled=true;
     rtc.stop();rtcPrepared=null;
@@ -569,8 +627,18 @@ async function stop(reason='user_stop'){
     if(objectURL){URL.revokeObjectURL(objectURL);objectURL=null;}
     if(saving) {
       $('recordingStatus').textContent='正在完成本机保存…';
-      try {const result=await saving;$('recordingStatus').textContent=`已保存到本机浏览器 · ${result.name}`;}
-      catch(error){notice('部分录制未能完整写入，请保留此网址，已有片段可在下次打开时恢复。');}
+      let result;
+      try {result=await saving;$('recordingStatus').textContent=`已保存到本机浏览器 · ${result.name}`;}
+      catch(error){$('recordingStatus').textContent='录像未能完整写入，已有片段可在练习记录中恢复。';}
+      if(stageLive?.autoArchive && result?.total_bytes>0 && reason!=='page_closed'){
+        try {
+          $('recordingStatus').textContent='正在归档测试录像…';
+          const archived=await library.upload(result.record_id,api,(done,total)=>{
+            $('recordingStatus').textContent=`正在归档测试录像 · ${Math.round(done/total*100)}%`;
+          });
+          $('recordingStatus').textContent=`测试录像已归档 · ${archived.name}`;
+        }catch(error){$('recordingStatus').textContent='归档未完成，浏览器备份已保留。可在练习记录中续传。';}
+      }
     }
     if(audioContext?.state==='running')await audioContext.suspend();
     $('liveBadge').textContent='已停止';$('stop').disabled=true;
@@ -641,15 +709,16 @@ async function uploadSelected() {
   finally{uploading=false;renderBeanSelection();await refreshRecordings();}
 }
 $('start').onclick=()=>stageLive?.needsRecovery()?rtc.toggleMute():start();$('stop').onclick=()=>stop();$('uploadData').onclick=uploadSelected;
+if(location.hash==='#recordingLibrary')$('recordingLibrary').open=true;
 $('voiceMute').onclick=()=>{const muting=!rtc.muted&&!!rtc.current?.client&&['connected','speaking','muted'].includes(rtc.status);void rtc.toggleMute();if(muting)guide?.setLipFrame52?.(null);};
 $('saveData').onchange=()=>{$('recordMic').disabled=!$('saveData').checked;};
 $('source').onchange=()=>{$('file').hidden=$('source').value!=='file';};
 $('logout').onclick=async()=>{await stop('logout');try{await api('/api/auth/logout',{method:'POST',json:{}});}finally{location.replace('/login');}};
 document.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>{if(active&&!choosingBean){recording?.log('manual',{action:element.dataset.action});send({type:'manual',action:element.dataset.action});}else notice('请先开启助手。');});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)guide?.pauseMotion?.();if(document.hidden)recording?.flush();if(rtcOwnsAudio()){if(document.hidden)rtc.pause();else if(active&&!connectionInterrupted){rtcResumeClock=sourceTime();if(choosingBean){rtcResumeClock=null;void rtc.resume();}else send({type:'clock',t:rtcResumeClock});}}});
-window.addEventListener('beforeunload',event=>{if(recording){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(recording||(stageLive?.autoArchive&&stopping)){event.preventDefault();event.returnValue='';}});
 window.addEventListener('pagehide',()=>{recording?.flush();void stop('page_closed');});
-let selectingRoi=false,dragStart=null,dragBox=null;
+let selectingRoi=false,dragStart=null,dragBox=null,manualRoi=null;
 const picker=$('roiPicker');
 function videoRect(){
   const width=video.clientWidth,height=video.clientHeight,ratio=Math.min(width/(video.videoWidth||1),height/(video.videoHeight||1));
@@ -657,15 +726,35 @@ function videoRect(){
 }
 function drawRoi(){
   picker.width=video.clientWidth;picker.height=video.clientHeight;
-  const ctx=picker.getContext('2d'),r=videoRect(),box=dragBox||latestRoi?.box;
+  const ctx=picker.getContext('2d'),r=videoRect(),box=dragBox||manualRoi||latestRoi?.box;
   ctx.clearRect(0,0,picker.width,picker.height);if(!box||!r.w)return;
   const [x,y,w,h]=box;ctx.strokeStyle='#c6e6b9';ctx.lineWidth=2;ctx.setLineDash(selectingRoi?[]:[6,4]);
   ctx.strokeRect(r.x+x*r.w,r.y+y*r.h,w*r.w,h*r.h);
 }
-function roiPoint(e){const r=videoRect(),b=picker.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-b.left-r.x)/r.w)),Math.max(0,Math.min(1,(e.clientY-b.top-r.y)/r.h))];}
-$('chooseRoi').onclick=()=>{if(!active)return;selectingRoi=!selectingRoi;picker.style.pointerEvents=selectingRoi?'auto':'none';notice(selectingRoi?'在画面上拖一个框，包含分享壶、滤杯和上方操作空间。':'');};
-$('autoRoi').onclick=()=>{selectingRoi=false;dragBox=null;picker.style.pointerEvents='none';send({type:'roi.manual',box:null});notice('已恢复自动寻找冲煮区域。');};
-picker.onpointerdown=e=>{if(!selectingRoi)return;dragStart=roiPoint(e);picker.setPointerCapture(e.pointerId);};
-picker.onpointermove=e=>{if(!dragStart)return;const p=roiPoint(e);dragBox=[Math.min(p[0],dragStart[0]),Math.min(p[1],dragStart[1]),Math.abs(p[0]-dragStart[0]),Math.abs(p[1]-dragStart[1])];drawRoi();};
-picker.onpointerup=()=>{if(dragBox&&dragBox[2]>.05&&dragBox[3]>.05)send({type:'roi.manual',box:dragBox});dragStart=null;dragBox=null;selectingRoi=false;picker.style.pointerEvents='none';notice('');};
+function roiPoint(e){
+  const r=videoRect(),b=picker.getBoundingClientRect();
+  if(!r.w||!r.h)return null;
+  return [Math.max(0,Math.min(1,(e.clientX-b.left-r.x)/r.w)),Math.max(0,Math.min(1,(e.clientY-b.top-r.y)/r.h))];
+}
+function selectRoi(enabled){
+  selectingRoi=enabled;dragStart=null;dragBox=null;
+  picker.style.pointerEvents=enabled?'auto':'none';
+  $('chooseRoi').setAttribute('aria-pressed',String(enabled));
+  $('roiHint').textContent=enabled?'拖框包含滤杯、分享壶和壶嘴活动范围。':'保留完整录像，仅放大观察冲煮区域。';
+  drawRoi();
+}
+function applyRoi(box){
+  manualRoi=box;
+  if(rtcOwnsAudio())rtc.setVideoRoi(box);
+  else send({type:'roi.manual',box});
+  recording?.log('vision.roi',{box});
+  selectRoi(false);
+}
+$('chooseRoi').onclick=()=>{if(active&&video.videoWidth)selectRoi(!selectingRoi);};
+$('autoRoi').onclick=()=>{if(active)applyRoi(null);};
+picker.onpointerdown=e=>{if(!selectingRoi)return;dragStart=roiPoint(e);if(dragStart)picker.setPointerCapture(e.pointerId);};
+picker.onpointermove=e=>{if(!dragStart)return;const p=roiPoint(e);if(!p)return;dragBox=[Math.min(p[0],dragStart[0]),Math.min(p[1],dragStart[1]),Math.abs(p[0]-dragStart[0]),Math.abs(p[1]-dragStart[1])];drawRoi();};
+picker.onpointerup=()=>{if(dragBox&&dragBox[2]>.05&&dragBox[3]>.05)applyRoi(dragBox);else selectRoi(false);};
+picker.onpointercancel=()=>selectRoi(false);
 window.addEventListener('resize',drawRoi);
+video.addEventListener('resize',drawRoi);

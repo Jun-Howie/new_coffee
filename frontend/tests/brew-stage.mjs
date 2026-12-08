@@ -988,7 +988,7 @@ test('createBrewStage runs full lifecycle: jumps, flights, loopable pour + stop-
       highlight() { return true; },
       setLipsyncTrack() {},
       setSpeaking() {},
-      gesture() {},
+      gesture(name) { events.push(['gesture', name]); },
       dispose() {},
     }),
   });
@@ -1077,6 +1077,27 @@ test('createBrewStage runs full lifecycle: jumps, flights, loopable pour + stop-
   assert.equal((await serveDone).reason, 'completed');
   assert.ok(Math.hypot(kit.utensils.dock.position.x - FORMATIONS.D.dock.x, kit.utensils.dock.position.z - FORMATIONS.D.dock.z) < 0.02);
   assert.ok(Math.hypot(kit.utensils.cup.position.x - FORMATIONS.D.cup.x, kit.utensils.cup.position.z - FORMATIONS.D.cup.z) < 0.02);
+
+  for (const stageId of ['bloom', 'wait_level', 'drawdown']) {
+    const replay = stage.enterStage(stageId, { singlePass: true, transition: 'instant' });
+    await Promise.resolve();
+    const count = events.filter(([event]) => event === 'gesture').length;
+    stage.setSpeaking(.6);
+    stage.setLipsyncTrack(null);
+    stage.setSpeaking(0);
+    assert.equal(events.filter(([event]) => event === 'gesture').length, count);
+    await advance(40);
+    assert.equal(stage.getState().acting, false, stageId);
+    assert.equal((await replay).reason, 'completed');
+  }
+
+  const replayPour = stage.enterStage('pour', { round: 2, singlePass: true, startFrom: 'begin', transition: 'instant' });
+  await Promise.resolve();
+  await advance(40);
+  assert.equal((await replayPour).reason, 'completed');
+  void stage.enterStage('pour', { round: 2, startFrom: 'mid_flow', loopMiddle: true, observedPourSeconds: 50 });
+  await advance(.2);
+  assert.equal(stage.getState().looping, true, 'observed water continues after a finite replay');
 
   // Reset returns everything smoothly back to Formation A idle.
   const resetDone = stage.reset({ transition: 'fast' });

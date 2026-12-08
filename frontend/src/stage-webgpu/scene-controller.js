@@ -46,6 +46,8 @@ export async function createPourScene(canvas, { signal, fitViewport = false, pap
   let observer, frame = null, effectTimer, lastStamp, disposed = false, inView = true;
   let shot = lockFaceToFace ? 'wide' : 'film', sampleLesson, teachingFrame, sceneDirty = true;
   let customInset = null;
+  let viewportWidth = 1, viewportHeight = 1, windowWidth = 1, windowHeight = 1;
+  const liveStage = canvas.closest?.('#stageLive');
 
   function collect(root) {
     root.traverse(object => {
@@ -83,6 +85,15 @@ export async function createPourScene(canvas, { signal, fitViewport = false, pap
   function resize(width, height, pixelRatio = 1) {
     if (disposed || width <= 0 || height <= 0) return;
     renderer.setDrawingBufferSize(width, height, pixelRatio);
+    viewportWidth = width;
+    viewportHeight = height;
+    if (liveStage && document.fullscreenElement === liveStage) {
+      windowWidth = Number(liveStage.dataset.windowedWidth) || width;
+      windowHeight = Number(liveStage.dataset.windowedHeight) || height;
+    } else if (!liveStage || !window.matchMedia('(display-mode: fullscreen)').matches || windowHeight <= 1) {
+      windowWidth = width;
+      windowHeight = height;
+    }
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     schedule();
@@ -138,6 +149,7 @@ export async function createPourScene(canvas, { signal, fitViewport = false, pap
     const view = film ? teachingFrame.shot : shot;
     const from = film && teachingFrame.cameraFrom;
     studio.setView(view,from?.shot,from?.blend);
+    studio.setViewport(viewportWidth, viewportHeight, windowWidth, windowHeight);
     readFraming(view,film && teachingFrame.focus,film && teachingFrame.cameraOffset,target,offset);
     let {fov,minAspect} = VIEWS[view];
     if (from && from.blend < 1) {
@@ -149,7 +161,9 @@ export async function createPourScene(canvas, { signal, fitViewport = false, pap
     }
     camera.position.copy(target).add(offset);
     // Hold the subject's horizontal framing as a full-window viewport narrows.
-    const zoom = fitViewport ? Math.min(1, camera.aspect / minAspect) : 1;
+    const fittedHeight = fitViewport ? Math.min(viewportHeight, viewportWidth / minAspect) : viewportHeight;
+    const windowedHeight = fitViewport ? Math.min(windowHeight, windowWidth / minAspect) : windowHeight;
+    const zoom = Math.min(fittedHeight, windowedHeight) / viewportHeight;
     camera.lookAt(target);
     if (camera.fov !== fov || camera.zoom !== zoom) {
       camera.fov = fov;

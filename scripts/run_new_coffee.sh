@@ -6,13 +6,15 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
   cat <<EOF
-用法: ./scripts/run_new_coffee.sh [--tunnel] [--help]
+用法: ./scripts/run_new_coffee.sh [--tunnel | --restart] [--help]
 
-启动 new_coffee。已导出的环境变量优先于 .env，.env 优先于下列默认值。
+启动 new_coffee。本地舞台固定使用 18875。其余配置优先使用已导出的环境变量，再读取 .env。
 
   --tunnel   后台打开到 pro6000d-225 的本地转发，退出时关闭
              ssh -N -o ExitOnForwardFailure=yes \\
+               -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \\
                -L 127.0.0.1:30015:127.0.0.1:30015 pro6000d-225
+  --restart  重启已由本脚本启动的服务，等待 18875 恢复，保留已有隧道
   --help     显示本说明
 
 默认:
@@ -65,9 +67,11 @@ load_dotenv() {
 }
 
 TUNNEL=0
+RESTART=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tunnel) TUNNEL=1; shift ;;
+    --restart) RESTART=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *)
       echo "未知参数: $1" >&2
@@ -76,11 +80,15 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+if [[ "$TUNNEL" -eq 1 && "$RESTART" -eq 1 ]]; then
+  echo "--restart 会保留现有隧道，请单独使用。" >&2
+  exit 2
+fi
 
 load_dotenv "$REPO_ROOT/.env"
 
 export COFFEE_HOST="${COFFEE_HOST:-127.0.0.1}"
-export COFFEE_PORT="${COFFEE_PORT:-18875}"
+export COFFEE_PORT=18875
 export COFFEE_ROOT="${COFFEE_ROOT:-$REPO_ROOT/runtime}"
 export COFFEE_RTC_PROVIDER="${COFFEE_RTC_PROVIDER:-omni}"
 export COFFEE_OMNI_URL="${COFFEE_OMNI_URL:-ws://127.0.0.1:30015/v1/realtime}"
@@ -92,6 +100,18 @@ if [[ "$COFFEE_ROOT" == /* ]]; then
   COFFEE_ROOT_ABS="$COFFEE_ROOT"
 else
   COFFEE_ROOT_ABS="$REPO_ROOT/${COFFEE_ROOT#./}"
+fi
+
+PYTHON="$REPO_ROOT/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+  echo "未找到虚拟环境解释器: $PYTHON" >&2
+  echo "先创建并安装依赖:" >&2
+  echo "  python3.12 -m venv .venv && .venv/bin/python -m pip install -e '.[test]'" >&2
+  exit 1
+fi
+
+if [[ "$RESTART" -eq 1 ]]; then
+  exec "$PYTHON" "$REPO_ROOT/scripts/start_server.py" --restart
 fi
 
 TUNNEL_PID=""
@@ -109,7 +129,9 @@ trap cleanup EXIT INT TERM
 
 if [[ "$TUNNEL" -eq 1 ]]; then
   echo "打开 SSH 隧道: 127.0.0.1:30015 -> pro6000d-225:30015"
-  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:30015:127.0.0.1:30015 pro6000d-225 &
+  ssh -N -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+    -L 127.0.0.1:30015:127.0.0.1:30015 pro6000d-225 &
   TUNNEL_PID=$!
   sleep 0.4
   if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
@@ -121,14 +143,6 @@ if [[ "$TUNNEL" -eq 1 ]]; then
 fi
 
 mkdir -p "$COFFEE_ROOT_ABS"
-
-PYTHON="$REPO_ROOT/.venv/bin/python"
-if [[ ! -x "$PYTHON" ]]; then
-  echo "未找到虚拟环境解释器: $PYTHON" >&2
-  echo "先创建并安装依赖:" >&2
-  echo "  python3.12 -m venv .venv && .venv/bin/python -m pip install -e '.[test]'" >&2
-  exit 1
-fi
 
 AUTH_DB="$COFFEE_ROOT_ABS/private/auth.sqlite3"
 USER_COUNT="$("$PYTHON" - "$AUTH_DB" <<'PY'

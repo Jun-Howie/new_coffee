@@ -4,7 +4,9 @@ This is an operation-time fixture, not a measurement of a person or vision model
 """
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+from coffee_helper import rtc_omni, spoken_confirmation
 from coffee_helper.domain import Coach, Observation, Phase, Recipe
 
 
@@ -57,6 +59,18 @@ def test_default_ui_matches_two_pour_recipe_and_preview_has_no_assumed_bean():
     assert preset['recipe']['pours'] == Recipe().pours == 2
     assert preset['recipe']['bloomSeconds'] == Recipe().bloom_seconds == 20
     assert '肯尼亚' not in json.dumps(preset, ensure_ascii=False)
+
+    coach = Coach()
+    coach.phase = Phase.GROUNDS
+    live = SimpleNamespace(coach=coach, choosing_bean=False, selected_bean=None, epoch=1,
+                           omni_stage=True, rtc_observation=SimpleNamespace(read=lambda _: {}))
+    assert preset['recipe']['grams'] == coach.snapshot()['dose_grams'] == rtc_omni.state(live)['dose_grams'] == 20
+    assert '20克' in spoken_confirmation.next_instruction(coach)
+    session = rtc_omni.configuration(live)['session']
+    assert '20克咖啡粉' in session['system_prompt']
+    brew = next(workflow for workflow in session['workflows'] if workflow['id'] == 'coffee-live-guide')
+    assert '20克咖啡粉' in brew['flow']['nodes']['grounds']['task_messages'][0]['content']
+    assert '20克咖啡粉' in rtc_omni.brew_instruction(live)
 
 
 def test_manual_grounds_confirmation_keeps_user_provenance_and_no_timer():

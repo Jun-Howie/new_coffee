@@ -242,6 +242,7 @@ export async function setupStudio(THREE, renderer, scene, studio, { signal, cara
     return {
         dispose,
         setView: backdrop.setView,
+        setViewport: backdrop.setViewport,
         kettleBase: tabletop.kettleBase.value,
         cupBase: tabletop.cupBase.value,
         applyGearEnvironment(brewer, kettle) {

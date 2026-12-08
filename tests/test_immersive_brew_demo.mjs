@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {createImmersiveStageAdapter} from '../src/coffee_helper/static/immersive-stage-adapter.js';
 import {createBrewDemo} from '../src/coffee_helper/static/immersive-brew-demo.js';
 
 const host = () => ({dataset: {}});
@@ -86,7 +87,7 @@ test('a paused playback remains held when the GPU scene becomes ready', async ()
   demo.applyPlayback({type:'hold',playbackId:'old',held:true});
   ready();await tick();
   assert.deepEqual(calls.filter(x=>x[0]==='speaking').at(-1),['speaking',0]);
-  assert.deepEqual(calls.filter(x=>x[0]==='playback').map(x=>x[1].type),['start','hold']);
+  assert.deepEqual(calls.filter(x=>x[0]==='playback'), [], 'audio stays outside the motion adapter');
   demo.applyPlayback({type:'start',playbackId:'new'});
   assert.deepEqual(calls.filter(x=>x[0]==='speaking').at(-1),['speaking',.55]);
 });
@@ -130,4 +131,20 @@ test('inactive update after disposal does not restart GPU loading', async () => 
   await demo.play('dripper', {context:{}});
   await tick();
   assert.equal(loads,0);
+});
+
+test('mic hold, interruption and a spoken warning leave the physical paper action untouched', async () => {
+  const {demo, calls, stage} = fixture({createAdapter:createImmersiveStageAdapter});
+  for (const name of ['enterStage','setInteraction','clearInteraction','setHardBlocked','updateTelemetry']) {
+    stage[name] = (...args) => { calls.push([name, ...args]); };
+  }
+  demo.applyServerState({phase:'paper'}, {active:true});
+  await tick();
+  assert.equal(calls.filter(row => row[0] === 'enterStage').at(-1)[1], 'place_paper');
+  calls.length = 0;
+  demo.applyPlayback({type:'start', kind:'guidance', key:'overflow', playbackId:'a'});
+  demo.applyPlayback({type:'hold', held:true, playbackId:'a'});
+  demo.applyPlayback({type:'end', reason:'interrupted', playbackId:'a'});
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every(row => row[0] === 'speaking'));
 });

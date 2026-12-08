@@ -28,6 +28,8 @@ LABELS = {Phase.ACQUIRE:'正在确认器具', Phase.DRIPPER:'放上滤杯', Phas
  Phase.POURING:'正在注水',Phase.WAIT:'闷蒸等待',Phase.NEXT:'准备继续注水',
  Phase.DRAIN:'等待滴滤',Phase.DONE:'冲煮完成',Phase.CONFIRM:'需要确认当前进度'}
 
+COFFEE_DOSE_GRAMS = 20
+
 SAY = {
  'start':'一起冲杯好咖啡吧！我陪着你。',
  'setup':'分享壶放稳，滤杯架好，滤纸放在手边。',
@@ -37,7 +39,7 @@ SAY = {
  'paper_check':'看到滤杯啦，先确认滤纸已经放进杯里。',
  'paper_open':'撑开滤纸贴住杯壁，接着润湿一圈。',
  'rinse':'润湿滤纸贴住杯壁，停水后倒掉壶里的润纸水。',
- 'grounds':'倒入称好的咖啡粉，轻晃滤杯整理平整。',
+ 'grounds':f'倒入称好的{COFFEE_DOSE_GRAMS}克咖啡粉，轻晃滤杯整理平整。',
  'first':'咖啡粉已就位，可以开始第一次注水。',
  'joined':'看到滤杯里有咖啡粉，可以开始第一次注水啦。',
  'bloom':'先放下水壶，可以看看粉床上有没有小气泡，到点我提醒你继续。',
@@ -67,7 +69,7 @@ SAY = {
  'paper_quality_check':'先别加粉，请检查滤纸是否均匀润湿并贴好；看清后也可以点击确认。',
  'discard_rinse':'润纸后，记得倒掉分享壶里的润纸水。',
  'discard_check':'再提醒一下，加粉冲煮前，记得倒掉润纸水。',
- 'grounds_wait':'接下来把咖啡粉加入滤纸里，轻轻整理平整。',
+ 'grounds_wait':f'接下来把{COFFEE_DOSE_GRAMS}克咖啡粉加入滤纸里，轻轻整理平整。',
  'first_wait':'咖啡粉已准备好，可以开始第一轮注水了。',
  'pour_long':'这一轮已经注水一会儿了，留意配方水量，适时停水。',
  'ready_preparation_check':'闷蒸时间到了。继续注水前，请先完成屏幕上的准备确认。',
@@ -781,7 +783,8 @@ class Coach:
         self.transition(Phase(target_phase), 'user_rollback')
         return True
 
-    def confirm_spoken(self, action, *, turn_id, evidence=None, round_number=None):
+    def confirm_spoken(self, action, *, turn_id, evidence=None, round_number=None,
+                       stage_workflow=False):
         """Apply a specific user report without manufacturing camera evidence."""
         allowed = {
             'dripper_placed': (Phase.ACQUIRE, Phase.DRIPPER),
@@ -792,6 +795,7 @@ class Coach:
             'dripper_returned': (Phase.DISCARD, Phase.FIRST),
             'rinse_prepared': (Phase.DISCARD, Phase.FIRST),
             'grounds_added': (Phase.GROUNDS, Phase.RINSE, Phase.DISCARD),
+            'pour_started': (Phase.FIRST, Phase.NEXT),
             'pour_ended': (Phase.FIRST, Phase.NEXT, Phase.POURING, Phase.CONFIRM),
             'surface_low': (Phase.BETWEEN,),
             'brew_finished': (Phase.DRAIN,),
@@ -811,7 +815,7 @@ class Coach:
                 or self.deadline is not None or self.drain_deadline is not None
                 or self.resume_pending):
             return False
-        if action == 'pour_ended':
+        if action in ('pour_started', 'pour_ended'):
             expected = self.pour_count if self.pour_started is not None else self.pour_count + 1
             if (type(round_number) is not int or round_number != expected
                     or not 1 <= round_number <= self.recipe.pours or not self.powder_added
@@ -887,7 +891,9 @@ class Coach:
                 self.dripper_returned = True
                 if self.observed_steps.get('assembly') not in ('observed', 'visual'):
                     self.observed_steps['assembly'] = 'user_confirmed'
-            if (self.disposal_confirmed and self.dripper_returned
+            # In the stage graph discard ends when the rinse water leaves the jug.
+            # Replacing the dripper is guidance, not a second confirmation.
+            if (self.disposal_confirmed and (self.dripper_returned or stage_workflow and self.phase == Phase.DISCARD)
                     and self.quality_confirmed and 'paper_checked' not in self.pending_actions):
                 if self.phase != Phase.FIRST:
                     self.transition(Phase.GROUNDS, 'user_confirmed_rinse_preparation')
@@ -898,6 +904,12 @@ class Coach:
             if self.observed_steps.get('grounds') not in ('observed', 'visual'):
                 self.observed_steps['grounds'] = 'user_confirmed'
             self.transition(Phase.FIRST, 'user_confirmed_grounds')
+        elif action == 'pour_started':
+            self.pour_count = round_number
+            self.pour_started = self.clock
+            self.deadline = None
+            self.observed_steps[f'start_pour_{round_number}'] = 'user_confirmed'
+            self.transition(Phase.POURING, 'user_confirmed_pour_start')
         elif action == 'pour_ended':
             self.pour_count = round_number
             self.pour_end = self.clock
@@ -985,6 +997,9 @@ class Coach:
         return self.events[start:]
 
     def snapshot(self):
+        active_pour=self.pour_count if self.pour_started is not None else None
+        unfinished=active_pour is not None or (self.phase==Phase.CONFIRM and self.pour_interval_unknown)
+        completed_pours=max(0,self.pour_count-int(unfinished))
         timer=None
         if self.phase==Phase.WAIT and self.deadline is not None:
             key=self.readiness_key('ready')
@@ -993,6 +1008,8 @@ class Coach:
             timer={'key':'done_timer','deadline':self.drain_deadline,'phase':'drawdown','text':SAY['done_timer']}
         return {'phase':self.phase.value,'label':LABELS[self.phase], 'clock':round(self.clock,2),
                 'pours':self.pour_count,'target_pours':self.recipe.pours,'bloom_seconds':self.recipe.bloom_seconds,
+                'dose_grams':COFFEE_DOSE_GRAMS,
+                'completed_pours':completed_pours,'active_pour':active_pour,
                 'remaining':max(0,round(timer['deadline']-self.clock,1)) if timer else None,'timer':timer,
                 'last_observed':self.last_observed,'observed_steps':self.observed_steps,
                 'voice_confirmation':dict(self.voice_confirmation) if self.voice_confirmation else None,

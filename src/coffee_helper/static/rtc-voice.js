@@ -29,11 +29,16 @@ export function monitorMicrophone(track, report, context = null) {
 
 /** Full-duplex Omni session. The relay owns tools, guidance, and interruption. */
 export class RTCVoice {
-  constructor({request, render = () => {}, onPlayback = () => {}, onVoiceStatus = () => {}, onCaption = () => {}, onRecovery = () => {}, onLipFrame = () => {}, monotonic = () => performance.now(), recordInput = () => {}, recordOutput = () => {}, available = () => true, media = globalThis.navigator?.mediaDevices, watchInput = () => ({dispose() {}}),
+  constructor({request, render = () => {}, onPlayback = () => {}, onReplyEvent = () => {}, onVoiceStatus = () => {}, onCaption = () => {}, onRecovery = () => {}, onLipFrame = () => {}, monotonic = () => performance.now(), recordInput = () => {}, recordOutput = () => {}, available = () => true, media = globalThis.navigator?.mediaDevices, watchInput = () => ({dispose() {}}),
     loadClient = () => import('./rtc-omni.js'), origin = () => globalThis.location?.origin, now = () => Date.now(), timeoutMs = 20000}) {
-    Object.assign(this, {request, render, onPlayback, onVoiceStatus, onCaption, onRecovery, onLipFrame, monotonic, recordInput, recordOutput, available, media, watchInput, loadClient, origin, now, timeoutMs});
+    Object.assign(this, {request, render, onPlayback, onReplyEvent, onVoiceStatus, onCaption, onRecovery, onLipFrame, monotonic, recordInput, recordOutput, available, media, watchInput, loadClient, origin, now, timeoutMs});
     this.current = null; this.serial = 0; this.status = 'idle'; this.muted = false; this.session = null;
+    this.videoRoi = null;
     this.recoveryAttempts = 0;
+  }
+  setVideoRoi(box) {
+    this.videoRoi = Array.isArray(box) ? [...box] : null;
+    this.current?.client?.setVideoRoi?.(this.videoRoi);
   }
   configure(config) {
     this.config = null;
@@ -112,6 +117,7 @@ export class RTCVoice {
       try {token.inputRelease = this.recordInput(track);} catch (_) { /* Optional local recording. */ }
       track.onended = () => {if (this.current === token) this.fail(token);};
       const client = sdk.createRealtimeClient({endpoint, protocolId: this.config.protocolId, transport: 'websocket',
+        videoRoi: this.videoRoi,
         sessionProvider: () => ({sessionConfig}),
         tokenProvider: ({signal}) => this.token(token, signal),
         logger: {debug() {}, log() {}, warn() {}, error() {}},
@@ -119,6 +125,10 @@ export class RTCVoice {
       token.client = client;
       if (this.muted) track.enabled = false;
       const listen = (name, callback) => token.unsubscribe.push(client.on(name, callback));
+      listen('omniEvent', event => {
+        if (this.valid(token) && (event.type === 'coffee.reply.pending' || event.type === 'coffee.reply.blocked' ||
+            event.type === 'response.utterance' && event.coffee_turn)) this.onReplyEvent(event);
+      });
       listen('status', event => this.remoteStatus(token, event));
       listen('mediaState', event => {if (this.current === token) token.mediaReady = event.state === 'ready';});
       listen('playbackStarted', event => this.playbackEvent(token, 'start', event));
@@ -237,6 +247,7 @@ export class RTCVoice {
     }
     const row = token.playbacks?.get(event.playbackId);
     const output = {type, playbackId: event.playbackId, kind: 'voice'};
+    if (typeof event.coffeeTurn === 'string') output.coffeeTurn = event.coffeeTurn;
     if (typeof event.utteranceId === 'string' && event.utteranceId) output.utteranceId = event.utteranceId;
     else if (typeof row?.utteranceId === 'string' && row.utteranceId) output.utteranceId = row.utteranceId;
     const text = token.chat?.get(output.utteranceId);

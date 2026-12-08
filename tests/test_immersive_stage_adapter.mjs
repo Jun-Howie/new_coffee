@@ -46,23 +46,13 @@ test('normal pour exit waits for the kettle but a new phase retires the pending 
   assert.ok(!entries(calls).some(c=>c[1]==='bloom'));
 });
 
-test('native unlabeled teaching speech follows action; actual question and hold request listening', () => {
-  const {adapter,calls}=fixture();
-  adapter.applyServerState({phase:'pouring',pours:1});
-  calls.length=0;
-  adapter.applyPlayback({type:'start',kind:'voice',playbackId:'guide',text:'细水流继续注水，留意粉床。'});
-  assert.ok(!calls.some(c=>c[0]==='setInteraction'));
-  adapter.applyPlayback({type:'end',playbackId:'guide',reason:'completed'});
-  adapter.applyPlayback({type:'start',kind:'voice',playbackId:'answer',text:'可以加牛奶，口感会柔和一些。'});
-  assert.equal(calls.filter(c=>c[0]==='setInteraction').at(-1)[1],'answering');
-  adapter.applyPlayback({type:'hold',playbackId:'guide',held:true});
-  assert.equal(calls.filter(c=>c[0]==='setInteraction').at(-1)[1],'answering');
-  adapter.applyPlayback({type:'hold',playbackId:'answer',held:true});
-  assert.equal(calls.filter(c=>c[0]==='setInteraction').at(-1)[1],'listening');
-  adapter.applyPlayback({type:'end',playbackId:'guide',reason:'interrupted'});
-  assert.equal(adapter.getState().playbackId,'answer');
-  adapter.applyVoiceStatus({input:'speaking',output:'speaking'});
-  assert.equal(calls.filter(c=>c[0]==='setInteraction').at(-1)[1],'listening');
+test('stage renders actual second-pour flow without freezing while the user speaks', () => {
+  const {adapter,calls} = fixture();
+  adapter.applyServerState({phase:'pouring',active_pour:2,completed_pours:1,target_pours:2,bloom_seconds:30,step_elapsed:4});
+  assert.equal(entries(calls).at(-1)[2].round,2);
+  assert.equal(entries(calls).at(-1)[2].bloomSeconds,30);
+  assert.equal(entries(calls).at(-1)[2].loopMiddle,true);
+  assert.ok(!calls.some(c=>c[0]==='setInteraction'&&c[1]==='listening'));
 });
 
 test('safety stops water, connection stops stale transitions, disposal accepts no further state', () => {
@@ -74,24 +64,7 @@ test('safety stops water, connection stops stale transitions, disposal accepts n
   assert.equal(adapter.getState().blocked,true);
   adapter.dispose(); const count=calls.length;
   adapter.applyServerState({phase:'pouring'});
-  adapter.applyPlayback({type:'start',playbackId:'late',text:'继续注水'});
   assert.equal(calls.length,count);
-});
-
-test('safety speech survives state polling and ends only with its matching playback', () => {
-  const {adapter,calls}=fixture();
-  const state={phase:'pouring',pours:1,rtc_progress:null};
-  adapter.applyServerState(state);
-  adapter.applyPlayback({type:'start',playbackId:'warning',kind:'guidance',key:'overflow',text:'先停水。'});
-  assert.equal(entries(calls).at(-1)[2].mode,'hold');
-  calls.length=0;
-  adapter.applyServerState({...state,step_elapsed:20});
-  assert.ok(!calls.some(c=>c[0]==='clearInteraction'&&c[1]==='playback-safety'));
-  adapter.applyPlayback({type:'end',playbackId:'other',reason:'completed'});
-  assert.ok(!calls.some(c=>c[0]==='clearInteraction'&&c[1]==='playback-safety'));
-  adapter.applyPlayback({type:'end',playbackId:'warning',reason:'completed'});
-  assert.ok(calls.some(c=>c[0]==='clearInteraction'&&c[1]==='playback-safety'));
-  assert.equal(entries(calls).at(-1)[2].mode,'play');
 });
 
 test('fresh user confirmation can unblock lost view, absent vision is harmless', () => {
@@ -119,49 +92,36 @@ test('pending preparation and next-round clearance hold the water demonstration'
   assert.equal(entries(calls).at(-1)[2].loopMiddle,false);
 });
 
-test('playback recomputation preserves interruption until explicit resumed state', () => {
-  const {adapter,calls}=fixture();
-  const state={phase:'pouring',pours:1};
-  adapter.applyServerState(state,{active:true,interrupted:true});
-  calls.length=0;
-  adapter.applyPlayback({type:'start',playbackId:'plain',kind:'voice',text:'继续注水。'});
-  adapter.applyPlayback({type:'end',playbackId:'plain',reason:'completed'});
-  adapter.applyPlayback({type:'start',playbackId:'alarm',kind:'guidance',key:'overflow',text:'停水。'});
-  adapter.applyPlayback({type:'end',playbackId:'alarm',reason:'completed'});
-  assert.equal(adapter.getState().blocked,true);
-  assert.equal(entries(calls).length,0);
-  assert.ok(!calls.some(c=>c[0]==='clearInteraction'&&c[1]==='confirm-lock'));
-  assert.ok(!calls.some(c=>c[0]==='setHardBlocked'&&c[1]===false));
-  adapter.applyServerState(state,{active:true,interrupted:false});
-  assert.equal(adapter.getState().blocked,false);
-  assert.equal(entries(calls).at(-1)[1],'pour');
+test('replay pins the requested node until completion, then catches up to a rollback', async () => {
+  const {adapter, calls} = fixture();
+  adapter.applyServerState({phase: 'grounds'});
+  const replay = adapter.demonstrate('current');
+  adapter.applyServerState({phase: 'first_pour'});
+  adapter.applyServerState({phase: 'paper'});
+  assert.deepEqual(entries(calls).map(row => row[1]), ['add_grounds', 'add_grounds']);
+  await replay;
+  assert.equal(entries(calls).at(-1)[1], 'place_paper');
+  adapter.applyServerState({phase: 'paper', step_elapsed: 8});
+  assert.equal(entries(calls).length, 3);
 });
 
-test('on-demand stage demo replays without taking over the authoritative phase', () => {
+test('round two replay runs once and resumes the observed flow', async () => {
+  const {adapter, calls} = fixture();
+  adapter.applyServerState({phase:'pouring', active_pour:2, completed_pours:1, target_pours:2});
+  const replay = adapter.demonstrate('current');
+  const options = entries(calls).at(-1)[2];
+  assert.equal(options.round, 2);
+  assert.equal(options.singlePass, true);
+  assert.equal(options.startFrom, 'mid_flow');
+  assert.equal(options.loopMiddle, false);
+  await replay;
+  assert.equal(entries(calls).at(-1)[2].loopMiddle, true);
+});
+
+test('an explicitly named demo returns to the current step and ignores an unknown action', async () => {
   const {adapter, calls} = fixture();
   adapter.applyServerState({phase: 'paper'});
-  assert.equal(entries(calls).at(-1)[1], 'place_paper');
-  const before = entries(calls).length;
-  adapter.demonstrate('rinse');
-  adapter.demonstrate('rinse');
-  const shown = entries(calls).slice(before);
-  assert.equal(shown.length, 2);
-  for (const call of shown) {
-    assert.equal(call[1], 'rinse');
-    assert.equal(call[2].round, 1);
-    assert.equal(call[2].rounds, 2);
-    assert.equal(call[2].mode, 'play');
-    assert.equal(call[2].loopMiddle, false);
-    assert.equal(call[2].startFrom, 'begin');
-    assert.equal(call[2].transition, 'auto');
-  }
-  adapter.demonstrate('nope');
-  assert.equal(entries(calls).length, before + 2);
-  adapter.applyServerState({phase: 'paper', step_elapsed: 4});
-  assert.equal(entries(calls).length, before + 2);
-  adapter.applyServerState({phase: 'grounds'});
-  assert.equal(entries(calls).at(-1)[1], 'add_grounds');
-  adapter.applyServerState({phase: 'rinse'});
-  assert.equal(entries(calls).at(-1)[1], 'rinse');
-  assert.equal(adapter.getState().stageId, 'rinse');
+  await adapter.demonstrate('rinse');
+  await adapter.demonstrate('nope');
+  assert.deepEqual(entries(calls).map(row => row[1]), ['place_paper','rinse','place_paper']);
 });

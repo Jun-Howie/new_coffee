@@ -1,0 +1,628 @@
+{
+  "format": "mm-omni/pipecat-workflow/1",
+  "id": "coffee-live-guide",
+  "version": "3",
+  "title": "小熊咖啡实时视觉引导",
+  "flow": {
+    "initial_node": "setup",
+    "nodes": {
+      "setup": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "先把分享壶放稳，再把滤杯稳稳架在壶口。"
+          }
+        ],
+        "respond_immediately": false,
+        "functions": [
+          {
+            "name": "next_setup",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "paper"
+          }
+        ]
+      },
+      "paper": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "把滤纸撑开，放进滤杯并贴住杯壁。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_paper",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "rinse"
+          }
+        ]
+      },
+      "rinse": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "用细水流润湿空滤纸四周，贴合后停水。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_rinse",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "discard"
+          }
+        ]
+      },
+      "discard": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "倒掉分享壶里的润纸水，再把滤杯放回去。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_discard",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "grounds"
+          }
+        ]
+      },
+      "grounds": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "倒入称好的20克咖啡粉，轻晃滤杯整理平整。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_grounds",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "start_pour_1"
+          }
+        ]
+      },
+      "start_pour_1": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "可以开始第一轮注水，细水流从中心慢慢画圈。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_start_pour_1",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "pour_1"
+          }
+        ]
+      },
+      "pour_1": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "保持细水流，粉床均匀湿透后停水。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_pour_1",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "bloom"
+          }
+        ]
+      },
+      "bloom": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "先放下水壶，闷蒸30秒，到点继续。计时从观察到停水开始。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_bloom",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "start_pour_2"
+          }
+        ]
+      },
+      "start_pour_2": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "可以开始第二轮注水，保持细水流，均匀画圈。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_start_pour_2",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "pour_2"
+          }
+        ]
+      },
+      "pour_2": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "保持细水流，按配方注水，达到本轮水量后停水。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_pour_2",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "low_3"
+          }
+        ]
+      },
+      "low_3": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "先等水面降到接近粉床，再继续注水。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_low_3",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "start_pour_3"
+          }
+        ]
+      },
+      "start_pour_3": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "可以开始第三轮注水，保持细水流，均匀画圈。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_start_pour_3",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "pour_3"
+          }
+        ]
+      },
+      "pour_3": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "保持细水流，按配方注水，达到本轮水量后停水。"
+          }
+        ],
+        "respond_immediately": true,
+        "functions": [
+          {
+            "name": "next_pour_3",
+            "transition_only": true,
+            "description": "Continue when physical evidence permits.",
+            "transition_to": "finish"
+          }
+        ]
+      },
+      "finish": {
+        "task_messages": [
+          {
+            "role": "developer",
+            "content": "等咖啡滴滤完成，再移开滤杯。看到完成后再确认出杯。"
+          }
+        ],
+        "respond_immediately": true
+      }
+    }
+  },
+  "bindings": {
+    "setup": {
+      "complete": {
+        "seen": "dripper_seated"
+      },
+      "enter": {
+        "seen": "dripper_seated"
+      }
+    },
+    "paper": {
+      "complete": {
+        "seen": "paper_seated"
+      },
+      "ready": {
+        "done": "setup"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "setup"
+          },
+          {
+            "seen": "paper_seated"
+          }
+        ]
+      }
+    },
+    "rinse": {
+      "complete": {
+        "all": [
+          {
+            "seen": "paper_wet"
+          },
+          {
+            "not": {
+              "seen": "rinsing"
+            }
+          }
+        ]
+      },
+      "ready": {
+        "done": "paper"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "paper"
+          },
+          {
+            "any": [
+              {
+                "seen": "rinsing"
+              },
+              {
+                "seen": "paper_wet"
+              }
+            ]
+          },
+          {
+            "not": {
+              "done": "grounds"
+            }
+          }
+        ]
+      }
+    },
+    "discard": {
+      "complete": {
+        "seen": "rinse_discarded"
+      },
+      "ready": {
+        "done": "rinse"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "rinse"
+          },
+          {
+            "seen": "rinse_discarded"
+          }
+        ]
+      }
+    },
+    "grounds": {
+      "complete": {
+        "seen": "grounds_present"
+      },
+      "ready": {
+        "done": "discard"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "discard"
+          },
+          {
+            "seen": "grounds_present"
+          }
+        ]
+      }
+    },
+    "start_pour_1": {
+      "complete": {
+        "seen": "pouring"
+      },
+      "ready": {
+        "done": "grounds"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "grounds"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "pour_1": {
+      "complete": {
+        "not": {
+          "seen": "pouring"
+        }
+      },
+      "ready": {
+        "done": "start_pour_1"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "start_pour_1"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "bloom": {
+      "complete": {
+        "elapsed": {
+          "node": "pour_1",
+          "seconds": 30
+        }
+      },
+      "ready": {
+        "done": "pour_1"
+      },
+      "enter": {
+        "done": "pour_1"
+      }
+    },
+    "start_pour_2": {
+      "complete": {
+        "seen": "pouring"
+      },
+      "ready": {
+        "done": "bloom"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "bloom"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "pour_2": {
+      "complete": {
+        "not": {
+          "seen": "pouring"
+        }
+      },
+      "ready": {
+        "done": "start_pour_2"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "start_pour_2"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "low_3": {
+      "complete": {
+        "all": [
+          {
+            "not": {
+              "seen": "pouring"
+            }
+          },
+          {
+            "seen": "surface_low"
+          }
+        ]
+      },
+      "ready": {
+        "done": "pour_2"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "pour_2"
+          },
+          {
+            "not": {
+              "seen": "pouring"
+            }
+          },
+          {
+            "seen": "surface_low"
+          }
+        ]
+      }
+    },
+    "start_pour_3": {
+      "complete": {
+        "seen": "pouring"
+      },
+      "ready": {
+        "done": "low_3"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "low_3"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "pour_3": {
+      "complete": {
+        "not": {
+          "seen": "pouring"
+        }
+      },
+      "ready": {
+        "done": "start_pour_3"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "start_pour_3"
+          },
+          {
+            "seen": "pouring"
+          }
+        ]
+      }
+    },
+    "finish": {
+      "complete": {
+        "all": [
+          {
+            "seen": "coffee_visible"
+          },
+          {
+            "seen": "vessel_open"
+          }
+        ]
+      },
+      "ready": {
+        "done": "pour_3"
+      },
+      "enter": {
+        "all": [
+          {
+            "done": "pour_3"
+          },
+          {
+            "all": [
+              {
+                "seen": "coffee_visible"
+              },
+              {
+                "seen": "vessel_open"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "observations": {
+    "dripper_seated": {
+      "question": "Look at the receiving coffee server. What is on top of its opening in the last frame?",
+      "yes": "An open, funnel-shaped rigid coffee dripper is supported on top of the server. From above, its flared ribbed cone is centered over the server, with the jug body or handle visible below. A flat wood collar can hide the jug rim.",
+      "no": "The jug opening is bare or covered by a lid. A cone held above the jug, or a used filter in a separate cup beside it, is not on this jug.",
+      "unknown": "The receiving jug or the object on top cannot be identified.",
+      "min_confidence": 0.8
+    },
+    "paper_seated": {
+      "question": "What color and shape covers the INSIDE of the dripper opening, above the bottom? Ignore any band around the outside of the dripper.",
+      "yes": "A tan, beige or white paper funnel visibly covers the inner walls, with a separate paper edge above the rigid rim or a folded seam inside the opening.",
+      "no": "Bare exposed glossy walls or ribs lead down into a dark or transparent open center, even when there is a brown wooden collar outside. Paper held in a hand outside the dripper is also no.",
+      "unknown": "No visible dripper opening, or the liner cannot be distinguished from the rigid cone itself.",
+      "min_confidence": 0.82
+    },
+    "rinsing": {
+      "question": "Is the kettle spout positioned over the EMPTY paper filter for rinsing, not over coffee grounds?",
+      "yes": "A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.",
+      "no": "Kettle is away/resting, or pouring onto coffee grounds.",
+      "unknown": "Not visible or uncertain.",
+      "min_confidence": 0.52
+    },
+    "paper_wet": {
+      "question": "Is the empty paper filter visibly wet, with no coffee grounds yet?",
+      "yes": "The empty paper filter looks visibly darkened, wet, and clinging to the dripper wall with NO coffee grounds.",
+      "no": "Dry stiff paper or coffee grounds inside.",
+      "unknown": "Not visible or uncertain.",
+      "min_confidence": 0.58
+    },
+    "rinse_discarded": {
+      "question": "Does this clip show rinse water leaving the receiving jug?",
+      "yes": "Rinse water is poured OUT of the tilted receiving vessel, or its visible water level drops from present to empty while the jug is tipped and returned.",
+      "no": "Standing rinse water is still visible inside the jug, water is being poured from a kettle INTO the dripper, or the jug is empty but the paper is visibly dry.",
+      "unknown": "The jug, rinse water, or dripper is not clear enough to tell. An empty jug alone does not show that rinse water was discarded.",
+      "min_confidence": 0.8
+    },
+    "grounds_present": {
+      "question": "At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?",
+      "yes": "Clearly visible dark-brown granular coffee grounds or a wet coffee bed filling the bottom of the paper filter.",
+      "no": "The paper filter is empty (white or translucent wet paper), or only shows shadows, paper creases, dark dripper walls, rinse water, or an empty cone without coffee grounds.",
+      "unknown": "The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.",
+      "min_confidence": 0.8
+    },
+    "pouring": {
+      "question": "At the latest end of the clip, is water being dispensed onto the grounds inside the dripper? The kettle body may be outside the frame; inspect the spout and changes on the grounds.",
+      "yes": "Water is being dispensed: a stream is visible, or the spout is over the grounds with a wet or foamy patch actively spreading at the end.",
+      "no": "No water is being dispensed now: the spout has lifted away or pouring has stopped. Previously wet grounds alone do not mean pouring.",
+      "unknown": "The spout or grounds are obscured, or current dispensing cannot be distinguished from an already wet surface."
+    },
+    "surface_low": {
+      "question": "At the end of the clip has the free water above the coffee bed drained down close to the grounds, with no deep standing pool?",
+      "yes": "The bed is visible with little or no free water above it.",
+      "no": "A deep standing pool remains above the coffee bed.",
+      "unknown": "The coffee bed or water surface cannot be seen clearly.",
+      "min_confidence": 0.58
+    },
+    "coffee_visible": {
+      "question": "What is inside the receiving jug or cup?",
+      "yes": "Dark liquid, such as brewed coffee.",
+      "no": "It is empty or holds only dry solids.",
+      "unknown": "The inside cannot be seen clearly enough."
+    },
+    "vessel_open": {
+      "question": "What covers the top of the receiving coffee jug in the last frame?",
+      "yes": "Nothing covers it. The jug is open.",
+      "no": "A paper filter or coffee dripper covers the jug.",
+      "unknown": "The top is not clearly visible."
+    }
+  },
+  "provider": {
+    "kind": "resident"
+  },
+  "interval_ms": 1000,
+  "confirm_ms": 1000,
+  "timeout_seconds": 900,
+  "finish_when": {
+    "all": [
+      {
+        "done": "pour_3"
+      },
+      {
+        "all": [
+          {
+            "seen": "coffee_visible"
+          },
+          {
+            "seen": "vessel_open"
+          }
+        ]
+      }
+    ]
+  }
+}

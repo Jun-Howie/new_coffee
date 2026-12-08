@@ -9,9 +9,9 @@ export function createBrewDemo(host, options = {}) {
 
   let stage = null, adapter = null, loading = null, generation = 0;
   let state = null, stateOptions = {}, track = null, speaking = 0, mood = null;
-  let lastPlayback = null, lastHold = null, voiceStatus = null, held = false;
+  let lastPlayback = null, held = false;
   let lipMode = null, lipFrame = null, lipWeights = null;
-  let motionContext = {};
+  let motionContext = {}, displayedOptions = {}, replayContext = null;
   let pendingStage = null;
   let pendingStageDemo = null;
   let unavailable = false;
@@ -45,6 +45,8 @@ export function createBrewDemo(host, options = {}) {
         const enterStage = stage.enterStage.bind(stage);
         stage.enterStage = (id, stageOptions) => {
           host.dataset.stage = id;
+          displayedOptions = stageOptions || {};
+          replayContext = displayedOptions.singlePass ? {...motionContext} : null;
           return enterStage(id, stageOptions);
         };
         adapter = createAdapter(stage);
@@ -56,9 +58,11 @@ export function createBrewDemo(host, options = {}) {
         stage.on('beat', ({stage: stageId, beatIndex, label}) => {
           options.onBeat?.(beatIndex, Boolean(stage.getState().acting));
           const step = ({place_dripper:'dripper',place_paper:'paper',discard_rinse:'discard',
-            add_grounds:'grounds',pour:state?.phase === 'first_pour' ? 'first_pour' : 'next_pour',
+            add_grounds:'grounds',pour:(displayedOptions.round ?? motionContext.round) === 1 ? 'first_pour' : 'next_pour',
             wait_level:'next_pour',serve:'drawdown'})[stageId] || stageId;
-          options.onMotion?.({step, context: motionContext, label, camera: 'wide'});
+          const context = {...(replayContext || motionContext)};
+          if (displayedOptions.round != null) context.round = displayedOptions.round;
+          options.onMotion?.({step, context, label, camera: 'wide'});
         });
         if (state) adapter.applyServerState(state, stateOptions);
         if (pendingStageDemo) {
@@ -66,9 +70,6 @@ export function createBrewDemo(host, options = {}) {
           pendingStageDemo = null;
           adapter.demonstrate?.(queued.stageId, queued.options);
         }
-        if (lastPlayback) adapter.applyPlayback(lastPlayback);
-        if (lastHold) adapter.applyPlayback(lastHold);
-        if (voiceStatus) forwardVoiceStatus(voiceStatus);
         status('ready');
         return stage;
       } catch (_) {
@@ -83,11 +84,6 @@ export function createBrewDemo(host, options = {}) {
       }
     })();
     return loading;
-  }
-  function forwardVoiceStatus(value) {
-    if (value && typeof value === 'object' && ('input' in value || 'output' in value))
-      adapter?.applyVoiceState?.(value);
-    else adapter?.applyVoiceStatus?.(value);
   }
   function applyLip() {
     if (!stage || !lipMode) return;
@@ -108,26 +104,26 @@ export function createBrewDemo(host, options = {}) {
     },
     applyServerState(next, nextOptions = {}) {
       state = next;
+      if (nextOptions.active === false) pendingStageDemo = null;
       stateOptions = {...nextOptions, interrupted: nextOptions.interrupted || Boolean(globalThis.document?.hidden)};
       if (adapter) adapter.applyServerState(next, stateOptions);
       else if (!unavailable && nextOptions.active !== false) void ensure();
     },
     applyPlayback(event) {
       if (event.type === 'start') {
-        lastPlayback = event; lastHold = null; held = false;
+        lastPlayback = event; held = false;
         host.dataset.rigSpeaking = String(speaking > 0);
         stage?.setSpeaking(speaking);
       } else if (event.type === 'end' && lastPlayback?.playbackId === event.playbackId) {
-        lastPlayback = lastHold = null;
+        lastPlayback = null;
       }
       if (event.type === 'hold') {
-        lastHold = event;
+        if (lastPlayback?.playbackId !== event.playbackId) return;
         held = event.held === true;
         host.dataset.rigSpeaking = String(!held && speaking > 0);
         stage?.setSpeaking(held ? 0 : speaking);
         if (held) clearLipFrame();
-      } else if (event.type === 'end') held = false;
-      adapter?.applyPlayback(event);
+      } else if (event.type === 'end' && !lastPlayback) held = false;
     },
     show() {
       if (unavailable) return;
@@ -137,7 +133,6 @@ export function createBrewDemo(host, options = {}) {
       if (!unavailable && !state?.phase && stateOptions.active !== false) void ensure();
       return Promise.resolve({reason: unavailable ? 'unavailable' : 'completed'});
     },
-    applyVoiceStatus(value) { voiceStatus = value; forwardVoiceStatus(value); },
     demonstrateStage(stageId, stageOptions = {}) {
       if (unavailable) return;
       if (adapter?.demonstrate) return adapter.demonstrate(stageId, stageOptions);
@@ -148,7 +143,7 @@ export function createBrewDemo(host, options = {}) {
       if (stage?.highlight) return stage.highlight(target, highlightOptions);
       return false;
     },
-    replay() { return stage?.replay(); },
+    replay() { return adapter?.demonstrate('current'); },
     pause() {
       clearLipFrame();
       if (state && adapter) adapter.applyServerState(state, {...stateOptions, interrupted: true});
@@ -185,7 +180,7 @@ export function createBrewDemo(host, options = {}) {
       adapter?.dispose?.(); stage?.dispose();
       stage = adapter = loading = null;
       pendingStageDemo = null;
-      state = lastPlayback = lastHold = track = voiceStatus = null;
+      state = lastPlayback = track = null;
       motionContext = {}; speaking = 0; held = false;
       delete host.dataset.rigRenderer;
       delete host.dataset.stage;

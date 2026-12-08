@@ -174,17 +174,10 @@ test('the immersive stage walks every brew step, stops water, and pins the paper
     rtc_progress: { phase: 'pouring', fresh: true, next_action: { key: 'stop_water' } } });
   assert.equal(entered(safety.calls).at(-1)[2].mode, 'hold');
   assert.ok(safety.calls.some(call => call[0] === 'setInteraction' && call[1] === 'warn_stop_water' && call[2].owner === 'safety'));
-  safety.adapter.applyVoiceStatus({ input: 'speaking', output: 'idle' });
-  safety.adapter.applyPlayback({ type: 'start', playbackId: 'overflow', kind: 'guidance', key: 'overflow', text: '先停水。' });
-  assert.equal(entered(safety.calls).at(-1)[2].mode, 'hold');
-  assert.ok(safety.calls.some(call => call[0] === 'setInteraction' && call[1] === 'warn_stop_water' && call[2].owner === 'playback-safety'));
   const beforeClear = safety.calls.length;
   safety.adapter.applyServerState({ phase: 'pouring', pours: 1, step_elapsed: 4 });
   const tail = safety.calls.slice(beforeClear);
   assert.ok(tail.some(call => call[0] === 'clearInteraction' && call[1] === 'safety'));
-  assert.ok(!tail.some(call => call[0] === 'clearInteraction' && call[1] === 'rtc-voice'));
-  assert.ok(tail.some(call => call[0] === 'setInteraction' && call[1] === 'listening' && call[2].owner === 'rtc-voice'));
-
   const paper = stageFixture();
   paper.adapter.applyServerState({ phase: 'paper',
     rtc_progress: { phase: 'paper', fresh: true, next_action: { key: 'paper_fit' } } });

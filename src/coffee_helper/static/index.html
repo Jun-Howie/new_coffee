@@ -310,10 +310,10 @@
             <label><input type="checkbox" id="recordMic" checked>同时录入麦克风</label>
           </div>
         </div>
-        <div class="roi-controls">
-          <button id="chooseRoi">框选冲煮区域</button>
-          <button id="autoRoi">自动选区</button>
-          <small>保留完整录像，仅放大观察冲煮区域。</small>
+        <div id="roiControls" class="roi-controls">
+          <button id="chooseRoi" type="button" aria-pressed="false">框选冲煮区域</button>
+          <button id="autoRoi" type="button">恢复全景</button>
+          <small id="roiHint" aria-live="polite">保留完整录像，仅放大观察冲煮区域。</small>
         </div>
         <details id="manual" class="nested-drawer">
           <summary>手动确认进度</summary>
@@ -328,7 +328,7 @@
       </div>
     </details>
 
-    <details class="recording-section">
+    <details class="recording-section" id="recordingLibrary">
       <summary>本机练习记录与上传</summary>
       <section class="recording-library">
         <div class="recording-heading">

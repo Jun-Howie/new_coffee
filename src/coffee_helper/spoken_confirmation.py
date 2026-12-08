@@ -3,6 +3,8 @@ import hashlib
 import math
 import re
 
+from .domain import COFFEE_DOSE_GRAMS
+
 _ENVELOPE = re.compile(
     r'(?:<current_time>[^<>]{1,160}</current_time>\s*)?'
     r'(?:<platform_message>[^<>]{1,12000}</platform_message>\s*)*'
@@ -129,6 +131,8 @@ def report(text, phase=None):
         r'\1', text)
     clauses = [part.strip() for part in re.split(r'[，,。；;！!]+|并且|然后|而且', text) if part.strip()]
     if 1 < len(clauses) <= 3:
+        if len(set(clauses)) == 1:
+            return report(clauses[0], phase)
         actions = [report(clause, phase) for clause in clauses]
         if all(actions):
             names = [action[0] for action in actions]
@@ -195,6 +199,8 @@ def report(text, phase=None):
         return 'paper_rinsed', None
     if phase == 'discard_rinse' and re.fullmatch(r'(?:把水)?(?:已经)?倒(?:掉|完|干净)(?:了|啦)?', text):
         return 'rinse_prepared', None
+    if phase == 'discard_rinse' and re.fullmatch(r'(?:(?:分享壶|滤杯|壶)的水)?倒好(?:了|啦)', text):
+        return 'rinse_discarded', None
     generic = {'acquire': 'dripper_placed', 'dripper': 'dripper_placed', 'paper': 'paper_placed',
                'rinse': 'paper_rinsed', 'discard_rinse': 'rinse_prepared', 'grounds': 'grounds_added'}
     if phase in generic and re.fullmatch(
@@ -257,7 +263,7 @@ def next_instruction(coach):
             return '润纸水已倒掉，把滤杯放回分享壶口后告诉我。'
         return '倒掉润纸水并把滤杯放回壶口，完成后告诉我。'
     if phase == 'grounds':
-        return '接着加入本次配方的咖啡粉，整理平整后告诉我“咖啡粉加好了”。'
+        return f'接着加入{COFFEE_DOSE_GRAMS}克咖啡粉，整理平整后告诉我“咖啡粉加好了”。'
     if phase == 'first_pour':
         return '从粉床中心开始第一轮注水，停水后告诉我“第一轮注水完成了”。'
     if phase == 'wait':

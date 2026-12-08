@@ -17,11 +17,17 @@ def same_scope(left, right):
 
 def instruction_action(text, phase):
     if not isinstance(text, str) or re.search(
-            r'不要|先别|还没|尚未|不能|别放|如果|假如|咖啡粉|润湿|注水|倒掉', text):
+            r'不要|先别|还没|尚未|不能|别放|如果|假如|[？?]', text):
+        return None
+    if phase == 'rinse' and re.search(r'(?:请|你|把|继续|沿|慢慢|用热水|绕圈)', text) and re.search(
+            r'润湿|冲湿|打湿|润透|绕圈冲', text) and not re.search(r'倒掉|加粉|咖啡粉', text):
+        return 'paper_rinsed'
+    if re.search(r'咖啡粉|润湿|打湿|润透|注水|倒掉', text):
         return None
     dripper = bool(re.search(
-        r'(?:把|请).{0,12}滤杯.{0,12}(?:放稳|放好|架|放到).{0,8}分享壶', text))
-    paper = bool(re.search(r'(?:放入|放进|撑开).{0,8}滤纸|滤纸.{0,8}(?:放进|撑开)', text))
+        r'(?:把|请).{0,12}滤杯.{0,12}(?:放稳|放好|架|放到).{0,8}(?:分享壶|壶口)', text))
+    paper = bool(re.search(r'(?:放入|放进|撑开).{0,8}滤纸|滤纸.{0,8}(?:放进|撑开)', text)
+                 or re.search(r'(?:你把|请把|让|按一按).{0,20}滤纸.{0,10}(?:贴合|贴紧|贴住)', text))
     # A quoted completion prompt may repeat its one object. Distinct requested
     # actions cannot establish a unique referent for an elliptical reply.
     if dripper and paper:
@@ -55,7 +61,8 @@ def observe(live, event, connection):
             live._omni_prep_units = pending
     elif kind == 'playback.completed':
         row = pending.pop(unit, None)
-        if row and same_scope(row['scope'], scope(live, connection)):
+        if (row and same_scope(row['scope'], scope(live, connection))
+                and event.get('response_id', row['response']) == row['response']):
             live._omni_prep_offer = dict(row, heard_at=time.monotonic())
     elif kind == 'playback.clear':
         ids = event.get('response_ids')
@@ -88,8 +95,15 @@ def report(live, text, connection):
     live._omni_prep_offer = None
     text = re.sub(r'[，,、\s]+(?:你)?(?:帮我)?(?:看一下|看看|确认一下)(?:呢|吧)?[。！!]*$', '', text)
     text = re.sub(r'[，,、\s]+(?:已经|现在)[。！!]*$', '', text)
+    text = re.sub(r'[，,]\s*(?:接下来呢|下一步呢)[？?。]*$', '', text)
     text = re.sub(r'^(滤纸|滤杯)也', r'\1', text)
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
+    heard = (offered and same_scope(offered['scope'], scope(live, connection))
+             and offered['sequence'] == getattr(live, '_omni_user_sequence', 0) - 1
+             and 0 <= time.monotonic() - offered['heard_at'] <= 90)
+    current = getattr(live, '_omni_latest_input', None)
+    if heard and current is not None:
+        current['heard_instruction'] = offered
     # Bare "放好了/摆好了/架好了" during setup is only the action just heard.
     # spoken_confirmation still accepts those phrases when the caller passes the phase.
     elliptical = re.fullmatch(r'(?:我)?(?:已经)?(?:放好了|摆好了|架好了)[。！!]*', text)
@@ -98,9 +112,7 @@ def report(live, text, connection):
         return explicit
     if phase == 'discard_rinse' and spoken_confirmation.discard_dripper_returned(text):
         return 'dripper_returned', None
-    if (offered and same_scope(offered['scope'], scope(live, connection))
-            and offered['sequence'] == getattr(live, '_omni_user_sequence', 0) - 1
-            and 0 <= time.monotonic() - offered['heard_at'] <= 90):
+    if heard:
         if offered.get('clarification') and re.fullmatch(r'(?:是的|对的|是|对|放好了)[。！!]*', text):
             return offered['action'], None
         if (offered['action'] == 'paper_placed'
@@ -110,6 +122,6 @@ def report(live, text, connection):
                 log('omni_contextual_report', transcript=text,
                     interpreted_action='paper_placed', reason='heard_paper_request_homophone')
             return 'paper_placed', None
-        if re.fullmatch(r'(?:我)?(?:已经)?(?:放好了|摆好了|架好了)[。！!]*', text):
+        if re.fullmatch(r'(?:我)?(?:已经)?(?:放好了|摆好了|架好了|好了|好啦)[。！!]*', text):
             return offered['action'], None
     return None

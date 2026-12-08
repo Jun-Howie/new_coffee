@@ -448,14 +448,11 @@ export function createBrewStage(host, {
 
   function applyMoodGesture() {
     if (!scene) return;
-    scene.setLipsyncTrack?.(lipsyncTrack);
-    scene.setSpeaking?.(speakingLevel > 0);
-    applyPendingLip();
     const map = {
       listening: 'Listen', alert: 'Listen',
       happy: 'Nod', excited: 'Wave', playful: 'Wave', warm: 'Idle',
     };
-    const active = Boolean(action || flight || speakingLevel > 0);
+    const active = Boolean(action || flight);
     scene.gesture?.(active ? 'Idle' : (map[mood] ?? 'Idle'));
   }
 
@@ -629,7 +626,8 @@ export function createBrewStage(host, {
       }
 
       // Check completion (non-continuous actions settle cleanly into breathing idle).
-      const continuousWait = action.stageId === 'bloom' || action.stageId === 'wait_level' || action.stageId === 'drawdown';
+      const continuousWait = !currentStageOptions.singlePass
+        && ['bloom', 'wait_level', 'drawdown'].includes(action.stageId);
       if (mapped.done && !continuousWait) {
         const finished = action;
         action = null;
@@ -832,6 +830,9 @@ export function createBrewStage(host, {
     paperSeatOffset = computePaperSeatOffset(scene.stageKit, scene.THREE);
     currentWorld = targetWorldState('idle', { mode: 'hold', ...recipe, paperSeatOffset });
     applyUtensilPosesToScene(scene.stageKit, currentWorld.poses, currentWorld.contents);
+    scene.setLipsyncTrack?.(lipsyncTrack);
+    scene.setSpeaking?.(speakingLevel > 0);
+    applyPendingLip();
     applyMoodGesture();
     ensureLoop();
     const info = { renderer: rendererKind };
@@ -919,7 +920,7 @@ export function createBrewStage(host, {
     const samePour = prevStageId === 'pour' && stageId === 'pour' && previousRound === spec.round;
     const livePour = stageId === 'pour' && Number.isFinite(options.observedPourSeconds);
     const joinsDemo = livePour && samePour && mode === 'play' && options.startFrom === 'mid_flow'
-      && currentStageOptions.mode === 'play' && currentStageOptions.startFrom === 'begin';
+      && !currentStageOptions.singlePass && currentStageOptions.mode === 'play' && currentStageOptions.startFrom === 'begin';
     if (joinsDemo && action?.stageId === 'pour') {
       // Flow detection can arrive while the tutor is already demonstrating
       // this round. Keep the take running and repeat its middle from here.
@@ -1212,12 +1213,12 @@ export function createBrewStage(host, {
 
   function setLipsyncTrack(track) {
     lipsyncTrack = track?.readyState === 'ended' ? null : track;
-    applyMoodGesture();
+    scene?.setLipsyncTrack?.(lipsyncTrack);
   }
 
   function setSpeaking(level) {
     speakingLevel = Math.max(0, Math.min(1, Number(level) || 0));
-    applyMoodGesture();
+    scene?.setSpeaking?.(speakingLevel > 0);
   }
 
   function applyPendingLip() {

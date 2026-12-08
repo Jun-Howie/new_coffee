@@ -118,7 +118,9 @@ class RecordingStore:
             if path.name!='video.webm':path.replace(directory/'video.webm')
             entry.update(status='complete',sha256=digest,media=media,received_at=datetime.now(timezone.utc).isoformat())
             session_dir=self.root/'var/sessions'/entry['server_session']
-            for name in ['session.json','events.jsonl','observations.jsonl','models.jsonl','playback.jsonl','errors.jsonl','transport.jsonl']:
+            for name in ('session.json', 'events.jsonl', 'observations.jsonl', 'models.jsonl',
+                         'playback.jsonl', 'errors.jsonl', 'transport.jsonl', 'omni-visual.jsonl',
+                         'omni-events.jsonl', 'voice-session.jsonl', 'selection.jsonl'):
                 source=session_dir/name
                 if source.exists():shutil.copy2(source,directory/('server-'+name))
             atomic_json(directory/'manifest.json',entry);atomic_json(self.index_path(user,identifier),entry)

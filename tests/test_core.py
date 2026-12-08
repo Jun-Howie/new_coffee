@@ -177,6 +177,18 @@ def test_websocket_and_http_session_lifecycle(app_env):
     assert identifier not in server.http_lives
 
 
+def test_fullscreen_stage_defaults_to_the_original_two_pours_and_thirty_second_bloom(app_env):
+    client, login, server, _ = app_env
+    login()
+    response = client.post('/api/live/start', json={
+        'stage_live': True, 'source': 'camera', 'experience': True, 'voice_transport': 'rtc',
+    })
+    assert response.status_code == 200
+    identifier = response.json()['session']
+    assert server.http_lives[identifier].live.coach.recipe == Recipe(pours=2, bloom_seconds=30)
+    assert client.delete('/api/live/'+identifier).status_code == 200
+
+
 def test_omni_session_ignores_raw_camera_packets(app_env):
     _,_,server,_=app_env
     class Socket:
@@ -199,6 +211,7 @@ def test_upload_resume_checksum_and_owner_isolation(app_env):
                     '-c:a','libopus','-y',str(media)],check=True)
     raw=media.read_bytes(); sid=uuid.uuid4().hex; session=root/'var/sessions'/sid;session.mkdir(parents=True)
     (session/'session.json').write_text(json.dumps({'username':'alice'}))
+    (session/'omni-visual.jsonl').write_text('{"phase":"first_pour"}\n')
     data={'record_id':str(uuid.uuid4()),'total_bytes':len(raw),'started_at':'2026-01-01T00:00:00Z',
           'mime_type':'video/webm','server_session':sid,'manifest':{}}
     identifier=client.post('/api/recordings',json=data).json()['record_id']; url='/api/recordings/'+identifier
@@ -211,6 +224,8 @@ def test_upload_resume_checksum_and_owner_isolation(app_env):
     assert send(raw[half:],half).json()['offset']==len(raw)
     result=client.post(url+'/complete',json={}); assert result.status_code==200
     assert result.json()['sha256']==hashlib.sha256(raw).hexdigest()
+    archive=Path(result.json()['saved_location'])
+    assert (archive/'server-omni-visual.jsonl').read_text()=='{"phase":"first_pour"}\n'
     assert client.get(result.json()['download_url']).content==raw
     login('bob'); assert client.get(url).status_code==404
 
@@ -235,3 +250,62 @@ def test_native_projection_countdown_does_not_refresh_an_old_camera_frame():
     asyncio.run(Live.apply_omni_visual_state(live, {**state, 'remaining': 19}))
     assert live.omni_visual is receipt
     assert live.stats['inferences'] == 1
+
+
+def test_native_projection_reports_preparation_and_counts_pours_only_after_stop():
+    from types import SimpleNamespace
+    from coffee_helper.server import Live
+
+    coach = Coach(Recipe(pours=3))
+    snapshots = []
+
+    async def publish():
+        snapshots.append(coach.snapshot())
+
+    live = SimpleNamespace(active=True, omni_stage=True, choosing_bean=False, coach=coach, last_tick=10,
+                           first_pour_source_t=None, omni_visual=None, publish=publish, log=lambda *_: None)
+    evidence = dict.fromkeys(('dripper', 'paper', 'rinse', 'rinse_discarded', 'grounds'), 'observed')
+
+    async def run():
+        await Live.apply_omni_visual_state(live, {
+            'node': 'start_pour_1', 'status': 'running', 'phase': 'first_pour',
+            'pours': 0, 'observed_steps': evidence,
+        })
+        for round_number, next_phase in enumerate(('wait', 'intermediate_wait', 'drawdown'), start=1):
+            await Live.apply_omni_visual_state(live, {
+                'node': f'pour_{round_number}', 'status': 'running', 'phase': 'pouring',
+                'pours': round_number - 1, 'round': round_number,
+            })
+            await Live.apply_omni_visual_state(live, {
+                'node': f'pour_{round_number}', 'status': 'completed', 'phase': next_phase,
+                'pours': round_number, 'round': round_number,
+            })
+
+    asyncio.run(run())
+    assert coach.observed_steps == evidence
+    assert coach.rinsed and coach.quality_confirmed and coach.disposal_confirmed
+    assert [(s['pours'], s['completed_pours'], s['active_pour']) for s in snapshots] == [
+        (0, 0, None), (1, 0, 1), (1, 1, None), (2, 1, 2), (2, 2, None), (3, 2, 3), (3, 3, None),
+    ]
+
+
+def test_manual_grounds_confirmation_reanchors_the_native_workflow():
+    from types import SimpleNamespace
+    from coffee_helper.server import Live
+
+    async def publish():
+        pass
+
+    coach = Coach()
+    coach.phase = Phase.GROUNDS
+    coach.clock = coach.last_visible = 10
+    live = SimpleNamespace(preview_only=False, omni_voice=True, omni_stage=True, choosing_bean=False,
+                           coach=coach, last_tick=10, omni_preparation_override=None,
+                           omni_visual={'proof': {'facts': {'grounds_present': 'unknown'}}}, publish=publish)
+
+    asyncio.run(Live.receive(live, {'text': json.dumps({'type': 'manual', 'action': 'grounds_added'})}))
+
+    assert coach.phase is Phase.FIRST
+    assert coach.observed_steps['grounds'] == 'user_reported'
+    assert live.omni_preparation_override == Phase.FIRST.value
+    assert live.omni_visual is None

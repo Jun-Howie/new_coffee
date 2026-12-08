@@ -1,3 +1,19 @@
+const preparationSteps = [
+  ['dripper', '架好滤杯'],
+  ['paper', '放入滤纸'],
+  ['rinse', '润湿滤纸'],
+  ['rinse_discarded', '倒掉润纸水'],
+  ['grounds', '加入咖啡粉'],
+];
+
+const evidenceLabels = {
+  observed: '视觉确认',
+  visual: '视觉确认',
+  user: '用户确认',
+  user_confirmed: '用户确认',
+  user_reported: '用户确认',
+};
+
 export function createStageLiveView(document, location) {
   if (location.pathname !== '/stage' || new URLSearchParams(location.search).get('demo') === '1') return null;
   const host = document.getElementById('brewDemo');
@@ -52,21 +68,73 @@ export function createStageLiveView(document, location) {
   actions.className = 'stage-panel-actions';
   const subtitles = document.createElement('div');
   subtitles.className = 'stage-panel-subtitles';
+  subtitles.setAttribute('aria-live', 'polite');
   const byId = id => document.getElementById(id);
   function adopt(parent, ...ids) {
     const nodes = ids.map(byId).filter(Boolean);
     if (nodes.length) parent.append(...nodes);
   }
-  adopt(preview, 'video', 'empty');
+  adopt(preview, 'video', 'empty', 'roiPicker');
   adopt(status, 'liveBadge', 'phase', 'timer', 'beanSelection');
   adopt(actions, 'stop', 'voiceMute');
   adopt(subtitles, 'voiceQuestion', 'voiceAnswer');
+  const roiControls = byId('roiControls');
+  const progress = createBrewProgress(document);
+  adopt(progress.section, 'visualHealth');
+  const confirmation = document.querySelector('.brew-confirmation');
+  if (confirmation) progress.section.append(confirmation);
   const beans = byId('beanOptions');
+  const beanMenu = document.createElement('section');
+  beanMenu.className = 'stage-bean-menu';
+  const beanTitle = byId('beanOrderTitle');
+  beanMenu.setAttribute('aria-labelledby', 'beanOrderTitle');
+  beanMenu.append(beanTitle);
+  beanMenu.hidden = true;
   const manual = byId('manual');
-  panel.append(header, preview, status, ...(beans ? [beans] : []), actions, subtitles, ...(manual ? [manual] : []));
-  shell.append(host, poster, controls, toggle, panel);
+  const saveData = byId('saveData');
+  const autoArchive = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+  const recordOption = document.createElement('label');
+  recordOption.className = 'stage-record-option';
+  const recordLabel = document.createElement('span');
+  recordLabel.textContent = '保存本次操作录像';
+  recordOption.append(saveData, recordLabel);
+  const recordStatus = byId('recordingStatus');
+  recordStatus.textContent = '录像保存进度会显示在这里。';
+  recordStatus.setAttribute('role', 'status');
+  const recordingLink = document.createElement('a');
+  recordingLink.href = '/#recordingLibrary';
+  recordingLink.textContent = '管理本机练习录像';
+  recordingLink.className = 'stage-recording-link';
+  panel.append(header, preview, ...(roiControls ? [roiControls] : []), status, ...(beans ? [beans] : []), progress.section, actions, subtitles, recordOption, recordStatus, recordingLink, ...(manual ? [manual] : []));
+  shell.append(host, poster, controls, toggle, panel, beanMenu);
+  const fullscreen = document.createElement('button');
+  fullscreen.id = 'stageFullscreen';
+  fullscreen.type = 'button';
+  fullscreen.textContent = '全屏';
+  const fullscreenNotice = document.createElement('span');
+  fullscreenNotice.id = 'stageFullscreenNotice';
+  fullscreenNotice.setAttribute('role', 'status');
+  fullscreenNotice.hidden = true;
+  shell.append(fullscreen, fullscreenNotice);
+  document.addEventListener?.('fullscreenchange', () => {
+    fullscreen.textContent = document.fullscreenElement === shell ? '退出全屏' : '全屏';
+    fullscreenNotice.hidden = true;
+  });
+  fullscreen.addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement === shell) await document.exitFullscreen();
+      else {
+        shell.dataset.windowedWidth = String(shell.clientWidth);
+        shell.dataset.windowedHeight = String(shell.clientHeight);
+        await shell.requestFullscreen();
+      }
+    } catch {
+      fullscreenNotice.textContent = '请使用浏览器菜单中的「全屏」选项。';
+      fullscreenNotice.hidden = false;
+    }
+  });
   document.body.append(shell);
-  document.getElementById('saveData').checked = false;
+  saveData.checked = autoArchive;
   document.getElementById('recordMic').checked = false;
   document.getElementById('source').value = 'camera';
 
@@ -104,6 +172,15 @@ export function createStageLiveView(document, location) {
     const ready = host.dataset.modelStatus === 'ready';
     shell.dataset.ready = String(ready);
     const running = state.active || state.starting;
+    if (roiControls) roiControls.hidden = !state.active;
+    recordOption.hidden = Boolean(running);
+    recordingLink.hidden = Boolean(running);
+    const showBeanMenu = Boolean(beans?.children.length && (!state.active || state.choosingBean));
+    if (showBeanMenu !== !beanMenu.hidden) {
+      beanMenu.hidden = !showBeanMenu;
+      if (showBeanMenu) beanMenu.append(beans);
+      else panel.insertBefore(beans, progress.section);
+    }
     const paused = state.active && state.workflowPaused && !needsRecovery();
     controls.hidden = running && !needsRecovery() && !paused;
     button.hidden = paused;
@@ -120,11 +197,76 @@ export function createStageLiveView(document, location) {
   observer.observe(host, {attributes: true, attributeFilter: ['data-model-status']});
   render();
   return {
-    render(next) { state = next; render(); },
+    autoArchive,
+    render(next) {
+      state = next;
+      if (!state.active) progress.update(null);
+      render();
+    },
+    progress(value) { progress.update(state.active ? value : null); },
     notice(text) { message = text; render(); },
     voiceStatus(value) { voiceStatus = value; render(); },
     needsRecovery,
     ready: () => host.dataset.modelStatus === 'ready',
+  };
+}
+
+function createBrewProgress(document) {
+  const section = document.createElement('section');
+  section.id = 'stageBrewProgress';
+  section.className = 'stage-brew-progress';
+  section.setAttribute('aria-labelledby', 'stageBrewProgressTitle');
+  section.hidden = true;
+  const title = document.createElement('h2');
+  title.id = 'stageBrewProgressTitle';
+  title.textContent = '冲煮进度';
+  const checklist = document.createElement('ul');
+  checklist.className = 'stage-preparation-checklist';
+  checklist.setAttribute('role', 'list');
+  const items = preparationSteps.map(([key, label]) => {
+    const item = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = label;
+    const result = document.createElement('span');
+    item.append(name, result);
+    checklist.append(item);
+    return {key, item, result};
+  });
+  const pour = document.createElement('p');
+  pour.className = 'stage-pour-progress';
+  pour.setAttribute('role', 'status');
+  const instruction = document.createElement('p');
+  instruction.setAttribute('aria-live', 'polite');
+  section.append(title, checklist, pour, instruction);
+
+  return {
+    section,
+    update(value) {
+      const phase = value?.phase;
+      section.hidden = !phase || phase === 'choose_bean' || value.choosing_bean === true;
+      if (section.hidden) return;
+      const next = value.next_action?.instruction ?? '';
+      if (instruction.textContent !== next) instruction.textContent = next;
+      instruction.hidden = !next;
+      const current = {acquire: 'dripper', discard_rinse: 'rinse_discarded'}[phase] ?? phase;
+      for (const {key, item, result} of items) {
+        const evidence = evidenceLabels[value.observed_steps?.[key]];
+        const isCurrent = current === key;
+        item.dataset.confirmed = String(Boolean(evidence));
+        if (isCurrent) item.setAttribute('aria-current', 'step');
+        else item.removeAttribute('aria-current');
+        const label = evidence ?? (isCurrent ? '进行中' : '待确认');
+        if (result.textContent !== label) result.textContent = label;
+      }
+      const activeRound = phase === 'pouring'
+        ? (Object.hasOwn(value, 'active_pour') ? value.active_pour : value.pours) : null;
+      const completed = value.completed_pours ?? Math.max(0, value.pours - (phase === 'pouring' ? 1 : 0));
+      pour.hidden = !Number.isInteger(value.target_pours) || !Number.isInteger(completed);
+      if (pour.hidden) return;
+      const count = `注水已完成 ${completed} / ${value.target_pours} 轮`;
+      const text = Number.isInteger(activeRound) && activeRound > 0 ? `${count} · 第 ${activeRound} 轮进行中` : count;
+      if (pour.textContent !== text) pour.textContent = text;
+    },
   };
 }
 
@@ -166,11 +308,14 @@ function bindPanelDrag(header, panel) {
   };
   header.addEventListener('pointerup', end);
   header.addEventListener('pointercancel', end);
-  if (typeof window !== 'undefined') {
-    window.addEventListener?.('resize', () => {
-      if (panel.dataset.userPosition !== 'true' || typeof panel.getBoundingClientRect !== 'function') return;
-      const rect = panel.getBoundingClientRect();
-      place(rect.left, rect.top);
-    });
+  function clampPosition() {
+    if (panel.dataset.userPosition !== 'true') return;
+    const rect = panel.getBoundingClientRect();
+    place(rect.left, rect.top);
+  }
+  globalThis.addEventListener?.('resize', clampPosition);
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(clampPosition);
+    observer.observe(panel);
   }
 }

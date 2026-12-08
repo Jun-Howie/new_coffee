@@ -14,6 +14,10 @@ html.stage-live body {
 
 #stageLive {
   position: fixed;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  justify-items: center;
+  align-content: end;
   inset: 0;
   width: 100vw;
   height: 100dvh;
@@ -67,10 +71,10 @@ html.stage-live body {
 }
 
 #stageLiveControls {
-  position: absolute;
-  bottom: max(28px, env(safe-area-inset-bottom));
-  left: 50%;
-  transform: translateX(-50%);
+  position: relative;
+  grid-row: 3;
+  grid-column: 1;
+  margin: 0 0 max(14px, env(safe-area-inset-bottom));
   z-index: 6;
   width: min(90vw, 410px);
   padding: 16px 20px;
@@ -99,7 +103,8 @@ html.stage-live body {
   font-size: 14px;
 }
 
-#stagePanelToggle {
+#stagePanelToggle,
+#stageFullscreen {
   position: absolute;
   top: max(12px, env(safe-area-inset-top));
   left: max(12px, env(safe-area-inset-left));
@@ -118,7 +123,25 @@ html.stage-live body {
   cursor: pointer;
 }
 
+#stageFullscreen,
+#stageFullscreenNotice {
+  left: auto;
+  right: max(12px, env(safe-area-inset-right));
+}
+
+#stageFullscreenNotice {
+  position: absolute;
+  top: max(56px, calc(env(safe-area-inset-top) + 44px));
+  z-index: 6;
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #17231c;
+  color: white;
+}
+
 #stagePanelToggle:focus-visible,
+#stageFullscreen:focus-visible,
 #stageFloatingPanel button:focus-visible {
   outline: 2px solid #f0d48a;
   outline-offset: 2px;
@@ -197,8 +220,26 @@ html.stage-live body {
   width: 100%;
   height: 100%;
   margin: 0;
-  object-fit: cover;
+  object-fit: contain;
   background: #0c1812;
+}
+
+#stageFloatingPanel #roiControls {
+  margin: 8px 0;
+  flex-wrap: wrap;
+}
+
+#stageFloatingPanel #roiControls[hidden] {
+  display: none;
+}
+
+#stageFloatingPanel #roiControls button {
+  padding: 6px 9px;
+}
+
+#stageFloatingPanel #roiControls button[aria-pressed="true"] {
+  background: #dcead9;
+  color: #244133;
 }
 
 #stageFloatingPanel #empty {
@@ -298,6 +339,159 @@ html.stage-live body {
   color: #f0d48a;
 }
 
+#stageLive .stage-bean-menu {
+  position: relative;
+  grid-row: 2;
+  grid-column: 1;
+  z-index: 5;
+  width: min(880px, calc(100vw - 28px));
+  max-height: 54dvh;
+  overflow: auto;
+  margin: 0 0 max(12px, env(safe-area-inset-bottom));
+  padding: 6px;
+  box-sizing: border-box;
+}
+
+#stageLive .stage-bean-menu h2 {
+  width: fit-content;
+  margin: 0 0 8px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: #20392e;
+  color: #fff9e9;
+  font-size: 16px;
+}
+
+#stageLive .stage-bean-menu #beanOptions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+#stageLive .stage-bean-menu .bean-option {
+  --bean-accent: #8b483e;
+  min-width: 0;
+  gap: 6px;
+  padding: 12px 16px;
+  border: 2px solid transparent;
+  border-top: 5px solid var(--bean-accent);
+  border-radius: 12px;
+  background: #fffaee;
+  color: #20372d;
+  box-shadow: 0 3px 12px #17231c38;
+}
+
+#stageLive .stage-bean-menu [data-bean-id="yunnan_catimor"] { --bean-accent: #526b3c; }
+#stageLive .stage-bean-menu [data-bean-id="colombia_caturra"] { --bean-accent: #976724; }
+#stageLive .stage-bean-menu .bean-option[aria-pressed="true"] { border-color: var(--bean-accent); }
+#stageLive .stage-bean-menu .bean-option strong { font-size: 16px; }
+#stageLive .stage-bean-menu .bean-option :is(span, small) {
+  color: #4b574c;
+  font-size: .75rem;
+}
+
+@media (max-width: 540px) {
+  #stageLive .stage-bean-menu #beanOptions { grid-template-columns: 1fr; }
+  #stageLive .stage-bean-menu .bean-option { padding: 7px 12px; gap: 2px; }
+}
+
+#stageFloatingPanel .stage-brew-progress {
+  margin: 8px 0;
+  padding: 8px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+#stageFloatingPanel .stage-brew-progress h2 {
+  margin: 0 0 5px;
+  color: #fffdf9;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+#stageFloatingPanel .stage-preparation-checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 2px 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#stageFloatingPanel .stage-preparation-checklist li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 4px;
+  border-radius: 5px;
+  color: #f4f7f2;
+  font-size: 12px;
+}
+
+#stageFloatingPanel .stage-preparation-checklist li span:last-child {
+  color: #c9d7ce;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+#stageFloatingPanel .stage-preparation-checklist li[data-confirmed="true"] span:last-child {
+  color: #b6f6d0;
+}
+
+#stageFloatingPanel .stage-preparation-checklist li[aria-current="step"] {
+  background: rgba(215, 181, 106, 0.18);
+}
+
+#stageFloatingPanel .stage-preparation-checklist li[aria-current="step"][data-confirmed="false"] span:last-child {
+  color: #f0d48a;
+}
+
+#stageFloatingPanel .stage-pour-progress {
+  margin: 5px 4px 0;
+  color: #f3e7c8;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+#stageFloatingPanel #visualHealth {
+  margin: 6px 4px 0;
+  color: #f3e7c8;
+  font-size: 12px;
+}
+
+#stageFloatingPanel .brew-confirmation {
+  margin: 6px 0 0;
+}
+
+#stageFloatingPanel .brew-confirmation:not(:has(#pendingActions:not([hidden]), button:not([hidden]))) {
+  display: none;
+}
+
+#stageFloatingPanel .brew-confirmation #pendingActions {
+  margin: 0 0 4px;
+  padding: 3px 4px;
+  border: 0;
+  background: none;
+  color: #f3e7c8;
+  font-size: 12px;
+}
+
+#stageFloatingPanel .brew-confirmation .confirm-actions {
+  gap: 6px;
+}
+
+#stageFloatingPanel .brew-confirmation button {
+  min-height: 32px;
+  padding: 6px 8px;
+  border-color: rgba(215, 181, 106, 0.45);
+  background: rgba(215, 181, 106, 0.14);
+  color: #fffdf9;
+  font-size: 12px;
+}
+
 #stageFloatingPanel .stage-panel-actions {
   display: flex;
   gap: 8px;
@@ -321,6 +515,19 @@ html.stage-live body {
   background: rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+}
+
+#stageFloatingPanel label.stage-record-option:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+#stageFloatingPanel .stage-recording-link {
+  color: #d7ecdf;
+  font-size: 12px;
 }
 
 #stageFloatingPanel #voiceQuestion,

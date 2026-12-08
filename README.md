@@ -39,7 +39,7 @@ python3.12 -m venv .venv
 cp .env.example .env
 ```
 
-`.env.example` 里的 `COFFEE_PORT` 是 `8766`。启动脚本在变量未设置时使用 `18875`。要打开下面的地址，把 `.env` 中的端口改成 `18875`，或删掉 `COFFEE_PORT` 这一行。
+本地启动脚本固定使用 `18875`。每次测试都打开同一个[手冲舞台](http://127.0.0.1:18875/stage)。
 
 构建沉浸舞台（产物写入 `src/coffee_helper/static/stage-webgpu/`，并被 Python 静态目录直接提供）：
 
@@ -94,6 +94,10 @@ COFFEE_OMNI_TOKEN=<token>
 ```
 
 浏览器打开 [http://127.0.0.1:18875/stage](http://127.0.0.1:18875/stage)。未登录会转到登录页。`/stage?demo=1` 是不接实时会话的舞台演示页，同样要先登录。
+
+开始实测后，可以在舞台控制面板框选完整的滤杯、分享壶和壶嘴活动范围。选区用于模型观察，录像仍保留原画。
+
+由启动脚本启动的服务可以用 `./scripts/run_new_coffee.sh --restart` 平滑重启。命令等待 `18875` 上的新实例就绪，SSH 隧道继续运行。
 
 脚本会读 `.env`，且不覆盖已经导出的环境变量，然后补上这些默认值：
 

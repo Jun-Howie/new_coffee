@@ -173,12 +173,12 @@ test('camera encoding drops stale frames and yields to an audio backlog', async 
 test('normal scheduled audio packets do not starve ongoing video', async () => {
   const {client,sent} = fixture();
   camera(client);client.active=true;client.origin=performance.now()-1000;
-  client.captureQueue.push({});
+  for (let i=0; i<5; i++) client.captureQueue.push({start_sample: 17600 + i*320, mic: new Float32Array(320)});
   await client.captureVideo();
   assert.equal(sent.length,1);
   assert.equal(sent[0].type,'input_video_frame.append');
   assert.ok(sent[0].capture_us>=1000000);
-  assert.equal(client.captureQueue.length,1,'camera keeps the scheduled audio packet intact');
+  assert.equal(client.captureQueue.length,5,'camera keeps the scheduled audio packets intact');
   client.socket.bufferedAmount=32769;
   await client.captureVideo();
   assert.equal(sent.length,1,'queued socket bytes still suppress another video frame');
@@ -252,6 +252,30 @@ test('encodeJpeg steps from 0.78 to 0.42 and rejects a frame above 240 KiB', asy
   assert.deepEqual(qualities, [0.78, 0.6, 0.42]);
 });
 
+test('Omni crops only its encoded frames and restores full framing when focus is reset', async () => {
+  const {client} = fixture();
+  const drawn = [];
+  client.video = {videoWidth: 1920, videoHeight: 1080, readyState: 2};
+  client.canvas = {
+    getContext: () => ({fillRect() {}, drawImage(_video, ...coords) {drawn.push(coords);}}),
+    toBlob(callback) {
+      callback(new Blob([Uint8Array.of(255, 216, 255, 217)], {type: 'image/jpeg'}));
+    },
+  };
+  client.bootstrapJpeg = 'old-frame';
+  const region = [.25, .25, .5, .5];
+  client.setVideoRoi(region);
+  region[0] = 0;
+  assert.equal(client.bootstrapJpeg, null);
+  await client.encodeJpeg();
+  client.setVideoRoi(null);
+  await client.encodeJpeg();
+  assert.deepEqual(drawn, [
+    [480, 270, 960, 540, 0, 0, 960, 540],
+    [0, 0, 960, 540],
+  ]);
+});
+
 test('disconnect abandons pending image encoding and releases only owned preview elements', async () => {
   const {client,sent} = fixture();
   let stopped=0,paused=0,closed=0;
@@ -273,7 +297,7 @@ test('disconnect abandons pending image encoding and releases only owned preview
   assert.equal(client.lastVideoSentAt, null);
 });
 
-test('active audio units skip camera frames inside 2.5s and allow one keepalive after the floor', async () => {
+test('the camera continues its one-second cadence while Omni speaks', async () => {
   const {client, sent} = fixture();
   camera(client);
   client.active = true;
@@ -285,15 +309,15 @@ test('active audio units skip camera frames inside 2.5s and allow one keepalive 
   const stamped = client.lastVideoSentAt;
   assert.equal(typeof stamped, 'number');
   await client.captureVideo(false);
-  assert.equal(sent.length, 1, 'a frame inside 2.5s yields to active audio');
+  assert.equal(sent.length, 1, 'duplicate frames within one tick are skipped');
   assert.equal(client.lastVideoSentAt, stamped);
-  client.lastVideoSentAt = performance.now() - 2500;
+  client.lastVideoSentAt = performance.now() - 1000;
   await client.captureVideo(false);
-  assert.equal(sent.length, 2, 'the 2.5s floor lets one keepalive frame through');
+  assert.equal(sent.length, 2, 'the next camera tick is forwarded during speech');
   assert.equal(sent[1].type, 'input_video_frame.append');
   assert.ok(sent[1].capture_us >= 1000000);
   await client.captureVideo(false);
-  assert.equal(sent.length, 2, 'the keepalive restarts the 2.5s floor');
+  assert.equal(sent.length, 2, 'the second tick produces only one frame');
 });
 
 function installBrowser() {
@@ -647,4 +671,52 @@ test('worklet holds report only the matching audible unit and do not acknowledge
   assert.deepEqual(events.map(({playbackId, held}) => ({playbackId, held})),
     [{playbackId:'u', held:true}, {playbackId:'u', held:false}]);
   assert.deepEqual(sent, []);
+});
+
+test('the first committed turn uses browser timers with their global receiver', async t => {
+  const {StageReply} = await import('../src/coffee_helper/static/stage-reply.js');
+  const scheduled = [];
+  t.mock.method(globalThis, 'setTimeout', function (callback, delay) {
+    assert.equal(this, globalThis);
+    scheduled.push(delay);
+    return 42;
+  });
+  t.mock.method(globalThis, 'clearTimeout', function () {
+    assert.equal(this, globalThis);
+  });
+  const reply = new StageReply({speak: assert.fail, cancel: assert.fail});
+  reply.event({type: 'coffee.reply.pending', turn: 'omni:1', text: '器具够吗？'});
+  reply.playback('omni:1');
+  reply.reset();
+  assert.deepEqual(scheduled, [8000]);
+});
+
+test('stage answers blocked or inaudible turns without replaying an answered or superseded turn', async () => {
+  const {StageReply} = await import('../src/coffee_helper/static/stage-reply.js');
+  const spoken = [], timers = [];
+  let cancelled = 0;
+  const recovery = new StageReply({
+    schedule(fn) {timers.push(fn); return fn;}, unschedule() {},
+    speak(text, turn, reason) {spoken.push([text, turn, reason]);},
+    cancel() {cancelled++;}
+  });
+  const pending = turn => recovery.event({type:'coffee.reply.pending', turn, text:'我还没看清滤杯。'});
+  pending('first');
+  recovery.event({type:'coffee.reply.blocked', turn:'first', text:'可以让我看一下侧面吗？'});
+  timers[0]();
+  assert.deepEqual(spoken, [['可以让我看一下侧面吗？','first','reply_blocked']]);
+  pending('second');
+  recovery.event({type:'response.utterance', coffee_turn:'second', text:'滤杯在分享壶上。'});
+  recovery.playback('first');
+  timers[1]();
+  assert.deepEqual(spoken[1], ['滤杯在分享壶上。','second','audio_timeout']);
+  recovery.playback('second');
+  assert.equal(cancelled, 2);
+  pending('third');
+  recovery.playback('third');
+  timers[2]();
+  pending('fourth');
+  recovery.reset();
+  timers[3]();
+  assert.equal(spoken.length, 2);
 });

@@ -19,6 +19,7 @@ from websockets.asyncio.client import connect
 
 from . import bean_dialogue, rtc_relay, spoken_confirmation, focused_question, omni_preparation, omni_clarification
 from .beans import BEANS
+from .domain import COFFEE_DOSE_GRAMS, SAY
 from . import omni_brew_workflow
 
 def validate_jpeg(data: bytes):
@@ -85,11 +86,13 @@ TOOL = {'type': 'function', 'function': {
 CHOOSE_TOOL_NAME = 'choose_coffee_bean'
 CHOOSE_TOOL = {'type': 'function', 'function': {
     'name': CHOOSE_TOOL_NAME,
-    'description': '用户清楚请求喝一款具名咖啡但尚未提交，或在准备阶段明确换豆、或用算了吧/还是喝改口点另一款目录豆时，提议提交该豆款。证据必须逐字来自当前用户原话，禁止用于推荐、否定、疑问或已加粉后的换豆。',
+    'description': '根据对话语义判断用户是否点单、接受上一轮唯一推荐，或明确改选另一款豆。接受推荐时用户可省略豆名。仅表达风味偏好、咨询或拒绝时不要调用。',
     'parameters': {'type': 'object', 'properties': {
         'bean_id': {'type': 'string', 'enum': [bean['id'] for bean in BEANS]},
         'transcript': {'type': 'string', 'description': '当前用户完整原话，逐字复制，不改写。'},
-        'evidence': {'type': 'string', 'description': '当前用户原话中包含点单或换豆动作和唯一目标豆名的逐字片段。'},
+        'evidence': {'type': 'string', 'description': '当前原话中表达点单、接受刚才推荐或换豆的逐字片段。'},
+        'basis': {'type': 'string', 'enum': ['named_order', 'accept_recommendation'],
+                  'description': '用户省略豆名但语义上同意现在冲刚推荐的豆，填accept_recommendation。'},
     }, 'required': ['bean_id', 'transcript', 'evidence'], 'additionalProperties': False},
 }}
 RESTART_TOOL_NAME = 'restart_brew'
@@ -105,7 +108,7 @@ RESTART_TOOL = {'type': 'function', 'function': {
 }}
 CONFIRM_ACTIONS = (
     'dripper_placed', 'paper_placed', 'paper_rinsed', 'prep_ready', 'rinse_discarded',
-    'dripper_returned', 'rinse_prepared', 'grounds_added', 'pour_ended', 'surface_low',
+    'dripper_returned', 'rinse_prepared', 'grounds_added', 'pour_started', 'pour_ended', 'surface_low',
     'brew_finished',
 )
 CONFIRM_PHASES = {
@@ -117,20 +120,25 @@ CONFIRM_PHASES = {
     'dripper_returned': ('discard_rinse', 'first_pour'),
     'rinse_prepared': ('discard_rinse', 'first_pour'),
     'grounds_added': ('grounds', 'rinse', 'discard_rinse'),
+    'pour_started': ('first_pour', 'next_pour'),
     'pour_ended': ('first_pour', 'next_pour', 'pouring', 'confirm'),
     'surface_low': ('intermediate_wait',),
     'brew_finished': ('drawdown',),
 }
+STAGE_REPORT_ACTION = {
+    'acquire': 'dripper_placed', 'dripper': 'dripper_placed', 'paper': 'paper_placed',
+    'rinse': 'paper_rinsed', 'discard_rinse': 'rinse_discarded', 'grounds': 'grounds_added',
+    'first_pour': 'pour_started', 'next_pour': 'pour_started', 'pouring': 'pour_ended',
+    'intermediate_wait': 'surface_low', 'drawdown': 'brew_finished',
+}
 CONFIRM_TOOL_NAME = 'confirm_brew_step'
 CONFIRM_TOOL = {'type': 'function', 'function': {
     'name': CONFIRM_TOOL_NAME,
-    'description': '用户用当前原话明确报告刚刚完成的冲煮步骤时提交该步骤。transcript和evidence必须逐字来自当前用户原话。否定、疑问、未来时、引述和当前阶段不接受的动作不能确认。',
+    'description': '结合当前步骤和用户整句话的语义，报告用户明确已完成的动作。否定、提问、打算做或引述时不要调用。开始和结束注水时必须提供实际轮次。',
     'parameters': {'type': 'object', 'properties': {
         'action': {'type': 'string', 'enum': list(CONFIRM_ACTIONS)},
-        'transcript': {'type': 'string', 'description': '当前用户完整原话，逐字复制，不改写。'},
-        'evidence': {'type': 'string', 'description': '当前用户原话中报告该步骤已完成的逐字片段。'},
-        'round_number': {'type': 'integer', 'description': '注水轮次。仅在报告某一轮注水结束时提供。'},
-    }, 'required': ['action', 'transcript', 'evidence'], 'additionalProperties': False},
+        'round_number': {'type': 'integer', 'minimum': 1, 'description': 'pour_started 和 pour_ended 必填。以当前冲煮状态确定是哪一轮注水。'},
+    }, 'required': ['action'], 'additionalProperties': False},
 }}
 ROLLBACK_PHASES = ('dripper', 'paper', 'rinse', 'discard_rinse', 'grounds')
 ROLLBACK_TOOL_NAME = 'rollback_brew_step'
@@ -150,7 +158,7 @@ DEMONSTRATE_STAGE_IDS = (
 DEMONSTRATE_TOOL_NAME = 'demonstrate_brew_step'
 DEMONSTRATE_TOOL = {'type': 'function', 'function': {
     'name': DEMONSTRATE_TOOL_NAME,
-    'description': '用户明确要求演示、示范、重放或再看一遍某个手冲步骤时，你自己在屏幕上演示该手冲动作。不会推进冲煮阶段。没有点名步骤、说当前这一步或再演示一遍时用 current。请用第一人称简短口头配合讲解，例如“我这就给你演示一下……”，不要用第三人称说“让小熊演示”，也不要说自己没法演示。',
+    'description': '用户明确要求演示、示范、重放或再看一遍手冲动作时，调用 current，你自己在屏幕上演示该手冲动作。直播只演示当前工作流节点，不推进冲煮阶段。用“我这就给你演示一下这一步”，不要说“让小熊演示”，然后讲解工具返回的实际步骤。',
     'parameters': {'type': 'object', 'properties': {
         'stage_id': {'type': 'string', 'enum': [*DEMONSTRATE_STAGE_IDS, 'current']},
         'reason': {'type': 'string', 'description': '用户要求演示的简短原因，可选。'},
@@ -222,52 +230,57 @@ def configuration(live, *, capabilities=None):
         'custom_words': list(CUSTOM_WORDS),
         'system_prompt': (
             '你是小熊（咖啡大师小熊），一位自然亲切的手冲咖啡师。屏幕上正在做手冲动作的3D小熊就是你自己。'
-            '问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
+            '每个已听清的用户话轮都要开口回应。视觉问题结合实时相机画面，静默读取coffee_state里的最新observation。'
+            '明确可见就说看到什么，看不清就直接告诉用户哪里看不清。问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
             '不要说让我检查一下，不读工具参数。' +
             ('语音可选豆、换豆、重开和询问进度。实体操作由摄像头冲煮工作流判断。'
              '教每一步后静默等待摄像头证据，不要求用户逐步口头报告。'
-             '准备步骤画面不清楚时，用户主动明确说做完，可提交confirm_brew_step。模型不能自行认定已看见。'
-             '系统按画面确认后会自己提示下一步。用户主动报告时先读coffee_state。'
+             '摄像头确认当前动作或用户报告当前动作已完成，两者都有效。用户说做好了时按当前节点静默提交confirm_brew_step。'
+             '按回执给出下一步指引，用户确认的动作不要声称亲眼看见。'
+             '系统按画面确认后会自己提示下一步。仅在当前步骤或轮次不清楚时先读coffee_state。'
              if native_stage else '今天使用语音和用户明确确认推进。') +
             ('你可以依据本次实时相机画面回答看见的器具和动作。画面不清楚时如实说明；'
-             '画面问答不能替代coffee_state中的步骤确认。' if getattr(live, 'omni_video', False) else
+             '画面问答不能替代coffee_state中的步骤确认。只有清楚看见独立纸边或折缝时才能说滤纸已放入，滤杯的棱纹不算滤纸。' if getattr(live, 'omni_video', False) else
              '摄像头独立视觉模型未启用，不能说看到了或用视觉确定操作。') +
             '选豆必须以coffee_state的bean已提交为准；只是候选或确认问句时不能口称已经选好。'
             '确认候选时完整说出唯一豆名，等用户回答，再调用coffee_state检查实际提交结果。'
             '选豆成功后只用一句确认豆名，再说服务器给的本步指引；除非用户问风味，不作豆款介绍，也不提前教下一步。'
             '听到当前步骤的完成报告（例如“放好了，你看一下呢”“滤纸也放好了”）就是一个完整话轮，请直接回应。'
-            '操作报告即使附带“你看一下”也先静默读取coffee_state。第一句话直接给当前下一步，不复述用户原话；只有用户单独询问画面时再描述画面。'
+            '操作报告即使附带“你看一下”也先提交完成动作并等回执。第一句话直接给当前下一步，不复述用户原话；只有用户单独询问画面时再描述画面。'
             '用户想换豆时先查coffee_state，严格按bean_change与bean回应。准备阶段允许改选，已加入咖啡粉后需说明当前杯已开始制作。换豆只简短确认新豆名，不重复开场和摆器具提示。'
             '准备阶段自然改口（如“算了吧，我想喝埃塞这个”“还是喝哥伦比亚吧”）直接调用choose_coffee_bean换豆；只有accepted=true且reason=replaced才可以说已换。'
             '用户说重新选豆、重开一杯或从头开始时调用restart_brew；已加粉后若只说换豆，先问一句是否放弃这杯重开，用户确认后再调用restart_brew。'
             '返回grounds_already_added时说明不能换，禁止声称已经换成任何豆。'
             '尚未提交且无法确定唯一豆款时再询问确认；明确点单时调用choose_coffee_bean，不要在accepted前声称已选定或开始指导摆器具。'
             '当coffee_state的candidate_bean已存在，且用户表达肯定确认（如“可以”“可以啊”“好呀”“行”“就这支”“按你说的来”）时，'
-            '直接调用choose_coffee_bean提交该candidate_bean。'
+            '直接调用choose_coffee_bean提交该candidate_bean。判断整句话的意图：刚推荐唯一豆款后，“我们试试吧”是接受推荐，填basis=accept_recommendation。'
             '用户任何自然点单都直接静默调用choose_coffee_bean，包括省略主语、语气词和直接说豆名'
             '（如“埃塞吧”“云南。”“选云南”“啊，我选云南”“今天我想喝埃塞”）；'
-            'evidence摘取原话中支撑点单或确认的逐字片段，不要改写，也不要要求固定句式。'
-            '用户明确报告当前步骤已经完成时调用confirm_brew_step，给出action、逐字transcript和evidence；'
+            'evidence摘取原话中支撑选豆的逐字片段，不要改写，也不要要求固定句式。'
+            '用户明确报告当前步骤已经完成时调用confirm_brew_step，按语义给出action。起水提交pour_started，停水提交pour_ended，都给出round_number。用户只说“做好了”时查coffee_state，使用workflow.report_action确认当前节点；闷蒸等待计时结束。例如“我已经完成第一轮注水了”提交pour_ended和1。'
             '自然口语也算完成报告，例如“弄好了”“杯子和壶都架稳啦”“纸折好放进去了”“绿植放好了”“滤纸冲湿贴紧了”“停水了”“全都滴完了”。'
             '只有accepted=true才可以说进入下一步；未调用confirm_brew_step并收到accepted=true（或coffee_state已推进）前，禁止口头说这一步就算确认啦或提前教下一步；bean_not_selected或step_not_applicable时只复述返回的当前真实步骤，不能越步。'
             '用户说某一步还没做或跳太快（例如“我还没加咖啡粉呢”“你跳太快了”）时调用rollback_brew_step，给出target_phase、逐字transcript和evidence；只有accepted=true且reason=rolled_back才可以说已经退回，并立刻只引导返回的当前步骤。'
             '用户要求演示、示范、展示或再看一遍任何冲煮步骤时'
             '（例如“你演示一下怎么润湿滤纸”“放滤纸”“倒水”“倒粉”“注水”“闷蒸”“再演示一遍”），'
-            '你必须调用demonstrate_brew_step，并用第一人称简短口头配合讲解，例如“我这就给你演示一下……”。'
+            '你必须调用demonstrate_brew_step，随后用第一人称简短讲解实际动作，例如“我这就给你演示一下这一步”，然后只说工具返回的指引。'
+            '直播时即便用户点名其他步骤也只演示当前工作流节点，不能声称演示了另一个步骤。'
             '这个调用不会推进冲煮阶段。'
             '不要用第三人称说“让小熊给你演示”或“你看小熊”，也不要说自己没法演示。'
             '回答本杯进度前调用coffee_state，严格以服务器返回为准，'
             'coffee_state仅查询，不修改状态。用户清楚点单一款具名豆而未提交时，调用choose_coffee_bean，'
             '给出真实豆款id、当前完整原话transcript和逐字证据evidence，只有accepted=true或服务器返回selection_status=committed才可声称已选定。'
-            '推荐、比较或无豆名的短确认不能调用该选择工具。用户问怎么做时一次给一个步骤。'
+            '只请求推荐或比较时先回答；没有明确候选时才追问豆名。用户问怎么做时一次给一个步骤。'
             '刚请用户放滤纸后若听成“绿植也放好了”，静默查coffee_state，按已确认的当前步骤给一句提示。'
             '每个用户回合每种工具最多调用一次；工具返回terminal=true就停止工具调用，'
             '只按reply_instruction简短回答一次然后等待。拒绝提交不等于选豆成功，不能进入摆器具教学。'
             '静默调用工具，禁止说我帮你确认一下这杯的状态、让我检查一下或其他检查前奏。'
             '同一轮不重复风味介绍或确认问句。'
             '明确选豆时先静默调用工具，成功后才开口；若本轮已经回应过豆名，成功后不要再说豆名或已选好，直接说返回的下一步。'
-            '禁止编造水温、克数、注水量；未在coffee_state当前返回值明确给出时不要报任何数字。'
-            '每次用户报告完成操作或询问下一步，必须先调用coffee_state，再复述返回的当前指引。'
+            f'本杯配方固定使用{COFFEE_DOSE_GRAMS}克咖啡粉，coffee_state的dose_grams给出同一粉量。'
+            '用户询问本杯粉量时直接告知这个数值，只有流程进入加粉步骤时才引导倒粉。'
+            '水温和注水量以coffee_state已知值为准。'
+            '用户询问进度时读取coffee_state，用实际阶段回答。'
             '用户闲聊或拒绝喝咖啡时自然聊天，不强迫选豆。豆单为：' + menu),
         'tools': session_tools(live),
         'workflows': workflows,
@@ -417,24 +430,14 @@ def brew_instruction(live):
     phase = getattr(getattr(coach, 'phase', None), 'value', None)
     if phase is None or not hasattr(coach, 'pending_actions'):
         return ''
-    if phase == 'rinse':
-        return ('沿杯壁把滤纸均匀润湿，让滤纸贴合杯壁。' if getattr(live,'omni_stage',False)
-                else '沿杯壁把滤纸润湿并贴好，完成后告诉我。')
-    if getattr(live,'omni_stage',False):
-        if getattr(live, 'omni_workflow_paused',False):
+    if getattr(live, 'omni_stage', False):
+        if getattr(live, 'omni_workflow_paused', False):
             return '视觉引导已暂停，刚才的进度保留。想重开一杯可以直接告诉我。'
-        if phase in ('acquire', 'dripper'):
-            return '把分享壶放稳，再把滤杯架在壶口。'
-        if phase == 'paper':
-            return '把滤纸撑开，放进滤杯并贴住杯壁。'
-        if phase == 'discard_rinse':
-            return '倒掉分享壶里的润纸水，再把滤杯放回去。'
-        if phase == 'grounds':
-            return '把称好的咖啡粉加入滤纸，轻轻整平。'
-        if phase == 'intermediate_wait':
-            return '等水面降到接近粉床，再准备下一轮注水。'
-        if phase == 'next_pour':
-            return f'可以开始第{coach.pour_count+1}轮注水了。'
+        action = omni_brew_workflow.next_visual_action(coach)
+        if action:
+            return action['instruction']
+    if phase == 'rinse':
+        return '沿杯壁把滤纸润湿并贴好，完成后告诉我。'
     return spoken_confirmation.next_instruction(coach)
 
 
@@ -494,10 +497,10 @@ NATIVE_PREPARATION_FACTS = {
 }
 
 
-def accept_step_report(live, action, *, turn_id, round_number):
+def accept_step_report(live, action, *, turn_id, round_number, model_confirmed=False):
     stage = getattr(live, 'omni_stage', False)
     previous = live.coach.phase if stage else None
-    if stage:
+    if stage and not model_confirmed:
         criterion = NATIVE_PREPARATION_FACTS.get(action)
         facts = (current_native_proof(live) or {}).get('facts', {})
         visual = facts.get(criterion) if criterion else None
@@ -507,7 +510,8 @@ def accept_step_report(live, action, *, turn_id, round_number):
         subtle_prep_spoken = action in ('paper_rinsed', 'rinse_prepared', 'rinse_discarded') and visual == 'no'
         if criterion and not subtle_prep_spoken and visual in ('yes', 'no'):
             return False
-    accepted = live.coach.confirm_spoken(action, turn_id=turn_id, evidence={}, round_number=round_number)
+    accepted = live.coach.confirm_spoken(action, turn_id=turn_id, evidence={}, round_number=round_number,
+                                         stage_workflow=stage)
     if accepted and stage and live.coach.phase != previous:
         live.omni_preparation_override = live.coach.phase.value
         live.omni_visual = None
@@ -522,15 +526,22 @@ def state(live):
     workflow['next_action'] = {'key': 'spoken_confirmation', 'instruction': instruction}
     workflow['progress'] = None
     native_stage = getattr(live, 'omni_stage', False)
+    if native_stage and not live.choosing_bean and not getattr(live, 'omni_workflow_paused', False):
+        workflow['next_action'] = omni_brew_workflow.next_visual_action(live.coach) or workflow['next_action']
+    if getattr(live, 'stage_live', False) and not live.choosing_bean:
+        workflow['report_action'] = STAGE_REPORT_ACTION.get(live.coach.phase.value)
     proof = current_native_proof(live) if native_stage else None
     fresh = proof is not None
+    report = workflow.get('voice_confirmation') or {}
+    user_confirmed = not native_stage or report.get('phase') == live.coach.phase.value
     return {'bean': live.selected_bean, 'candidate_bean': candidate if live.choosing_bean else None,
             'choosing_bean': live.choosing_bean,
             'phase': 'choose_bean' if live.choosing_bean else live.coach.phase.value,
             'workflow': workflow,
+            'dose_grams': COFFEE_DOSE_GRAMS,
             'visual_available': native_stage, 'fresh': fresh, 'observation': proof,
             'camera_input': bool(getattr(live, 'omni_video', False)),
-            'confirmation_source': 'camera' if native_stage else 'user', 'epoch': live.epoch,
+            'confirmation_source': 'user' if user_confirmed else 'camera', 'epoch': live.epoch,
             'bean_change': (getattr(live, '_omni_latest_input', None) or {}).get('replacement'),
             'bean_selection_revision': getattr(live, 'bean_selection_revision', 0),
             'bean_change_allowed': bool(getattr(live, 'bean_change_allowed', lambda: False)()),
@@ -656,8 +667,9 @@ def replacement_target(text):
     """Require a complete catalog noun phrase, excluding equipment or settings."""
     targets = []
     for bean, aliases in zip(BEANS, bean_dialogue.ALIASES):
-        names = {*aliases, bean['name'].replace('74110', '七四一一零'),
-                 bean['name'].replace('74110', '')}
+        names = {*aliases, bean['name']}
+        if bean['id'] == 'ethiopia_74110':
+            names.update(bean['name'] + suffix for suffix in ('74110', '七四一一零'))
         names_pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         pattern = (r'(?:(?:这个|这支|这只|这款|一支|一款)(?:的)?)?(?:' + names_pattern
                    + r')(?:产的)?(?:的)?(?:这支|这只|那支|那只|这款|那款|这个)?'
@@ -779,19 +791,22 @@ _PROPOSAL_REJECT = re.compile(
 
 
 def _bean_offer_question(text):
-    """A played reply may license yes only when it asks to confirm one catalog bean."""
+    """Recognize a directed recommendation or a request to confirm one bean."""
     if re.search(r'(?:确认|确定)(?:就)?选(?:这款|这支|这个)(?:豆子|咖啡豆)?(?:吗|么)[。！!？?]*$', text):
         return True
     polite = re.search(r'(?:可以吗|好吗|行吗|好不好)[。！!？?]*$', text)
     pointed = re.search(r'(?:对吧|对吗)[。！!？?]*$', text)
     if not polite and not pointed:
-        return False
+        return (not re.search(r'[？?]|吗|要不要|想不想', text)
+                and any(len(bean_ids_in(clause)) == 1 and re.search(
+                    r'^(?:那|那么|好呀|好的)?(?:我(?:给你)?推荐|推荐你|(?:你可以|咱们|我们)?试(?:一)?试|可以试喝)', clause.strip())
+                    for clause in re.split(r'[，,。！!]', text)))
     if pointed and not re.search(r'就选|要选|选定|选择|想要|试试|试喝|想试|冲|来一杯|来杯|喝(?!过)', text):
         return False
     return True
 
 
-def note_bean_output(live, event):
+def note_bean_output(live, event, connection=None):
     """Authorize yes only after one response's named proposal is fully played."""
     if not live.choosing_bean:
         _note_restart_offer(live, event)
@@ -807,10 +822,10 @@ def note_bean_output(live, event):
             return
         if len(responses) >= 16 and response not in responses:
             responses.pop(next(iter(responses)))
-        row = responses.setdefault(response, {'epoch': live.epoch,
+        row = responses.setdefault(response, {'epoch': live.epoch, 'connection': connection,
             'sequence': getattr(live, '_omni_user_sequence', 0), 'source': source_key(event),
             'units': {}, 'candidates': set(), 'question': False, 'invalid': False})
-        if (row['epoch'] != live.epoch or row['source'] != source_key(event)
+        if (row['epoch'] != live.epoch or row['connection'] is not connection or row['source'] != source_key(event)
                 or row['sequence'] != getattr(live, '_omni_user_sequence', 0)):
             return
         if unit in row['units'] or len(row['units']) >= 32:
@@ -830,15 +845,16 @@ def note_bean_output(live, event):
         rows = [(response, responses[response])] if response in responses else list(responses.items())
         for response, row in rows:
             unit = event.get('utterance_id')
-            if unit not in row['units']:
+            if row['connection'] is not connection or unit not in row['units']:
                 continue
             row['units'][unit] = True
             if (row['epoch'] == live.epoch and row['sequence'] == getattr(live, '_omni_user_sequence', 0)
                     and not row['invalid'] and row['question'] and len(row['candidates']) == 1
                     and all(row['units'].values())):
                 bean = next(iter(row['candidates']))
-                live._omni_bean_offer = {'bean_id': bean, 'epoch': row['epoch'],
+                live._omni_bean_offer = {'bean_id': bean, 'epoch': row['epoch'], 'connection': connection,
                     'sequence': row['sequence'], 'response_id': response}
+                live._omni_played_candidate = bean
                 live.bean_proposal = bean
     elif kind == 'playback.clear':
         retired = event.get('response_ids')
@@ -888,6 +904,9 @@ _DEMO_REQUEST = re.compile(
     r'(?:演示|示范|展示)(?:怎么|如何)|'
     r'(?:帮我|给我|请你|请|你来|你|咖啡大师小熊|小熊|妹妹|麦麦|买买)(?:再|重新)?(?:演示|示范|展示)|'
     r'(?:再看|再来|再放)一遍')
+_POLITE_DEMO_REQUEST = re.compile(
+    r'(?:你)?(?:可以|能|能不能|可不可以|能否|会)(?:给我|帮我|为我)?'
+    r'(?:再|重新)?(?:演示|示范|展示)(?:一下|一遍|一次)?(?:吗)?')
 _DEMO_STAGE_MENTIONS = (
     ('discard_rinse', re.compile(r'倒掉|润纸水|滤纸水')),
     ('rinse', re.compile(r'润湿|冲湿|淋湿|打湿|充湿|润纸')),
@@ -935,11 +954,13 @@ def demonstrate_command(text, phase=None):
     value = addressed_main_clause(text)
     value = re.sub(r'[，,、\s]*(?:' + _ASSISTANT_VOCATIVE + r')[。！!？?]*$', '', value).strip()
     value = value.strip('。！!？? \t')
-    if not value or not _DEMO_REQUEST.search(value):
+    polite = _POLITE_DEMO_REQUEST.fullmatch(value)
+    if not value or not (polite or _DEMO_REQUEST.search(value)):
         return None
     if re.search(r'(?:不要|别|先别|不用|不想)(?:再)?(?:给我|帮我)?(?:演示|示范|展示)', value):
         return None
     if (re.search(r'[?？]|吗|要不要|是不是|会不会', value)
+            and not polite
             and not re.search(r'(?:演示|示范|展示)(?:一下|一遍|一次)?(?:怎么|如何)', value)):
         return None
     for stage_id, pattern in _DEMO_STAGE_MENTIONS:
@@ -950,22 +971,39 @@ def demonstrate_command(text, phase=None):
     return demonstrate_stage_for_phase(phase)
 
 
-async def trigger_stage_demo(live, stage_id, *, source='voice'):
+async def trigger_stage_demo(live, stage_id, *, source='voice', phase=None):
     """Broadcast a 3D bear demonstration without touching Coach.phase or workflow progress."""
     if not isinstance(stage_id, str):
         return None
     resolved = stage_id.strip()
-    if resolved == 'current':
-        resolved = demonstrate_stage_for_phase(_coach_phase_name(live))
+    phase = phase or _coach_phase_name(live)
+    if getattr(live, 'omni_stage', False):
+        if getattr(live, 'choosing_bean', False):
+            return None
+        resolved = _PHASE_DEMONSTRATION.get(phase)
+    elif resolved == 'current':
+        resolved = demonstrate_stage_for_phase(phase)
     if resolved not in DEMONSTRATE_STAGE_IDS:
         return None
     send = getattr(live, 'send', None)
     if callable(send):
-        await send({'type': 'stage_demo', 'stage_id': resolved, 'source': source})
+        message = {'type': 'stage_demo', 'stage_id': resolved, 'source': source}
+        coach = getattr(live, 'coach', None)
+        if resolved in ('pour', 'wait_level') and coach is not None:
+            number = coach.pour_count + int(phase in ('next_pour', 'intermediate_wait'))
+            message['round'] = min(coach.recipe.pours, max(1, number))
+            if resolved == 'pour':
+                message['startFrom'] = 'mid_flow' if phase == 'pouring' else 'begin'
+        if getattr(live, 'omni_stage', False):
+            message['phase'] = phase
+        await send(message)
+        log = getattr(live, 'log_voice_session', None)
+        if callable(log):
+            log('stage_demo', stage=resolved, reason=source, phase=phase, round=message.get('round'))
     return resolved
 
 
-async def committed(live, event, *, connection=None):
+async def committed(live, event, *, connection=None, heard_scope=None):
     record = event.get('record')
     current = record.get('current') if isinstance(record, dict) else None
     text = current.get('text') if isinstance(current, dict) else None
@@ -997,15 +1035,25 @@ async def committed(live, event, *, connection=None):
     live._omni_latest_input = {'text': text, 'key': source_key(event), 'epoch': live.epoch,
                                'turn': turn, 'version': version, 'connection': connection,
                                'heard_phase': heard_phase}
+    if getattr(live, 'omni_stage', False) and not live.choosing_bean:
+        live._omni_latest_input['step_scope'] = heard_scope or omni_preparation.scope(live, connection)
     demo_stage = demonstrate_command(text, heard_phase)
     if demo_stage:
-        await trigger_stage_demo(live, demo_stage, source='voice_fast_path')
+        current_input = live._omni_latest_input
+        demo_instruction = brew_instruction(live)
+        resolved = await trigger_stage_demo(live, demo_stage, source='voice_fast_path', phase=heard_phase)
+        if resolved:
+            current_input['demo_stage'] = resolved
+            current_input['demo_instruction'] = demo_instruction
+            current_input['demo_phase'] = heard_phase
     accepted = False
     if live.choosing_bean:
         offer = getattr(live, '_omni_bean_offer', None)
         short = bool(_SHORT_CONFIRM.fullmatch(command))
-        confirmed = (short and offer and offer['epoch'] == live.epoch
-                     and offer['sequence'] == sequence - 1)
+        if (offer and offer['epoch'] == live.epoch and offer.get('connection') is connection
+                and offer['sequence'] == sequence - 1):
+            live._omni_latest_input['heard_offer'] = offer
+        confirmed = short and live._omni_latest_input.get('heard_offer')
         identifier, proposal, _ = bean_dialogue.interpret(command, None)
         if confirmed:
             identifier = offer['bean_id']
@@ -1013,6 +1061,7 @@ async def committed(live, event, *, connection=None):
         if not short and not _SELECTION_STATUS.fullmatch(command):
             if proposal:
                 live.bean_proposal = proposal
+                live._omni_played_candidate = None
             elif _PROPOSAL_REJECT.search(command) or _names_different_bean(command, getattr(live, 'bean_proposal', None)):
                 live.bean_proposal = None
         if identifier:
@@ -1062,6 +1111,17 @@ async def committed(live, event, *, connection=None):
                 bean=live.selected_bean, terminal=True, reply_instruction=reply))
             live.log_voice_session('omni_user_commit', transcript=text, accepted=accepted)
             return
+        correction = preparation_correction(text, heard_phase)
+        if correction and callable(getattr(live, 'rollback_brew_step', None)):
+            target, evidence = correction
+            result = await rollback_from_tool(live, {**event, 'arguments': {
+                'target_phase': target, 'transcript': text, 'evidence': evidence}}, connection=connection)
+            live.log_voice_session('omni_user_commit', transcript=text, accepted=result['accepted'])
+            return
+        if getattr(live, 'omni_stage', False):
+            # The model owns spoken step intent. Only its tool call commits the action.
+            live.log_voice_session('omni_user_commit', transcript=text, accepted=False, reason='awaiting_model_response')
+            return
         parsed = omni_preparation.report(live, command, connection)
         if parsed and not live.resume_needs_confirmation:
             action, number = parsed
@@ -1075,7 +1135,11 @@ async def committed(live, event, *, connection=None):
                     next_instruction=instruction, confirmed_action=action,
                     reply_instruction='步骤已更新。只说当前动作：' + instruction))
                 await live.publish()
-    live.log_voice_session('omni_user_commit', transcript=text, accepted=accepted)
+    input_detail = {}
+    if not accepted and live.choosing_bean and live._omni_latest_input.get('heard_offer'):
+        input_detail = {'reason': 'awaiting_selection_tool',
+                        'heard_bean_id': live._omni_latest_input['heard_offer']['bean_id']}
+    live.log_voice_session('omni_user_commit', transcript=text, accepted=accepted, **input_detail)
 
 
 def verbatim_text(value):
@@ -1187,6 +1251,53 @@ _LATER_STEP = {
     'next_pour': re.compile(r'第三轮|第四轮|最后一滴'),
     'pouring': re.compile(r'最后一滴滴完'),
     'drawdown': re.compile(r'可以享用啦|冲煮完成啦'),
+}
+_BREW_POWDER_DOSE = re.compile(
+    r'(?:多少|几)(?:(?:克|g)\s*)?(?:的)?(?:咖啡)?粉|'
+    r'(?:咖啡粉|粉量).{0,6}(?:多少|几克|几g)')
+_BREW_VISUAL_QUERY = re.compile(
+    r'(?:放|做|架)(?:得|的)?对(?:吗|不对)|(?:放|架)好了(?:吗|没有)|'
+    r'(?:现在|当前).{0,8}(?:状态|进度|步骤|做的对)|(?:看|确认)(?:看|一下|一眼)(?:当前|现在)?(?:进度|状态)')
+_UNCERTAIN_VISUAL_ANSWER = re.compile(r'(?:画面|镜头|我).{0,8}(?:还没看清|还看不清|看不清|还不能确认|暂时无法确认)')
+_CURRENT_PHASE_FACT = {
+    'acquire': 'dripper_seated', 'dripper': 'dripper_seated', 'paper': 'paper_seated',
+    'rinse': 'paper_wet', 'discard_rinse': 'rinse_discarded', 'grounds': 'grounds_present',
+    'first_pour': 'pouring', 'pouring': 'pouring', 'next_pour': 'pouring',
+    'intermediate_wait': 'surface_low', 'drawdown': 'coffee_visible',
+}
+_FOCUSED_VISUAL_FACT = {
+    'paper': 'paper_wet', 'paper_fit': 'paper_seated', 'grounds': 'grounds_present',
+    'assembly': 'dripper_seated', 'surface': 'surface_low', 'finish': 'vessel_open',
+}
+_STEP_ACTIONS = {
+    'place_dripper': r'(?:架(?:好|上|稳)?|(?:放|摆)(?:稳|好|上)).{0,4}(?:滤杯|分享壶)|'
+                     r'(?:滤杯|分享壶).{0,6}(?:放稳|架好|架稳|架在)',
+    'place_paper': r'(?:放|撑开|打开|折好).{0,6}滤纸|滤纸.{0,8}(?:撑开|放(?:进|入|好)|贴(?:住|紧))',
+    'rinse': r'润纸(?!水)|(?:润|冲|打|淋|浇)湿|热水.{0,12}(?:滤纸|绕圈冲)|(?:热水|水)也?浇好',
+    'discard_rinse': r'倒(?:掉|走|出).{0,14}(?:润纸水|洗纸水|滤纸水|(?:滤杯|分享壶)里的水)|'
+                     r'(?:润纸水|洗纸水|滤纸水|滤杯的水).{0,6}倒',
+    'add_grounds': r'(?:加|倒)(?:入|进)?.{0,5}(?:咖啡粉|粉量)|(?:咖啡粉|粉量).{0,10}(?:倒|加|整平|摇平)|加粉',
+    'pour': r'(?:开始|进行|第[一二三1-3]轮).{0,4}注水|(?:继续|准备)(?:开始)?注水',
+    'bloom': r'(?:闷|焖)蒸',
+    'wait_level': r'(?:等|等待).{0,4}(?:水位|水面)',
+    'drawdown': r'滴滤|(?:等|等待).{0,4}(?:最后一滴|滴完)',
+    'serve': r'冲煮完成|出杯|(?:开始|可以)(?:喝|品尝|享用)',
+}
+_STAGE_ACTIONS = tuple((stage, re.compile(expression)) for stage, expression in _STEP_ACTIONS.items())
+_STAGE_ORDER = {stage: index for index, (stage, _) in enumerate(_STAGE_ACTIONS)}
+_STEP_DIRECTIVE = re.compile(
+    r'接下来|下一步|接着|开始|现在|可以|请|你把|(?:^|[，,])(?:先|把|继续)|'
+    r'(?:已(?:经)?|看见|看到)|(?:放|做好|完成|贴|倒|加|浇|放好|润湿)(?:好了|好啦|了|啦)|'
+    r'(?:演示|示范|展示)')
+_QUESTION_DIRECTIVE = re.compile(r'接下来|下一步|现在.{0,6}(?:开始|继续)|(?:咱们|我们|你)先|(?:可以|要不要)开始')
+_STEP_NOT_DIRECT = re.compile(r'^(?:如果|假如|通常|一般|例如|比如|原理|从原理上)|'
+                              r'(?:还不能|先别|尚未|还没|请勿|不必|不要|暂时不用|不用|没看到|看不清|无法确认)')
+_CURRENT_COMPLETION = {
+    'dripper': re.compile(r'滤杯.{0,12}(?:架|放)(?:稳|好)(?:了|啦)|滤杯.{0,12}已经.{0,4}(?:架|放)'),
+    'paper': re.compile(r'滤纸.{0,10}(?:放好了|放好啦|已经.{0,5}放[好进]|放进.{0,6}(?:了|啦))'),
+    'rinse': re.compile(r'滤纸.{0,12}(?:已经.{0,6}(?:润|打|冲)湿|(?:润|打|冲)湿了|润好啦)'),
+    'discard_rinse': re.compile(r'(?:润纸水|洗纸水|滤纸水).{0,8}倒(?:掉|好)(?:了|啦)'),
+    'grounds': re.compile(r'咖啡粉.{0,12}(?:倒好|加好|已(?:经)?.{0,4}(?:倒|加))'),
 }
 
 
@@ -1513,9 +1624,100 @@ def claims_failed_replacement(live, text):
     return False
 
 
-def unverified_skip(live, text):
+def _native_step_mismatch(live, text, demo_phase=None):
+    phase = demo_phase or _coach_phase_name(live)
+    current_stage = _PHASE_DEMONSTRATION.get(phase)
+    if current_stage is None:
+        return False
+    paragraphs = re.split(r'(?<=[。！？!?；;\n])|[，,](?=但|不过|现在|接下来|下一步|先)', text)
+    completion = _CURRENT_COMPLETION.get(phase)
+    for paragraph in paragraphs:
+        clause = paragraph.strip()
+        question = bool(re.search(r'[?？吗]$', clause))
+        if _STEP_NOT_DIRECT.search(clause) or question and not _QUESTION_DIRECTIVE.search(clause):
+            continue
+        if completion and not question and completion.search(clause):
+            return True
+        if not _STEP_DIRECTIVE.search(clause):
+            continue
+        for stage, pattern in _STAGE_ACTIONS:
+            out_of_order = (_STAGE_ORDER[stage] > _STAGE_ORDER[current_stage]
+                            or phase in ('wait', 'intermediate_wait') and stage == 'pour'
+                            or demo_phase is not None and stage != current_stage)
+            if out_of_order and pattern.search(clause):
+                return True
+    return False
+
+
+_SPOKEN_DOSE = re.compile(r'(\d+(?:\.\d+)?|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(?:克|[gG]\b)')
+
+
+def _is_recipe_dose(value):
+    return (value in ('二十', '两十') if not value.isascii()
+            else float(value) == COFFEE_DOSE_GRAMS)
+
+
+def _stage_question(text):
+    if not isinstance(text, str):
+        return None
+    if _BREW_POWDER_DOSE.search(text):
+        return 'dose'
+    if focused_question.topic(text) or _BREW_VISUAL_QUERY.search(text):
+        return 'evidence'
+    if re.search(r'接下来怎么做|下一步(?:做什么|怎么做|是什么|呢)|现在要做什么', text):
+        return 'instruction'
+    return None
+
+
+def _native_question_reply(live, text, kind, *, display=False):
+    instruction = brew_instruction(live)
+    if kind == 'dose':
+        return f'本杯配方用{COFFEE_DOSE_GRAMS}克咖啡粉。'
+    if kind == 'evidence':
+        topic = focused_question.topic(text)
+        fact = _FOCUSED_VISUAL_FACT.get(topic) if topic else _CURRENT_PHASE_FACT.get(_coach_phase_name(live))
+        facts = (current_native_proof(live) or {}).get('facts', {})
+        if topic == 'remaining_time' and _coach_phase_name(live) == 'wait':
+            return instruction if display else '按当前闷蒸倒计时回答。' + instruction
+        if facts.get(fact) not in ('yes', 'no'):
+            if topic == 'assembly':
+                return '我还没看清滤杯和分享壶口的连接处。可以让我看一下侧面吗？'
+            return '画面暂时还不能确认这一步。' + instruction
+        if fact:
+            fact_labels = {'dripper_seated': '滤杯架稳在分享壶口', 'paper_seated': '滤纸放进滤杯',
+                           'paper_wet': '滤纸已经润湿', 'grounds_present': '滤杯里有咖啡粉',
+                           'rinse_discarded': '润纸水已倒掉', 'pouring': '正在注水',
+                           'surface_low': '水面已经回落', 'vessel_open': '滤杯已经移开'}
+            label = fact_labels.get(fact)
+            if label:
+                return ('我看到' if facts[fact] == 'yes' else '当前画面没有显示') + label + '。'
+        if not display:
+            return '只根据 observation 中此次明确的画面事实回答。当前冲煮指引是：' + instruction
+    return instruction
+
+
+def stage_reply_fallback(live, text):
+    kind = _stage_question(text)
+    if kind and not live.choosing_bean:
+        return _native_question_reply(live, text, kind, display=True)
+    receipt = latest_operation(live)
+    if receipt and receipt.get('accepted'):
+        return '好，' + brew_instruction(live)
+    return '我听到了，刚才的回答没能播出来。可以再说一遍吗？'
+
+
+
+def unverified_skip(live, text, *, demo_phase=None, dose_reply=False):
     if getattr(live, 'choosing_bean', True) or not isinstance(text, str):
         return False
+    if getattr(live, 'omni_stage', False):
+        dose_context = dose_reply or ('咖啡粉' in text or '粉量' in text) and _STEP_DIRECTIVE.search(text)
+        if dose_context and any(not _is_recipe_dose(value) for value in _SPOKEN_DOSE.findall(text)):
+            return True
+        if _native_step_mismatch(live, text, demo_phase):
+            return True
+        if demo_phase is not None:
+            return False
     if re.search(r'如果|假如|还不能|不要|不能|先别|一般|通常|例如|建议|[?？]', text):
         return False
     coach = getattr(live, 'coach', None)
@@ -1532,7 +1734,17 @@ async def choose_from_tool(live, event, *, connection=None):
     if lock is None:
         lock = live._omni_selection_lock = asyncio.Lock()
     async with lock:
-        return await _choose_from_tool(live, event, connection)
+        result = await _choose_from_tool(live, event, connection)
+        if not result['accepted'] and callable(getattr(live, 'log_voice_session', None)):
+            args = event.get('arguments')
+            args = args if isinstance(args, dict) else {}
+            current = getattr(live, '_omni_latest_input', None) or {}
+            live.log_voice_session('omni_selection', source='native_tool', accepted=False,
+                                   reason=result['reason'], detail=result.get('detail'),
+                                   bean_id=args.get('bean_id'), evidence=args.get('evidence'),
+                                   transcript=current.get('text'), source_identity=source_key(event),
+                                   heard_bean_id=(current.get('heard_offer') or {}).get('bean_id'))
+        return result
 
 
 async def _choose_from_tool(live, event, connection):
@@ -1542,7 +1754,8 @@ async def _choose_from_tool(live, event, connection):
     if (not live.active or not current or key is None or current.get('connection') is not connection
             or current['epoch'] != live.epoch or key != current['key']):
         return {'accepted': False, 'reason': 'stale_input'}
-    if not isinstance(proposal, dict) or set(proposal) != {'bean_id', 'transcript', 'evidence'}:
+    if (not isinstance(proposal, dict) or set(proposal) - {'basis'} != {'bean_id', 'transcript', 'evidence'}
+            or proposal.get('basis', 'named_order') not in ('named_order', 'accept_recommendation')):
         return {'accepted': False, 'reason': 'invalid_proposal'}
     identifier, evidence = proposal['bean_id'], proposal['evidence']
     raw = current['text']
@@ -1560,6 +1773,9 @@ async def _choose_from_tool(live, event, connection):
         return {'accepted': False, 'reason': 'conflicting_replay'}
     evidence_ok = (isinstance(evidence, str) and bool(verbatim_text(evidence))
                    and verbatim_text(evidence) in verbatim_text(raw))
+    if (cached and cached['key'] == key and cached.get('arguments') == proposal
+            and cached['result'] is current.get('last_operation')):
+        return cached['result']
     if current.get('committed_bean_id') == identifier and not live.choosing_bean and evidence_ok:
         selected = live.selected_bean
         if isinstance(selected, dict) and selected.get('id') == identifier:
@@ -1576,20 +1792,34 @@ async def _choose_from_tool(live, event, connection):
                 operation='replace_bean' if reason == 'replaced' else 'select_bean',
                 bean=selected, terminal=True, next_instruction=instruction, reply_instruction=reply)
             return remember_operation(live, current, result)
-    proposed = identifier if (
-        (isinstance(getattr(live, '_omni_bean_offer', None), dict)
-         and live._omni_bean_offer.get('bean_id') == identifier
-         and live._omni_bean_offer.get('epoch') == live.epoch)
-        or getattr(live, 'bean_proposal', None) == identifier) else None
+    heard = (current.get('heard_offer') or {}).get('bean_id')
+    proposed = heard or (getattr(live, 'bean_proposal', None)
+                         if getattr(live, '_omni_played_candidate', None) is None else None)
+    # Omni supplies the conversational intent. The relay binds that interpretation
+    # to the recommendation actually heard immediately before this input.
+    trial_reply = re.fullmatch(r'(?:(?:好|可以|行)[的啊呀嘞]?[，,\s]*)?(?:那就?|我们|咱们)*试一?试(?:吧|呀|啊)?[。！!]*', raw)
+    contextual = live.choosing_bean and (proposal.get('basis') == 'accept_recommendation' or trial_reply)
+    detail = None
+    if contextual:
+        if not evidence_ok:
+            detail = 'evidence_not_in_transcript'
+        elif not heard:
+            detail = 'no_current_heard_recommendation'
+        elif heard != identifier or any(named != identifier for named in bean_ids_in(raw)):
+            detail = 'recommendation_target_mismatch'
+        elif (_CHOICE_QUESTION.search(raw) or _CHOICE_HYPOTHESIS.search(raw)
+              or _REPORT_SPAN.search(raw) or _QUOTE_SPAN.search(raw)
+              or re.search(r'不(?!错)|别|没(?!问题)|未|算了|再说|下次|先等等|等会|换一|其他|另一|另外', raw)):
+            detail = 'no_present_assent'
     replacement = replacement_command(current['text'])
     valid_replacement = (replacement == identifier and isinstance(evidence, str)
                          and evidence in raw and replacement_command(evidence) == identifier)
     semantic_replace = (not live.choosing_bean
                         and semantic_replacement_allowed(raw, evidence, identifier))
-    if not valid_replacement and not semantic_choice_allowed(raw, evidence, identifier, proposed=proposed) and not semantic_replace:
-        live.log_voice_session('omni_selection', source='native_tool',
-                               accepted=False, reason='unsupported_evidence')
-        return {'accepted': False, 'reason': 'unsupported_evidence'}
+    if detail or (not contextual and not valid_replacement and not semantic_replace
+                  and not semantic_choice_allowed(raw, evidence, identifier, proposed=proposed)):
+        detail = detail or ('evidence_not_in_transcript' if not evidence_ok else 'no_supported_order')
+        return {'accepted': False, 'reason': 'unsupported_evidence', 'detail': detail}
     if cached and cached['key'] == key:
         return cached['result']
     if not live.choosing_bean:
@@ -1636,9 +1866,12 @@ async def _choose_from_tool(live, event, connection):
         result.update(terminal=True, next_instruction=instruction,
                       reply_instruction='不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction)
     remember_operation(live, current, result)
-    live._omni_selection_result = {'key': key, 'bean_id': identifier, 'result': result}
+    live._omni_selection_result = {'key': key, 'bean_id': identifier, 'result': result,
+                                   'arguments': dict(proposal)}
     live.log_voice_session('omni_selection', source='native_tool', accepted=bool(accepted),
-                           reason=result['reason'], bean_id=identifier)
+                           reason=result['reason'], bean_id=identifier, evidence=evidence,
+                           basis='accept_recommendation' if contextual else 'named_order',
+                           heard_bean_id=heard)
     return result
 
 
@@ -1741,14 +1974,18 @@ async def _restart_from_tool(live, event, connection):
 def _confirm_argument_error(proposal):
     if not isinstance(proposal, dict):
         return {'accepted': False, 'reason': 'invalid_proposal'}
-    required = {'action', 'transcript', 'evidence'}
-    if not required <= set(proposal) or set(proposal) - {*required, 'round_number'}:
-        return {'accepted': False, 'reason': 'invalid_proposal'}
-    if proposal.get('action') not in CONFIRM_PHASES:
-        return {'accepted': False, 'reason': 'invalid_proposal'}
-    if 'round_number' in proposal and (isinstance(proposal['round_number'], bool)
-                                       or type(proposal['round_number']) is not int):
-        return {'accepted': False, 'reason': 'invalid_proposal'}
+    # Older connections may include transcript and evidence. They are diagnostic only.
+    if set(proposal) - {'action', 'round_number', 'transcript', 'evidence'}:
+        return {'accepted': False, 'reason': 'invalid_proposal', 'detail': 'unexpected_parameter'}
+    action = proposal.get('action')
+    if not isinstance(action, str) or action not in CONFIRM_PHASES:
+        return {'accepted': False, 'reason': 'invalid_proposal', 'detail': 'unknown_action'}
+    if action in ('pour_started', 'pour_ended'):
+        number = proposal.get('round_number')
+        if type(number) is not int or number < 1:
+            return {'accepted': False, 'reason': 'invalid_proposal', 'detail': 'pour_round_required'}
+    elif 'round_number' in proposal:
+        return {'accepted': False, 'reason': 'invalid_proposal', 'detail': 'unexpected_round'}
     return None
 
 
@@ -1757,7 +1994,14 @@ async def confirm_from_tool(live, event, *, connection=None):
     if lock is None:
         lock = live._omni_selection_lock = asyncio.Lock()
     async with lock:
-        return await _confirm_from_tool(live, event, connection)
+        result = await _confirm_from_tool(live, event, connection)
+        if callable(getattr(live, 'log_voice_session', None)):
+            args = event.get('arguments')
+            args = args if isinstance(args, dict) else {}
+            live.log_voice_session('omni_confirmation', source='native_tool', accepted=result['accepted'],
+                                   reason=result['reason'], detail=result.get('detail'), action=args.get('action'),
+                                   round=args.get('round_number'), call_id=event.get('call_id'))
+        return result
 
 
 async def _confirm_from_tool(live, event, connection):
@@ -1771,12 +2015,8 @@ async def _confirm_from_tool(live, event, connection):
     invalid = _confirm_argument_error(proposal)
     if invalid:
         return invalid
-    action, evidence = proposal['action'], proposal['evidence']
-    raw, supplied = current.get('text'), proposal.get('transcript')
-    if verbatim_text(supplied) != verbatim_text(raw):
-        return {'accepted': False, 'reason': 'transcript_mismatch'}
-    if not isinstance(evidence, str) or not verbatim_text(evidence) or verbatim_text(evidence) not in verbatim_text(raw):
-        return {'accepted': False, 'reason': 'unsupported_evidence'}
+    action = proposal['action']
+    number = proposal.get('round_number')
     if live.choosing_bean:
         result = operation_receipt(
             live, accepted=False, reason='bean_not_selected', operation='confirm_step', bean=None,
@@ -1793,31 +2033,27 @@ async def _confirm_from_tool(live, event, connection):
             bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
             confirmed_action=action, reply_instruction='步骤已更新。只说当前动作：' + instruction)
         return remember_operation(live, current, result)
-    phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
-    parsed = controlled_completion(evidence, phase)
-    if parsed is None or parsed[0] != action:
-        whole = controlled_completion(raw, phase)
-        if whole and whole[0] == action:
-            parsed = whole
-        else:
-            return {'accepted': False, 'reason': 'unsupported_evidence'}
-    parsed_action, parsed_round = parsed
-    number = proposal.get('round_number', parsed_round)
-    if parsed_round is not None and number != parsed_round:
-        return {'accepted': False, 'reason': 'unsupported_evidence'}
-    if parsed_action == 'pour_ended' and number is None:
-        coach = getattr(live, 'coach', None)
-        count = getattr(coach, 'pour_count', 0) or 0
-        number = count if getattr(coach, 'pour_started', None) is not None else count + 1
+    step_scope = current.get('step_scope')
+    if step_scope and not omni_preparation.same_scope(step_scope, omni_preparation.scope(live, connection)):
+        instruction = brew_instruction(live)
+        return {'accepted': False, 'reason': 'step_not_applicable', 'detail': 'step_changed_since_input',
+                'next_instruction': instruction, 'reply_instruction': '步骤已经更新，只提示当前动作：' + instruction}
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
     instruction = brew_instruction(live)
-    if phase not in CONFIRM_PHASES.get(parsed_action, ()):
+    out_of_order = (getattr(live, 'stage_live', False) and action != STAGE_REPORT_ACTION.get(phase)
+                    and not (phase == 'discard_rinse' and action == 'rinse_prepared'))
+    if out_of_order or phase not in CONFIRM_PHASES.get(action, ()):
         result = operation_receipt(
             live, accepted=False, reason='step_not_applicable', operation='confirm_step',
             bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
             reply_instruction=STEP_REJECTION + instruction)
         return remember_operation(live, current, result)
-    accepted = accept_step_report(live, parsed_action, turn_id=current['turn'], round_number=number)
+    if action in ('pour_started', 'pour_ended'):
+        expected = live.coach.pour_count + int(live.coach.pour_started is None)
+        if number != expected or number > live.coach.recipe.pours:
+            return {'accepted': False, 'reason': 'step_not_applicable', 'detail': 'unexpected_pour_round',
+                    'next_instruction': instruction}
+    accepted = accept_step_report(live, action, turn_id=current['turn'], round_number=number, model_confirmed=True)
     if current is not getattr(live, '_omni_latest_input', None) or current['epoch'] != live.epoch:
         return {'accepted': False, 'reason': 'stale_input'}
     if not accepted:
@@ -1827,25 +2063,50 @@ async def _confirm_from_tool(live, event, connection):
             bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
             reply_instruction=STEP_REJECTION + instruction)
         return remember_operation(live, current, result)
-    current['confirmed_action'] = parsed_action
+    current['confirmed_action'] = action
     instruction = brew_instruction(live)
     result = operation_receipt(
         live, accepted=True, reason='confirmed', operation='confirm_step',
         bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
-        confirmed_action=parsed_action, reply_instruction='步骤已更新。只说当前动作：' + instruction)
+        confirmed_action=action, confirmation_source='user',
+        reply_instruction='这是用户确认的完成动作。如果用户问是否看到了，说明按用户报告记录。接着说当前动作：' + instruction)
     remember_operation(live, current, result)
     publish = getattr(live, 'publish', None)
     if callable(publish):
         await publish()
-    log = getattr(live, 'log_voice_session', None)
-    if callable(log):
-        log('omni_confirmation', source='native_tool', accepted=True, action=parsed_action)
     return result
 
 
-_ROLLBACK_CUE = re.compile(r'还没|没(?:有)?倒|没(?:有)?加|没(?:有)?放|没(?:有)?润|退回|回到|跳太快|跳过了')
+_ROLLBACK_CUE = re.compile(r'还没|没(?:有)?倒|没(?:有)?加|没(?:有)?放|没(?:有)?润|退回|回撤|回到|跳太快|跳过了')
 _ROLLBACK_BLOCK = re.compile(
     r'如果|假如|建议|推荐|要不要|是不是|[?？]|吗|说过|他说|她说|你说|[“”"「」《》]')
+
+_UNDONE_PREPARATION = {
+    'dripper': r'(?:放|架|装)(?:好|稳|上)?(?:这个|那个)?滤杯',
+    'paper': r'(?:放|装|铺)(?:好|上|入|进)?(?:这个|那个)?滤纸',
+    'rinse': r'(?:润湿?|冲湿|打湿)(?:好)?滤纸',
+    'discard_rinse': r'倒(?:掉|完)?(?:分享壶里的)?润纸水',
+    'grounds': r'(?:加|放|倒)(?:入|进|好)?咖啡粉',
+}
+
+
+def preparation_correction(text, heard_phase=None):
+    """Extract a standalone first-person denial, even next to a separate question."""
+    if not isinstance(text, str) or _REPORT_SPAN.search(text) or re.search(
+            r'如果|假如|假设|建议|推荐|要不要|昨天|上次|[“”"「」『』《》]', text):
+        return None
+    order = (*ROLLBACK_PHASES, 'first_pour')
+    clause = addressed_main_clause(text).strip('。！! ')
+    if heard_phase in order[1:] and re.fullmatch(r'(?:请你?|帮我)?(?:退回|回撤|回到)(?:到)?(?:上一(?:个)?(?:步|步骤|节点)|一步)', clause):
+        return order[order.index(heard_phase) - 1], clause
+    for part in re.finditer(r'([^，,。.!！?？；;]+)([，,。.!！?？；;]|$)', text):
+        clause = part[1].strip()
+        if part[2] in ('?', '？'):
+            continue
+        for phase, action in _UNDONE_PREPARATION.items():
+            if re.fullmatch(r'(?:我(?:他妈)?|我这边)?(?:还|都还)?没(?:有)?' + action + r'(?:呢|啊|呀|啦)?', clause):
+                return phase, clause
+    return None
 
 
 def rollback_cue(text):
@@ -1912,7 +2173,13 @@ async def _rollback_from_tool(live, event, connection):
         return remember_operation(live, current, _rollback_reject(live, 'transcript_mismatch'))
     if not verbatim_text(evidence) or verbatim_text(evidence) not in verbatim_text(raw):
         return remember_operation(live, current, _rollback_reject(live, 'unsupported_evidence'))
-    if not rollback_cue(raw) or not rollback_cue(evidence):
+    correction = preparation_correction(raw, current.get('heard_phase'))
+    if correction:
+        supported = correction[0] == target and (verbatim_text(evidence) == verbatim_text(raw)
+                    or (verbatim_text(evidence) in correction[1] and rollback_cue(evidence)))
+    else:
+        supported = rollback_cue(raw) and rollback_cue(evidence)
+    if not supported:
         return remember_operation(live, current, _rollback_reject(live, 'unsupported_evidence'))
     if getattr(live, 'choosing_bean', False):
         return remember_operation(live, current, _rollback_reject(
@@ -1986,6 +2253,8 @@ class VideoInput:
 
 class GuidanceGate:
     """Bind a phase answer to its committed input and fresh tool result."""
+    CANCEL_ERROR_WINDOW = 5
+
     def __init__(self):
         self.inputs = {}
         self.checked = {}
@@ -1994,7 +2263,7 @@ class GuidanceGate:
         self.current_response = None
         self.current_epoch = None
         self.cancelled = set()
-        self.pending_cancels = set()
+        self.pending_cancels = {}
         self.sentences = {}
         self.bean_mentions = {}
         self.tools = {}
@@ -2079,6 +2348,11 @@ class GuidanceGate:
                           reply_instruction=result.get('reply_instruction') or (STEP_REJECTION + instruction))
             self.note_tool(live, event)
             return self._remember(live, event, result)
+        if event.get('name') == CONFIRM_TOOL_NAME and not live.choosing_bean:
+            instruction = brew_instruction(live)
+            result.update(terminal=True, next_instruction=instruction,
+                          reply_instruction='本次提交未成功。只说明当前步骤：' + instruction)
+            return self._remember(live, event, result)
         if result.get('reason') == 'bean_not_selected':
             result.update(terminal=True, choosing_bean=True,
                           reply_instruction=result.get('reply_instruction') or '还没有提交咖啡豆。不要确认冲煮步骤。')
@@ -2110,6 +2384,9 @@ class GuidanceGate:
                     and getattr(live, 'bean_proposal', None) == candidates[0]['id']
                     and semantic_choice_allowed(current['text'], current['text'], candidates[0]['id'])):
                 candidate = candidates[0]
+            if not candidate and result.get('detail') in ('evidence_not_in_transcript', 'recommendation_target_mismatch', 'no_supported_order'):
+                heard = (current.get('heard_offer') or {}).get('bean_id')
+                candidate = next((bean for bean in BEANS if bean['id'] == heard), None)
         question = ('就选' + candidate['name'] + '，可以吗？' if candidate else bean_dialogue.OPENING)
         result.update(terminal=True, choosing_bean=live.choosing_bean,
                       reply_instruction='不要继续调用工具，不要称已选好或开始冲煮。只问一次：' + question)
@@ -2148,10 +2425,28 @@ class GuidanceGate:
                 self.terminal[key] = result
         elif name == DEMONSTRATE_TOOL_NAME:
             arguments = event.get('arguments') if isinstance(event.get('arguments'), dict) else {}
-            resolved = await trigger_stage_demo(live, arguments.get('stage_id'), source='tool')
+            current = getattr(live, '_omni_latest_input', None)
+            native_stage = getattr(live, 'omni_stage', False)
+            if current and (source_key(event) != current.get('key') or current.get('epoch') != live.epoch
+                            or current.get('connection') is not connection):
+                resolved = None
+            elif current and current.get('demo_stage'):
+                resolved = current['demo_stage']
+            elif native_stage:
+                # A model-only call cannot stand in for a user's actual request.
+                resolved = None
+            else:
+                resolved = await trigger_stage_demo(live, arguments.get('stage_id'), source='tool')
             result = {'ok': resolved is not None, 'stage_id': resolved,
                       'note': ('你自己已在屏幕上开始演示该手冲动作，请用第一人称简短口头配合讲解，例如“我这就给你演示一下……”，不要用第三人称说“让小熊演示”，也不要说自己没法演示。'
                                if resolved else '没有可演示的步骤。不要声称已经开始演示。')}
+            if native_stage:
+                instruction = current['demo_instruction'] if resolved else brew_instruction(live)
+                result.update(terminal=True, phase=current['demo_phase'] if resolved else self.phase(live)[2],
+                              reply_instruction=(
+                                  '屏幕正在演示收到请求时的当前步骤。只说“我来演示这一步”，然后照读：'
+                                  if resolved else '本轮未开始演示。只说明当前步骤：') + instruction)
+                self.terminal[key] = result
         elif name == TOOL_NAME and event.get('arguments') == {}:
             result = state(live)
             self.note_tool(live, event)
@@ -2164,6 +2459,13 @@ class GuidanceGate:
                 result.update(terminal=True, confirmed_action=current['confirmed_action'],
                               reply_instruction='步骤已更新。只说当前动作：' + result['workflow']['next_action']['instruction'])
                 self.terminal[key] = result
+            elif (getattr(live, 'omni_stage', False) and not live.choosing_bean
+                  and current.get('key') == source_key(event) and current.get('connection') is connection
+                  and (question := _stage_question(current.get('text', '')))):
+                # A read can precede a completion call when the user also asks what's next.
+                result.update(reply_instruction='直接简短回复：' +
+                              _native_question_reply(live, current['text'], question))
+                self.inputs[current['key']] = (True, self.phase(live))
         else:
             result = {'terminal': True, 'error': 'Unknown coffee tool or invalid arguments',
                       'reply_instruction': '不要重复调用工具，请简短说明需要用户确认当前操作。'}
@@ -2180,16 +2482,27 @@ class GuidanceGate:
             self.recovery_required = True
             return
         self.cancelled.add(identifier)
-        self.pending_cancels.add(identifier)
+        self._expire_cancels()
+        self.pending_cancels[identifier] = (self.current_epoch, time.monotonic())
         await send({'type': 'response.cancel', 'response_id': identifier})
 
+    def _expire_cancels(self):
+        cutoff = time.monotonic() - self.CANCEL_ERROR_WINDOW
+        for identifier, (_, sent_at) in list(self.pending_cancels.items()):
+            if sent_at < cutoff:
+                del self.pending_cancels[identifier]
+
     def handle_cancel_error(self, event):
-        if (event.get('type') == 'error' and self.pending_cancels
-                and event.get('message') == 'Cancellation targets a stale response'):
-            self.pending_cancels.clear()
-            return True  # Native ownership changed: reconnect instead of inventing ACKs.
-        if event.get('type') == 'playback.clear':
-            self.pending_cancels.clear()
+        if (event.get('type') != 'error'
+                or event.get('message') != 'Cancellation targets a stale response'):
+            return False
+        # A native clear can precede this error. Keep the request briefly for correlation.
+        self._expire_cancels()
+        response, epoch = event.get('response_id'), event.get('epoch')
+        for identifier, (owner_epoch, _) in self.pending_cancels.items():
+            if (response is None or response == identifier) and (epoch is None or epoch == owner_epoch):
+                del self.pending_cancels[identifier]
+                return True  # Native ownership changed: reconnect instead of inventing ACKs.
         return False
 
     def phase(self, live):
@@ -2211,15 +2524,18 @@ class GuidanceGate:
                 getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
         restarted = isinstance(receipt, dict) and receipt.get('operation') == 'restart_cup' and receipt.get('accepted') is True
         change_request = bool(replacement_command(text) or replacement_target_id(text) or restart_command(text))
+        native_question = getattr(live, 'omni_stage', False) and _stage_question(text)
         required = (not restarted and not live.choosing_bean and (
             bool(spoken_confirmation.report(text, heard_phase)) or change_request or bool(focused_question.topic(text))
+            or native_question
             or bool(re.search(r'接下来|下一步|现在.*(?:做|步骤|进度)|(?:看一下|看看)(?:当前|现在|进度|状态)?[？?。]*$', text))))
         if len(self.inputs) >= 128:
             old = next(iter(self.inputs))
             self.inputs.pop(old, None)
             self.checked.pop(old, None)
         self.inputs[key] = (required, self.phase(live))
-        if current_input.get('key') == key and current_input.get('confirmed_action'):
+        if current_input.get('key') == key and (current_input.get('confirmed_action') or (
+                receipt and receipt.get('operation') == 'rollback_step' and receipt.get('accepted'))):
             # The fast path already advanced this step from the user's own report.
             self.checked[key] = self.phase(live)
 
@@ -2247,6 +2563,13 @@ class GuidanceGate:
                 self.responses.pop(next(iter(self.responses)))
         if event.get('type') != 'response.utterance':
             return True
+        key = key or self.responses.get(identifier)
+        current_input = getattr(live, '_omni_latest_input', None) or {}
+        native_stage = getattr(live, 'omni_stage', False) and not live.choosing_bean
+        request_text = (current_input.get('text') if key is not None and current_input.get('key') == key
+                        and current_input.get('epoch') == live.epoch and not workflow_guidance else None)
+        question = _stage_question(request_text) if native_stage else None
+        demo_phase = current_input.get('demo_phase') if native_stage and request_text else None
         text = event.get('text')
         if isinstance(text, str):
             clauses = [re.sub(r'[\s，,、：:。！？!?；;]+', '', part)
@@ -2271,7 +2594,10 @@ class GuidanceGate:
                     if switch and targets and targets != [selected['id']]:
                         wrong_change = True
             failed_claim = claims_failed_replacement(live, text)
-            skipped = False if workflow_guidance else unverified_skip(live, text)
+            grounded_answer = (question == 'evidence' and isinstance(request_text, str) and
+                               text.strip() == _native_question_reply(live, request_text, question, display=True))
+            skipped = (not grounded_answer and (native_stage or not workflow_guidance)
+                       and unverified_skip(live, text, demo_phase=demo_phase, dose_reply=question == 'dose'))
             if preamble or false_setup or wrong_change or failed_claim or skipped or any(clause in seen for clause in clauses):
                 if isinstance(identifier, str):
                     self.blocked.add(identifier)
@@ -2282,8 +2608,6 @@ class GuidanceGate:
             if len(self.sentences) > 128:
                 old = next(iter(self.sentences))
                 self.sentences.pop(old); self.bean_mentions.pop(old, None)
-        key = key or self.responses.get(identifier)
-        current_input = getattr(live, '_omni_latest_input', None) or {}
         receipt = current_input.get('last_operation') if isinstance(current_input.get('last_operation'), dict) else {}
         restarted = (receipt.get('operation') == 'restart_cup' and receipt.get('accepted') is True
                      and current_input.get('key') == key)
@@ -2292,8 +2616,19 @@ class GuidanceGate:
                 self.blocked.add(identifier)
             return False
         required = self.inputs.get(key)
+        # A missed tool call need not silence a fully attributable, safe
+        # answer. Exact current guidance and an honest uncertainty statement
+        # can be checked directly after the step-mismatch gate above.
+        verified_text = False
+        if native_stage and question and required and required[1] == self.phase(live) and isinstance(text, str):
+            instruction = brew_instruction(live)
+            verified_text = (
+                question == 'dose' and bool(_SPOKEN_DOSE.search(text))
+                or question != 'dose' and bool(instruction and instruction in text)
+                or question == 'evidence' and (grounded_answer or bool(_UNCERTAIN_VISUAL_ANSWER.search(text)))
+            )
         if required and required[0] and not restarted and not workflow_guidance and (
-                required[1] != self.phase(live) or self.checked.get(key) != self.phase(live)):
+                required[1] != self.phase(live) or self.checked.get(key) != self.phase(live) and not verified_text):
             if isinstance(identifier, str):
                 self.blocked.add(identifier)
             return False
@@ -2535,6 +2870,8 @@ async def serve(ws, live, check):
             async def from_service():
                 nonlocal last_seen, ready, updated, code
                 configured = False
+                heard_scope = None
+                input_speaking = False
                 async for raw in upstream:
                     valid()
                     if not isinstance(raw, str) or len(raw.encode()) > UPSTREAM_MAX_BYTES:
@@ -2546,6 +2883,11 @@ async def serve(ws, live, check):
                                                      'reason': 'stale_targeted_cancel'})
                         code = 1012
                         return
+                    if brew is not None and kind == 'chat.state' and 'input' in event:
+                        speaking = event['input'] == 'speaking'
+                        if speaking and not input_speaking:
+                            heard_scope = None if live.choosing_bean else omni_preparation.scope(live, marker)
+                        input_speaking = speaking
                     await greeting.observe(event)
                     if brew is not None:
                         await brew.observe(event)
@@ -2571,7 +2913,8 @@ async def serve(ws, live, check):
                     elif kind == 'session.ready':
                         ready = True
                     elif kind == 'input_audio_transcription.committed':
-                        await committed(live, event, connection=marker)
+                        await committed(live, event, connection=marker, heard_scope=heard_scope)
+                        heard_scope = None
                         gate.note_input(live, event)
                     elif kind == 'response.tool.call':
                         result = await gate.dispatch_tool(live, event, connection=marker)
@@ -2581,21 +2924,43 @@ async def serve(ws, live, check):
                         if gate.recovery_required:
                             code = 1012
                             return
+                    current = getattr(live, '_omni_latest_input', None) or {}
+                    response_id = event.get('response_id')
+                    source = source_key(event) or gate.responses.get(response_id)
+                    turn = (current.get('turn') if brew is not None and source and source == current.get('key')
+                            and current.get('connection') is marker else None)
+                    if kind == 'input_audio_transcription.committed' and turn == 'omni:' + str(event.get('item_id')):
+                        await send_browser(json.dumps({'type': 'coffee.reply.pending', 'turn': turn,
+                                                       'text': stage_reply_fallback(live, current['text'])}, ensure_ascii=False))
                     if not gate.allow(live, event):
-                        if kind == 'response.utterance':
+                        if kind == 'response.utterance' and gate.response_key(event) not in gate.cancelled:
                             response_id = event.get('response_id')
                             await gate.cancel_blocked(event, send_control)
+                            instruction = ('请先确认你要选择哪支咖啡豆。' if live.choosing_bean
+                                           else brew_instruction(live))
+                            current = getattr(live, '_omni_latest_input', None) or {}
+                            source = source_key(event) or gate.responses.get(response_id)
+                            if brew is not None and not live.choosing_bean and source and current.get('key') == source:
+                                question = _stage_question(current.get('text'))
+                                if question in ('dose', 'evidence'):
+                                    instruction = _native_question_reply(live, current['text'], question, display=True)
+                            live.log('omni-events.jsonl', {'type': 'coffee.guidance.blocked',
+                                'response_id': response_id, 'source_identity': source,
+                                'phase': live.coach.phase.value, 'at': time.time(),
+                                'text': str(event.get('text') or '')[:1200]})
+                            if turn:
+                                instruction = stage_reply_fallback(live, current['text'])
+                                live.log_voice_session('omni_reply_recovery', turn=turn, reason='guidance_blocked',
+                                                       text=instruction)
+                                await send_browser(json.dumps({'type': 'coffee.reply.blocked', 'turn': turn,
+                                                               'text': instruction}, ensure_ascii=False))
+                            await live.send({'type': 'notice', 'code': 'omni_guidance_unverified',
+                                             'text': instruction})
                             if gate.recovery_required:
                                 code = 1012
                                 return
-                            live.log('omni-events.jsonl', {'type': 'coffee.guidance.blocked',
-                                'response_id': response_id, 'source_identity': source_key(event),
-                                'phase': live.coach.phase.value})
-                            await live.send({'type': 'notice', 'code': 'omni_guidance_unverified',
-                                'text': ('请先确认你要选择哪支咖啡豆。' if live.choosing_bean
-                                         else spoken_confirmation.next_instruction(live.coach))})
                         continue
-                    note_bean_output(live, event)
+                    note_bean_output(live, event, marker)
                     omni_preparation.observe(live, event, marker)
                     if clarification is not None:
                         await clarification.observe(event)
@@ -2606,6 +2971,8 @@ async def serve(ws, live, check):
                     if not lip_retired and (
                             kind in {'session.created', 'session.updated', 'session.ready', 'chat.state', 'error'}
                             or isinstance(kind, str) and kind.startswith(('response.', 'playback.', 'input_audio_transcription.'))):
+                        if kind == 'response.utterance' and turn:
+                            raw = json.dumps({**event, 'coffee_turn': turn}, ensure_ascii=False)
                         await send_browser(raw)
                     last_seen = time.monotonic()
 
@@ -2615,7 +2982,7 @@ async def serve(ws, live, check):
                     valid()
                     await greeting.tick()
                     if brew is not None:
-                        await brew.tick(greeting_done=greeting.foreground_clear)
+                        await brew.tick(greeting_done=greeting.foreground_clear, camera_t=video.last_capture / 1_000_000)
                     else:
                         await clarification.tick()
                     if time.monotonic() - last_seen > 60 or time.monotonic() - started > 1800:

@@ -155,3 +155,14 @@ def test_equal_but_distinct_connection_marker_cannot_reuse_heard_offer():
     paper_offer(obj, first)
     obj._omni_user_sequence += 1
     assert omni_preparation.report(obj, '绿植也放好了。', second) is None
+
+
+def test_next_question_after_report_binds_to_the_delivered_dripper_instruction():
+    obj, connection = live(), object()
+    text = '现在先把分享壶放稳，再把滤杯架在壶口，放好了跟我说一声。'
+    omni_preparation.observe(obj, {'type': 'response.utterance', 'utterance_id': 'u',
+                                   'response_id': 'r', 'text': text}, connection)
+    completed(obj, connection)
+    obj._omni_user_sequence += 1
+    assert omni_preparation.report(obj, '我放好了，接下来呢？', connection) == ('dripper_placed', None)
+    assert omni_preparation.report(obj, '我放好了，接下来呢？', connection) is None

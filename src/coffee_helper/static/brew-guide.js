@@ -176,7 +176,7 @@ export async function createBrewGuide() {
     paper_quality_check: {stepId: 'rinse', mood: 'playful', tag: '🎙️ 确认滤纸已贴合'},
     discard_rinse: {stepId: 'discard', mood: 'playful', tag: '🚨 防翻车 · 倒掉润纸水'},
     discard_check: {stepId: 'discard', mood: 'alert', tag: '🚨 再次提醒 · 倒掉润纸水'},
-    grounds: {stepId: 'grounds', mood: 'happy', tag: '🎙️ 第 5 步 · 加入 20g 咖啡粉'},
+    grounds: {stepId: 'grounds', mood: 'happy', tag: `🎙️ 第 5 步 · 加入 ${recipe.grams}g 咖啡粉`},
     grounds_wait: {stepId: 'grounds', mood: 'warm', tag: '🎙️ 倒入咖啡粉并晃平'},
     first: {stepId: 'first_pour', mood: 'excited', tag: '🎙️ 第 6 步 · 甜感水位首次注水'},
     joined: {stepId: 'first_pour', mood: 'excited', tag: '🎙️ 开始第一次注水'},
@@ -569,7 +569,7 @@ export async function createBrewGuide() {
     const waiting = !preview && (state.phase === 'intermediate_wait' || state.phase === 'drawdown'
       || Boolean(state.pending_actions?.includes('next_ready')));
     return {
-      preview, grams: recipe.grams, bloomSeconds: preview ? recipe.bloomSeconds : state.bloom_seconds, rounds, round, waiting,
+      preview, grams: state.dose_grams ?? recipe.grams, bloomSeconds: preview ? recipe.bloomSeconds : state.bloom_seconds, rounds, round, waiting,
       remaining: step.id === 'bloom' && !preview ? state.remaining : undefined,
     };
   }
@@ -946,7 +946,8 @@ export async function createBrewGuide() {
         if (preview && autoPreview.state().running)
           $('guideState').textContent = `正在播报 RTC 预演 ${index + 1}/${steps.length}`;
         const cue = SPEECH_KEY_MAP[event.key] || (event.kind === 'voice' ? SPEECH_KEY_MAP.voice_qa : null);
-        demo.setSpeaking?.(.55); demo.setMood?.(cue?.mood || 'warm', 0);
+        demo.setSpeaking?.(.55);
+        if (preview) demo.setMood?.(cue?.mood || 'warm', 0);
         demo.setPaperCue?.(Boolean(cue?.paperCue));
         const avatar = $('coffeeAvatar'); if (avatar?.dataset) avatar.dataset.speaking = 'true';
         avatar?.style?.setProperty?.('--mouth-open', '.55');
@@ -967,9 +968,9 @@ export async function createBrewGuide() {
         const avatar = $('coffeeAvatar'); if (avatar?.dataset) avatar.dataset.speaking = 'false';
         avatar?.style?.setProperty?.('--mouth-open', '0');
         if (event.reason !== 'completed') {
-          if (event.kind !== 'voice') stopDemo();
+          if (preview && event.kind !== 'voice') stopDemo();
           if (preview) autoPreview.stop(event.reason || 'interrupted', {cancel: false});
-          demo.setMood?.('listening', 2600);
+          if (preview) demo.setMood?.('listening', 2600);
         }
       }
     },
@@ -999,7 +1000,6 @@ export async function createBrewGuide() {
     prepareStageForStart: () => demo.prepareStart?.(),
     setStageState: (state, options) => demo.applyServerState?.(state, options),
     demonstrateStage: (stageId, options) => demo.demonstrateStage?.(stageId, options),
-    setVoiceStatus: status => demo.applyVoiceStatus?.(status),
     setVoiceActivity: speaking => {
       const avatar = $('coffeeAvatar');
       if (avatar?.dataset) avatar.dataset.speaking = String(Boolean(speaking));

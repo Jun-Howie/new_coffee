@@ -38,6 +38,8 @@ export class OmniClient {
     this.captionScope = null;
     this.captionParts = [];
     this.lastVideoSentAt = null;
+    this.videoRoi = null;
+    this.setVideoRoi(options.videoRoi);
     this.lipTimeline = new LipTimeline();
   }
   on(name, listener) {
@@ -146,12 +148,30 @@ export class OmniClient {
     });
     return !this.closed && ready();
   }
+  setVideoRoi(box) {
+    const valid = Array.isArray(box) && box.length === 4 && box.every(Number.isFinite)
+      && box[0] >= 0 && box[1] >= 0 && box[2] >= .05 && box[3] >= .05
+      && box[0] + box[2] <= 1.000001 && box[1] + box[3] <= 1.000001;
+    const region = valid ? [...box] : null;
+    if (this.videoRoi === region || region?.every((value, index) => value === this.videoRoi?.[index])) return;
+    this.videoRoi = region;
+    this.bootstrapJpeg = null;
+  }
   async encodeJpeg() {
     const context = this.canvas.getContext('2d');
-    const scale = Math.min(960 / this.video.videoWidth, 540 / this.video.videoHeight);
-    const width = this.video.videoWidth * scale, height = this.video.videoHeight * scale;
+    const {videoWidth, videoHeight} = this.video;
+    const [x, y, w, h] = this.videoRoi || [0, 0, 1, 1];
+    const sourceWidth = Math.min(w, 1 - x) * videoWidth;
+    const sourceHeight = Math.min(h, 1 - y) * videoHeight;
+    const scale = Math.min(960 / sourceWidth, 540 / sourceHeight);
+    const width = sourceWidth * scale, height = sourceHeight * scale;
     context.fillStyle = 'black'; context.fillRect(0, 0, 960, 540);
-    context.drawImage(this.video, (960 - width) / 2, (540 - height) / 2, width, height);
+    const destination = [(960 - width) / 2, (540 - height) / 2, width, height];
+    if (this.videoRoi) {
+      context.drawImage(this.video, x * videoWidth, y * videoHeight, sourceWidth, sourceHeight, ...destination);
+    } else {
+      context.drawImage(this.video, ...destination);
+    }
     let blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .78));
     if (blob && blob.size > 120 * 1024)
       blob = await new Promise(resolve => this.canvas.toBlob(resolve, 'image/jpeg', .60));
@@ -167,8 +187,9 @@ export class OmniClient {
   async preencodeBootstrap() {
     if (this.closed || !this.video || !this.canvas || !await this.previewReady()) return;
     try {
+      const region = this.videoRoi;
       const jpeg = await this.encodeJpeg();
-      if (!this.closed) this.bootstrapJpeg = jpeg;
+      if (!this.closed && region === this.videoRoi) this.bootstrapJpeg = jpeg;
     } catch (_) { /* session.updated falls back to captureVideo */ }
   }
   worklet(message) {
@@ -208,18 +229,24 @@ export class OmniClient {
       this.interruptTimer = setTimeout(() => this.releaseInterrupt(), 1800);
     } else if (message.type === 'error') this.fail(Error(message.message));
   }
+  cameraUploadBusy() {
+    if (!this.socket || this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768) return true;
+    if (this.captureQueue.length <= 3) return false;
+    // Packets ahead of the audio clock are deliberately held until due.
+    const first = this.captureQueue[0];
+    const due = this.origin + (first.start_sample + first.mic?.byteLength / 4) / 16;
+    return !Number.isFinite(due) || due <= performance.now();
+  }
   async captureVideo(bootstrap = false) {
     if (this.closed || !this.video || this.frameBusy || (!bootstrap && !this.active)) return;
     if (bootstrap && this.bootstrapSent) return;
     if (this.videoTrack.readyState === 'ended') {
       this.fail(Error('摄像头连接已结束，请重新开始体验')); return;
     }
-    // Assistant audio already queued on this socket outranks another camera frame.
-    // Still send one 960×540 frame at least every 2.5s so vision proof cannot go stale.
-    if (!bootstrap && this.units.size > 0 && this.lastVideoSentAt != null &&
-        performance.now() - this.lastVideoSentAt < 2500) return;
+    // Keep the 1 Hz camera clock during speech. A congested socket still yields to audio below.
+    if (!bootstrap && this.units.size && this.lastVideoSentAt != null && performance.now() - this.lastVideoSentAt < 900) return;
     if (bootstrap && this.bootstrapJpeg) {
-      if (!this.socket || this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3) {
+      if (this.cameraUploadBusy()) {
         this.retryBootstrap();
         return;
       }
@@ -234,16 +261,17 @@ export class OmniClient {
     }
     // A few scheduled 20ms packets are normal. Backlog suppresses video, but a
     // continuously active microphone must not starve all frames after bootstrap.
-    if (!this.socket || this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3) {
+    if (this.cameraUploadBusy()) {
       if (bootstrap) this.retryBootstrap();
       return;
     }
     this.frameBusy = true;
     const capture = bootstrap ? 0 : Math.max(1, Math.floor((performance.now() - this.origin) * 1000));
     try {
+      const region = this.videoRoi;
       const jpeg = await this.encodeJpeg();
       if (this.closed || (!bootstrap && !this.active)) return;
-      if (this.socket.readyState !== 1 || this.socket.bufferedAmount > 32768 || this.captureQueue.length > 3 ||
+      if (region !== this.videoRoi || this.cameraUploadBusy() ||
           (!bootstrap && performance.now() - this.origin - capture / 1000 > 500)) {
         if (bootstrap) this.retryBootstrap();
         return;
@@ -286,6 +314,7 @@ export class OmniClient {
   }
   playbackEvent(unit) {
     return {playbackId: unit.utterance_id, utteranceId: unit.utterance_id,
+      ...(unit.coffee_turn ? {coffeeTurn: unit.coffee_turn} : {}),
       generation: unit.generation, positionMs: (unit.played || 0) / unit.rate * 1000};
   }
   flushAcks() {

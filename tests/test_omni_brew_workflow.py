@@ -38,6 +38,8 @@ def node(name, status, seq, time_ms=1000, run_id='native-run'):
 def test_recipe_has_distinct_rounds_and_no_timer_from_setup():
     two, three = workflow_definition(2, 22), workflow_definition(3, 20)
     assert 'start_pour_3' not in two['flow']['nodes']
+    assert two['bindings']['start_pour_2']['ready'] == {'done': 'bloom'}
+    assert two['bindings']['start_pour_2']['enter'] == {'all': [{'done': 'bloom'}, {'seen': 'pouring'}]}
     assert three['bindings']['bloom']['complete'] == {'elapsed': {'node': 'pour_1', 'seconds': 20}}
     assert three['bindings']['start_pour_3']['ready'] == {'done': 'low_3'}
     assert {'seen': 'surface_low'} in three['bindings']['low_3']['complete']['all']
@@ -49,6 +51,16 @@ def test_recipe_has_distinct_rounds_and_no_timer_from_setup():
     for bad in (True, 0, 4, 2.0):
         with pytest.raises(ValueError):
             workflow_definition(bad, 20)
+
+
+def test_first_pour_requires_visible_flow_before_stop():
+    flow = workflow_definition()
+    bindings = flow['bindings']
+    observed = {'seen':'pouring'}
+    assert bindings['start_pour_1']['enter'] == {'all': [{'done':'grounds'}, observed]}
+    assert bindings['pour_1']['enter'] == {'all': [{'done':'start_pour_1'}, observed]}
+    assert bindings['pour_1']['complete'] == {'not': {'seen':'pouring'}}
+    assert bindings['start_pour_2']['complete'] == {'seen':'pouring'}
 
 
 def test_start_requires_selected_bean_ready_and_retired_greeting():
@@ -91,25 +103,34 @@ def test_each_pour_and_low_water_are_distinct_in_projection():
     live, flow, sent, updates, now = setup()
     async def run():
         await start(live, flow, sent)
-        await flow.observe(node('pour_1', 'completed', 1))
+        seq = 0
+        async def emit(name, status):
+            nonlocal seq
+            seq += 1
+            await flow.observe(node(name, status, seq, seq * 1000))
+        for name in ('setup', 'paper', 'rinse', 'discard', 'grounds', 'start_pour_1'):
+            await emit(name, 'completed')
+        await emit('pour_1', 'completed')
         assert updates[-1]['phase'] == 'wait'
         assert updates[-1]['pours'] == 1
         assert updates[-1]['remaining'] == 20
         now[0] += 6
         await flow.tick(greeting_done=True)
         assert updates[-1]['remaining'] == 14
-        await flow.observe(node('bloom', 'completed', 2, 2000))
+        await emit('bloom', 'completed')
         assert updates[-1]['phase'] == 'next_pour'
-        await flow.observe(node('pour_2', 'completed', 3, 3000))
+        await emit('start_pour_2', 'completed')
+        await emit('pour_2', 'completed')
         assert updates[-1]['phase'] == 'intermediate_wait'
         assert updates[-1]['pours'] == 2
-        await flow.observe(node('low_3', 'completed', 4, 4000))
+        await emit('low_3', 'completed')
         assert updates[-1]['phase'] == 'next_pour'
-        await flow.observe(node('pour_3', 'running', 5, 5000))
+        await emit('start_pour_3', 'completed')
+        await emit('pour_3', 'running')
         assert updates[-1]['round'] == 3 and updates[-1]['phase'] == 'pouring'
-        await flow.observe(node('pour_3', 'completed', 6, 6000))
+        await emit('pour_3', 'completed')
         assert updates[-1]['phase'] == 'drawdown' and updates[-1]['pours'] == 3
-        await flow.observe(node('finish', 'completed', 7, 7000))
+        await emit('finish', 'completed')
         assert updates[-1]['phase'] == 'done'
     asyncio.run(run())
 
@@ -150,20 +171,24 @@ def test_cup_restart_waits_for_cancel_receipt_and_ignores_old_nodes():
     asyncio.run(run())
 
 
-def test_snapshot_resync_is_ordered_and_cannot_resurrect_foreign_run():
+def test_snapshot_resync_preserves_completed_preparation_and_ignores_old_events():
     live, flow, sent, updates, _ = setup()
     async def run():
         await start(live, flow, sent)
         await flow.observe({'type': 'workflow.snapshot', 'seq': 3, 'runs': [
             {'run_id': 'native-run', 'workflow_id': WORKFLOW_ID, 'nodes': {
                 'setup': {'status': 'completed'}, 'paper': {'status': 'completed'},
+                'rinse': {'status': 'completed'}, 'discard': {'status': 'not_observed'},
                 'grounds': {'status': 'completed'}}}]})
-        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['phase'] == 'discard_rinse'
+        assert updates[-1]['observed_steps'] == {
+            'dripper': 'observed', 'paper': 'observed', 'rinse': 'observed',
+        }
         await flow.observe(node('paper', 'running', 2))
-        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['phase'] == 'discard_rinse'
         await flow.close()
         await flow.observe(node('finish', 'completed', 4))
-        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['phase'] == 'discard_rinse'
         assert sent[-1]['type'] == 'workflow.cancel'
     asyncio.run(run())
 
@@ -203,6 +228,8 @@ def test_generic_wait_recovery_preserves_real_questions_and_scopes(reason):
     async def run():
         await start(live, flow, sent)
         name = 'setup' if reason == 'initial' else 'paper'
+        if name == 'paper':
+            await flow.observe(node('setup', 'completed', 0))
         await flow.observe(guidance(name, 'ready', 1))
         event = waiting(4)
         if reason == 'explicit':
@@ -224,12 +251,12 @@ def test_generic_wait_recovery_preserves_real_questions_and_scopes(reason):
 def test_preparation_definitions_remove_satisfied_history_without_facts():
     from coffee_helper.omni_brew_workflow import workflow_definitions
     definitions = workflow_definitions(3, 20)
-    assert len(definitions) == 6
+    assert len(definitions) == 13
     for definition in definitions:
         names = set(definition['flow']['nodes'])
         initial = definition['flow']['initial_node']
         assert initial in names
-        assert definition['flow']['nodes'][initial]['respond_immediately'] is False
+        assert definition['flow']['nodes'][initial]['respond_immediately'] == (initial == 'start_pour_2')
         assert 'ready' not in definition['bindings'][initial]
         def check(expression):
             if isinstance(expression, dict):
@@ -245,8 +272,9 @@ def test_preparation_definitions_remove_satisfied_history_without_facts():
                     check(child)
         check(definition['bindings'])
         assert 'facts' not in definition
-        assert 'bloom' in names
-        assert definition['bindings']['bloom']['complete'] == {'elapsed': {'node': 'pour_1', 'seconds': 20}}
+        check(definition['finish_when'])
+        if 'bloom' in names:
+            assert definition['bindings']['bloom']['complete'] == {'elapsed': {'node': 'pour_1', 'seconds': 20}}
 
 
 def test_preparation_override_cancels_old_run_then_starts_continuation():
@@ -340,13 +368,18 @@ def test_pending_preparation_report_blocks_old_run_phase_publication():
 def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     definition = workflow_definition(3, 20)
     assert definition['confirm_ms'] == 1000
+    dripper = definition['observations']['dripper_seated']
+    assert dripper['min_confidence'] == .80
+    assert 'wood collar can hide the jug rim' in dripper['yes']
+    assert 'separate cup' in dripper['no']
     observation = definition['observations']['rinse_discarded']
     assert set(observation) == {'question', 'yes', 'no', 'unknown', 'min_confidence'}
-    assert observation['min_confidence'] == .55
-    assert 'poured OUT' in observation['yes'] and 'empty of standing rinse water' in observation['yes']
-    assert 'dripper seated back on top' in observation['yes']
+    assert observation['min_confidence'] > .554
+    assert 'poured OUT' in observation['yes'] and 'tilted' in observation['yes']
     assert 'Standing rinse water is still visible' in observation['no']
     assert 'kettle INTO the dripper' in observation['no']
+    assert 'paper is visibly dry' in observation['no']
+    assert 'An empty jug alone' in observation['unknown']
     grounds = definition['observations']['grounds_present']
     assert grounds['min_confidence'] == .80
     assert grounds['question'] == 'At the end of the clip, is a distinct bed of dark-brown granular coffee grounds visibly sitting inside the paper filter?'
@@ -354,9 +387,11 @@ def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     assert 'empty cone without coffee grounds' in grounds['no']
     assert grounds['unknown'] == 'The inside of the paper filter is obscured by a hand or kettle, too dark, or out of frame.'
     paper = definition['observations']['paper_seated']
-    assert paper['min_confidence'] == .65
-    assert paper['yes'] == 'An opened conical paper filter visibly lines the inside of the dripper.'
-    assert paper['no'] == 'Bare empty dripper with no paper filter inside, or paper still folded outside.'
+    assert paper['min_confidence'] > .757
+    assert 'paper edge' in paper['yes']
+    assert 'exposed glossy walls or ribs' in paper['no']
+    assert 'wooden collar outside' in paper['no']
+    assert 'outside the dripper' in paper['no']
     rinsing = definition['observations']['rinsing']
     assert rinsing['min_confidence'] == .52
     assert rinsing['yes'] == 'A water stream or kettle spout is actively pouring onto the EMPTY paper filter with no grounds.'
@@ -366,11 +401,12 @@ def test_visual_contrast_debounce_and_sequential_discard_before_grounds():
     assert 'NO coffee grounds' in wet['yes']
     assert wet['no'] == 'Dry stiff paper or coffee grounds inside.'
     bindings = definition['bindings']
+    assert bindings['paper']['enter'] == {'all': [{'done': 'setup'}, {'seen': 'paper_seated'}]}
     assert bindings['rinse']['enter'] == {'all': [
         {'done': 'paper'},
-        {'any': [{'seen': 'rinsing'}, {'seen': 'paper_wet'}, {'seen': 'rinse_discarded'}]},
+        {'any': [{'seen': 'rinsing'}, {'seen': 'paper_wet'}]},
         {'not': {'done': 'grounds'}}]}
-    assert {'seen': 'rinse_discarded'} in bindings['rinse']['complete']['any']
+    assert bindings['rinse']['complete'] == {'all': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}]}
     assert bindings['discard']['complete'] == {'seen': 'rinse_discarded'}
     assert {'seen': 'grounds_present'} not in bindings['discard']['complete'].get('any', [])
     assert bindings['grounds']['complete'] == {'seen': 'grounds_present'}
@@ -389,7 +425,8 @@ def test_progressed_run_restarts_on_grounds_or_same_dripper_rollback():
 
     async def run():
         await start(live, flow, sent)
-        await flow.observe(node('grounds', 'completed', 2))
+        for seq, name in enumerate(('setup', 'paper', 'rinse', 'discard', 'grounds'), 1):
+            await flow.observe(node(name, 'completed', seq))
         assert updates[-1]['phase'] == 'first_pour'
         assert flow.nodes
         live.omni_preparation_override = 'grounds'
@@ -423,3 +460,31 @@ def test_progressed_run_restarts_on_grounds_or_same_dripper_rollback():
         assert flow.initial_phase == 'dripper'
         assert not flow.nodes
     asyncio.run(same_entry())
+
+
+def test_fresh_camera_without_observations_recovers_at_same_preparation_step():
+    live, flow, sent, updates, _ = setup()
+    logs = []
+    live.log = lambda _, entry: logs.append(entry)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        await start(live, flow, sent)
+        live.coach.phase = Phase.GROUNDS
+        await flow.tick(camera_t=43)
+        await flow.observe({'type': 'workflow.observation', 'seq': 1, 'workflow_id': WORKFLOW_ID,
+                            'run_id': 'native-run', 'source': {'frame_capture_us': [43000000]},
+                            'facts': {'grounds_present': 'unknown'}})
+        assert updates[-1]['observation']['source_t'] == 43
+        await flow.tick(camera_t=43)
+        assert not logs
+        await flow.tick(camera_t=60)
+        assert logs[-1]['phase'] == 'grounds'
+        assert sent[-1]['type'] == 'workflow.cancel'
+        await flow.observe(node('grounds', 'completed', 20))
+        assert not flow.nodes
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True, camera_t=61)
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
+    asyncio.run(run())

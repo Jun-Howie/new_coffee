@@ -10,6 +10,7 @@ from .beans import BEANS, BY_ID, selected_bean
 from .domain import Coach,Recipe,Phase
 from . import __version__,rtc_voice,rtc_relay,rtc_omni,bean_dialogue
 from .bean_dialogue import bean_opening
+from .omni_brew_workflow import PREPARATION_STEPS, next_visual_action
 from .auth import AuthStore,COOKIE,LoginLimited,bounded_json,same_origin,secure_request
 from .recordings import RecordingStore
 from .config import ROOT
@@ -216,6 +217,7 @@ class Live:
         self.omni_voice=omni
         self.omni_video=omni
         self.omni_stage=omni
+        self.stage_live=settings.get('stage_live') is True
         self.omni_visual=None
         self.omni_preparation_override=None
         self.omni_workflow_paused=False
@@ -306,7 +308,7 @@ class Live:
         if self.preview_only:
             return
         limits={'transcript':2000,'reply':1200,'text':1200,'turn':80,'reason':160,'source':40,
-                'route':40,'action':80,'stage':40,'progress_id':160,'playback_id':120,
+                'call_id':160,'detail':160,'route':40,'action':80,'stage':40,'progress_id':160,'playback_id':120,
                 'utterance_kind':40,'key':80,'ai_status':40,'bean_id':100,'previous_bean_id':100,
                 'association':40,'utterance_id':120,'pcm_association':40,'node':64,'status':32,'phase':40}
         record={
@@ -336,6 +338,8 @@ class Live:
             elif key=='audio_bytes' and type(value) in (int,float) and math.isfinite(value) and 0<=value<=100000000:
                 record[key]=round(value)
             elif key=='attempt' and type(value) is int and 0<=value<=10:
+                record[key]=value
+            elif key=='round' and type(value) is int and 1<=value<=5:
                 record[key]=value
             elif key in ('accepted','selected','auto_announce','choosing_bean') and type(value) is bool:
                 record[key]=value
@@ -699,7 +703,7 @@ class Live:
         active_round=projection.get('round') if phase==Phase.POURING else None
         coach.pour_count=max(coach.pour_count,projection['pours'],active_round or 0)
         if phase==Phase.POURING:
-            if previous!=Phase.POURING:coach.pour_started=coach.clock
+            if coach.pour_started is None:coach.pour_started=coach.clock
             if self.first_pour_source_t is None:self.first_pour_source_t=coach.clock
         else:
             coach.pour_started=None
@@ -710,16 +714,18 @@ class Live:
                 coach.deadline=min(coach.deadline,deadline) if coach.deadline is not None else deadline
         else:
             coach.deadline=None
+        observed_steps=dict(projection.get('observed_steps',{}))
         if projection.get('status')=='completed':
-            step={'setup':'dripper','paper':'paper','rinse':'rinse','discard':'rinse_discarded',
-                  'grounds':'grounds','finish':'finish'}.get(projection.get('node'))
+            node=projection['node']
+            step='finish' if node=='finish' else PREPARATION_STEPS.get(node)
             if step:
-                coach.observed_steps[step]='observed'
-            if step=='rinse':
-                coach.rinsed=coach.quality_confirmed=True
-                coach.pending_actions.discard('paper_checked')
-            if step=='rinse_discarded':
-                coach.disposal_confirmed=True
+                observed_steps[step]='observed'
+        coach.observed_steps.update(observed_steps)
+        if 'rinse' in observed_steps:
+            coach.rinsed=coach.quality_confirmed=True
+            coach.pending_actions.discard('paper_checked')
+        if 'rinse_discarded' in observed_steps:
+            coach.disposal_confirmed=True
         if phase in (Phase.FIRST,Phase.POURING,Phase.WAIT,Phase.NEXT,Phase.BETWEEN,Phase.DRAIN,Phase.DONE):
             coach.powder_added=True
             coach.voice_preparation_pending=False
@@ -754,6 +760,7 @@ class Live:
         state['observation_age']=max(0.,self.coach.clock-self.coach.last_observed) if self.coach.last_observed>=0 else None
         if self.omni_stage:
             state['visual_source']='omni_resident'
+            state['next_action']=next_visual_action(self.coach)
             state['omni_workflow_paused']=self.omni_workflow_paused
             state['valid_reminders']=[]
         if self.voice_transport=='rtc':
@@ -885,9 +892,13 @@ class Live:
             elif kind=='detail.done' and self.detail_request and value.get('request_id')==self.detail_request['id']:
                 self.detail_event.set()
             elif kind=='manual':
+                action=str(value.get('action'))
                 try:
-                    self.coach.manual(str(value.get('action')),self.last_tick)
-                    if str(value.get('action')) in ('resume_observation','prepared','first_done','second_done','finish'):self.resume_needs_confirmation=False
+                    self.coach.manual(action,self.last_tick)
+                    if action in ('resume_observation','prepared','first_done','second_done','finish'):self.resume_needs_confirmation=False
+                    if self.omni_stage and action=='grounds_added':
+                        self.omni_preparation_override=self.coach.phase.value
+                        self.omni_visual=None
                 except ValueError:
                     await self.send({'type':'notice','text':'当前阶段不能确认完成，请先确认注水已结束。'})
                 await self.publish()
@@ -1049,7 +1060,8 @@ async def http_start(request:Request):
         raise HTTPException(503,'麦麦测试入口仅支持实时语音对话')
     try:
         bean=None if preview or experience else selected_bean(data.get('bean_id'))
-        recipe=Recipe() if preview else Recipe(pours=int(data.get('pours',2)),bloom_seconds=float(data.get('bloom',Recipe.bloom_seconds)))
+        default_bloom=30 if stage_live else Recipe.bloom_seconds
+        recipe=Recipe(pours=int(data.get('pours',2)),bloom_seconds=float(data.get('bloom',default_bloom)))
     except (ValueError,TypeError):raise HTTPException(400,'配方参数无效')
     if stage_live and (recipe.pours not in (2,3) or not 0 < recipe.bloom_seconds <= 120):
         raise HTTPException(400,'全屏冲煮需要两轮或三轮注水，并设置闷蒸时间')

@@ -93,6 +93,30 @@ def test_safe_cancel_requires_current_owner_and_stale_error_requests_recovery():
     assert len(sent) == 1, 'never cancel a newer response for an older suppressed one'
 
 
+def test_stale_cancel_error_still_recovers_after_native_playback_clear(monkeypatch):
+    now = 100
+    monkeypatch.setattr(rtc_omni.time, 'monotonic', lambda: now)
+    gate, session = rtc_omni.GuidanceGate(), live()
+
+    async def send(_):
+        pass
+
+    gate.allow(session, event('response.created'))
+    assert not gate.allow(session, event(text='我帮你确认一下这杯的状态。'))
+    asyncio.run(gate.cancel_blocked(event(), send))
+    assert not gate.handle_cancel_error({'type': 'playback.clear', 'epoch': 1, 'response_ids': ['r1']})
+    stale = {'type': 'error', 'message': 'Cancellation targets a stale response'}
+    assert not gate.handle_cancel_error({**stale, 'response_id': 'r2'})
+    assert not gate.handle_cancel_error({**stale, 'epoch': 2})
+    assert gate.handle_cancel_error(stale)
+
+    gate.allow(session, event('response.created', response='r2', revision=8))
+    assert not gate.allow(session, event(response='r2', revision=8, text='我帮你确认一下这杯的状态。'))
+    asyncio.run(gate.cancel_blocked(event(response='r2', revision=8), send))
+    now += gate.CANCEL_ERROR_WINDOW + 1
+    assert not gate.handle_cancel_error(stale)
+
+
 def test_terminal_does_not_promote_untrusted_arguments_or_old_candidate():
     gate, session = rtc_omni.GuidanceGate(), live()
     proposal = event('response.tool.call', arguments={'bean_id': rtc_omni.BEANS[0]['id']})

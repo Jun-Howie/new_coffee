@@ -38,6 +38,8 @@ def topic(text):
         return 'paper'
     if re.fullmatch(r'(?:(?:闷|焖)蒸)?(?:还要等多久|还剩多少秒|还剩几秒|还剩多久)[？?。]*', text.strip()):
         return 'remaining_time'
+    if re.search(r'(?:看[到见]|看清|确认|看看).{0,18}(?:[架加放]好.{0,4}滤杯|滤杯.{0,6}[架加放](?:好|稳)).{0,5}(?:吗|没有|[?？])', text):
+        return 'assembly'
     for name, pattern in _TOPICS:
         if re.fullmatch(_PREFIX + pattern + r'[？?。！!]*', text.strip()):
             return name
