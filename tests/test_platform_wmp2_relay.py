@@ -808,3 +808,87 @@ def test_platform_relay_reopens_audio_gate_after_fallback_timeout_and_reconnects
                and event.get('reason') == 'upstream_stuck_preparing' for event in logs)
     assert browser.close_code == 1012
 
+
+def test_is_custom_words_hallucination_filters_hotword_dumps_without_false_positives():
+    dump = '，'.join(rtc_omni.CUSTOM_WORDS)
+    assert rtc_omni.is_custom_words_hallucination(dump) is True
+    assert rtc_omni.is_custom_words_hallucination('滤纸，滤杯，分享壶，润纸水，手冲胡') is True
+    assert rtc_omni.is_custom_words_hallucination('我想喝柑橘绿茶，水洗埃塞俄比亚') is False
+    assert rtc_omni.is_custom_words_hallucination('滤纸、滤杯、分享壶我都放好了') is False
+    assert rtc_omni.is_custom_words_hallucination('手冲壶，分享壶，滤杯，滤纸，我都准备好了，开始吧') is False
+
+
+def test_direct_wmp2_provider_connects_directly_without_platform_ticket(monkeypatch):
+    monkeypatch.delenv('COFFEE_OMNI_URL', raising=False)
+    assert rtc_omni.direct_omni_endpoint() is None
+    direct_url = 'ws://36.103.198.225:20125/v1/realtime'
+    monkeypatch.setenv('COFFEE_OMNI_URL', direct_url)
+    assert rtc_omni.direct_omni_endpoint() == direct_url
+
+    relay = rtc_relay.RelaySession()
+    issued = relay.issue(
+        {'value': '', 'expires_at': int(time.time()) + 60, 'session_id': 'direct-cup'},
+        direct_url, 1, rtc_omni._DIRECT_WMP2_PROVIDER,
+    )
+    browser = _Browser(issued['client_secret']['value'])
+    live = SimpleNamespace(
+        id='cup', epoch=1, active=True, choosing_bean=True,
+        selected_bean=None,
+        omni_stage=True, omni_video=True, rtc_relay=relay,
+        coach=Coach(Recipe()),
+    )
+    logs = []
+    live.log = lambda _name, event: logs.append(event)
+
+    async def send(_value):
+        return None
+
+    live.send = send
+    seen = {}
+
+    async def handler(connection):
+        await connection.send(json.dumps({
+            'type': 'session.created', 'epoch': 0,
+            'capabilities': {'wmp2': True, 'output_media': ['json']},
+        }))
+        seen['init'] = json.loads(await connection.recv())
+        seen['config'] = json.loads(await connection.recv())
+        await connection.send(json.dumps({
+            'type': 'session.updated', 'epoch': 1, 'ready': False,
+            'session': {'video_enabled': False, 'output_media': 'json'},
+        }))
+        await connection.send(json.dumps({
+            'type': 'session.ready', 'epoch': 1, 'media_protocol': 'wmp2',
+        }))
+        seen['greeting'] = json.loads(await asyncio.wait_for(connection.recv(), 1))
+        await connection.close()
+
+    def fake_connect(url, **kwargs):
+        seen['url'] = url
+        seen['proxy'] = kwargs.get('proxy')
+        return _InProcessConnect(handler)
+
+    async def run():
+        monkeypatch.setattr(rtc_omni, 'connect', fake_connect)
+        await asyncio.wait_for(rtc_omni.serve(browser, live, lambda: None), 5)
+
+    asyncio.run(run())
+    assert seen['url'] == direct_url
+    assert seen['proxy'] is None
+    assert seen['init']['media_protocol'] == 'wmp2'
+    assert seen['greeting']['type'] == 'workflow.start'
+    assert any(event.get('type') == 'coffee.upstream.opened'
+               and event.get('direct_endpoint') == direct_url for event in logs)
+
+
+def test_omni_ssl_context_loads_custom_ca_for_wss_only(monkeypatch):
+    monkeypatch.delenv('COFFEE_OMNI_CA_CERT', raising=False)
+    assert rtc_omni.omni_ssl_context('wss://36.103.198.225:20125/v1/realtime') is None
+    called = {}
+    monkeypatch.setenv('COFFEE_OMNI_CA_CERT', '/tmp/custom-ca.pem')
+    monkeypatch.setattr(rtc_omni.ssl, 'create_default_context',
+                        lambda *, cafile=None: called.setdefault('cafile', cafile))
+    assert rtc_omni.omni_ssl_context('ws://36.103.198.225:20125/v1/realtime') is None
+    assert rtc_omni.omni_ssl_context('wss://36.103.198.225:20125/v1/realtime') == '/tmp/custom-ca.pem'
+    assert called['cafile'] == '/tmp/custom-ca.pem'
+

@@ -794,7 +794,7 @@ for (const reason of ['awaiting_native_input','awaiting_native_clear']) test(`${
   client.worklet({type:'playback.interrupt',epoch:1,id:'old',response_id:'r-old'});
   const deadline=client.interruptDeadline;
   client.handle({type:'coffee.playback.interrupt.result',epoch:1,utterance_id:'old',response_id:'r-old',accepted:false,reason});
-  assert.ok(timers.at(-1).delay>4000&&timers.at(-1).delay<=4500);
+  assert.ok(timers.at(-1).delay>1400&&timers.at(-1).delay<=1800);
   assert.equal(client.retiredResponses.size,0);assert.equal(client.units.size,2);
   assert.equal(messages.some(m=>m.type==='clear'),false);
   client.handle({type:'coffee.playback.interrupt.result',epoch:1,utterance_id:'old',response_id:'r-old',accepted:false,reason});
@@ -1217,4 +1217,45 @@ test('deferred video activation schedules warmup fallback before session.updated
     await client.disconnect();
     browser.restore();
   }
+});
+
+test('low-level speaker echo or room noise never triggers local playback hold', async () => {
+  const f = await speechProcessor();
+  const echo = Float32Array.from({length: 320}, (_, i) => .03 * Math.sin(2 * Math.PI * 300 * i / 16000));
+  const out = new Float32Array(320);
+  for (let i = 0; i < 12; i++) f.instance.process([[echo]], [[out]]);
+  assert.equal(f.instance.hold, null);
+  assert.equal(f.events.some(e => e.type === 'playback.hold' || e.type === 'playback.interrupt'), false);
+});
+
+test('provisional and committed ASR captions suppress custom_words hallucination dumps', () => {
+  const {client} = fixture();
+  const captions = [];
+  const chats = [];
+  client.on('userCaption', event => captions.push(event.text));
+  client.on('chat', messages => chats.push(...messages));
+
+  const dump = '滤纸，滤杯，分享壶，润纸水，手冲壶，咖啡粉，润湿滤纸，闷蒸，这支，柑橘绿茶，杏子红茶，水洗埃塞俄比亚，日晒埃塞俄比亚，邦比处理站，基拉卡处理站，平衡坚果，蜜处理巴西，达特拉庄园，黄卡杜艾，小熊';
+  client.handle({
+    type: 'input_audio_transcription.finalized',
+    epoch: 2,
+    source_identity: {epoch: 2, input_revision: 1},
+    record: {current: {start_sample: 0, end_sample: 16000, rejected: false, text: dump}},
+  });
+  client.handle({
+    type: 'input_audio_transcription.committed',
+    epoch: 2,
+    item_id: 'hallucination-1',
+    text: dump,
+  });
+  assert.deepEqual(captions, [], 'hotword dump never renders in userCaption');
+  assert.deepEqual(chats, [], 'hotword dump never emits user chat');
+
+  client.handle({
+    type: 'input_audio_transcription.finalized',
+    epoch: 2,
+    source_identity: {epoch: 2, input_revision: 2},
+    record: {current: {start_sample: 16000, end_sample: 32000, rejected: false, text: '我想喝柑橘绿茶，水洗埃塞俄比亚'}},
+  });
+  assert.deepEqual(captions, ['我想喝柑橘绿茶，水洗埃塞俄比亚']);
 });

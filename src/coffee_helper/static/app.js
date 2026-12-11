@@ -174,11 +174,14 @@ async function loadBeans() {
     const button=document.createElement('button');
     button.type='button';button.className='bean-option';button.dataset.beanId=bean.id;
     const clean=value=>typeof value==='string'?value.trim():'';
-    const title=document.createElement('strong');title.textContent=clean(bean.name);
+    const productName=clean(bean.productName);
+    const shortName=clean(bean.name);
+    const title=document.createElement('strong');title.textContent=productName||shortName;
     const flavorText=Array.isArray(bean.tastingNotes)?bean.tastingNotes.map(clean).filter(Boolean).join(' · '):'';
+    const subtitleParts=[productName&&shortName&&productName!==shortName?shortName:'',flavorText].filter(Boolean);
     const notes=document.createElement('span');notes.className='bean-card-notes';
-    if(flavorText)notes.textContent='风味｜'+flavorText;
-    button.append(title,...(flavorText?[notes]:[]));
+    if(subtitleParts.length)notes.textContent=subtitleParts.length>1?`${subtitleParts[0]}｜${subtitleParts[1]}`:'风味｜'+subtitleParts[0];
+    button.append(title,...(subtitleParts.length?[notes]:[]));
     button.onclick=()=>{
       if(choosingBean&&active&&!starting&&!stopping&&!beanActivation){
         globalThis._pageChoseBean=true;

@@ -5,6 +5,23 @@ import { Wmp2AudioUplink, Wmp2Clock, Wmp2PacketWriter, Wmp2VideoUplink, wallNow 
 const LEGACY_PROTOCOL = 'rt-261021-b573f6970e5d';
 const AUDIO_BACKPRESSURE_BYTES = 8 * 1024;
 const VIDEO_BACKPRESSURE_BYTES = 512 * 1024;
+const KNOWN_HOTWORDS = new Set([
+  '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
+  '这支', '柑橘绿茶', '杏子红茶',
+  '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
+  '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
+]);
+
+function isHotwordHallucination(text) {
+  if (typeof text !== 'string') return false;
+  const tokens = text.trim().split(/[，,、。；;！!？?\s]+/).filter(Boolean);
+  if (tokens.length < 4) return false;
+  let matched = 0;
+  for (const token of tokens) {
+    if (KNOWN_HOTWORDS.has(token)) matched++;
+  }
+  return matched >= 4 && (matched / tokens.length >= 0.75 || matched >= 6);
+}
 
 function pcm(values) {
   const bytes = new Uint8Array(values.length * 2);
@@ -335,17 +352,17 @@ export class OmniClient {
       }
       if (this.pendingInterrupt) return;
       this.pendingInterrupt = {epoch: this.epoch, response_id: unit.response_id, utterance_id: message.id};
-      this.interruptDeadline = performance.now() + 4500;
+      this.interruptDeadline = performance.now() + 1800;
       this.send({type: 'coffee.playback.interrupt', epoch: this.epoch,
         response_id: unit.response_id, utterance_id: message.id});
-      this.interruptTimer = setTimeout(() => this.releaseInterrupt(), 1800);
+      this.interruptTimer = setTimeout(() => this.releaseInterrupt(), 1200);
     } else if (message.type === 'playback.speech_end') {
       const pending = this.pendingInterrupt;
       if (!pending || pending.epoch !== message.epoch
           || pending.response_id !== message.response_id
           || pending.utterance_id !== message.id) return;
       clearTimeout(this.interruptTimer);
-      const remaining = Math.min(Math.max(0, this.interruptDeadline - performance.now()), 350);
+      const remaining = Math.min(Math.max(0, this.interruptDeadline - performance.now()), 250);
       if (remaining <= 0) this.releaseInterrupt();
       else this.interruptTimer = setTimeout(() => this.releaseInterrupt(), remaining);
     } else if (message.type === 'error') this.fail(Error(message.message));
@@ -488,6 +505,7 @@ export class OmniClient {
   provisionalCaption(event) {
     const current = event.record?.current;
     if (current?.rejected !== false || typeof current.text !== 'string' || !current.text) return;
+    if (isHotwordHallucination(current.text)) return;
     const identity = event.source_identity;
     const epoch = identity?.epoch ?? event.epoch ?? this.epoch;
     const scope = `${epoch}:${identity?.input_revision}`;
@@ -646,7 +664,7 @@ export class OmniClient {
     } else if (event.type === 'input_audio_transcription.committed') {
       this.resetCaption();
       const text = event.text || event.transcript || event.record?.current?.text;
-      if (typeof text === 'string') this.emit('chat', [{id: event.item_id || event.turn_id || event.utterance_id || event.id, role: 'user', content: text}]);
+      if (typeof text === 'string' && !isHotwordHallucination(text)) this.emit('chat', [{id: event.item_id || event.turn_id || event.utterance_id || event.id, role: 'user', content: text}]);
     } else if (event.type === 'chat.state') {
       const status = event.input === 'speaking' ? '正在倾听'
         : event.output === 'preparing' || event.output === 'tool' ? '思考中'

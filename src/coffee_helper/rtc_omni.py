@@ -46,6 +46,7 @@ _WMP2_HEADER = struct.Struct('>4sBBIdIfH')
 _APR1_HEADER = struct.Struct('>4sBHHh')
 _WMP2_STREAMS = {2: ('video', 2), 3: ('audio.pair', 1)}
 _PLATFORM_PROVIDER = 'omni-platform'
+_DIRECT_WMP2_PROVIDER = 'omni-direct-wmp2'
 _PLATFORM_PROTOCOL_ID = 'rt-261120-e6d88b3d8dd3'
 _PLATFORM_NOTICES = frozenset({
     'authentication_failed', 'authentication_unavailable',
@@ -253,8 +254,16 @@ def omni_endpoint():
     return value
 
 
+def direct_omni_endpoint():
+    """Return validated direct WS URL when COFFEE_OMNI_URL is explicitly set, else None."""
+    raw = os.environ.get('COFFEE_OMNI_URL', '').strip()
+    if not raw:
+        return None
+    return omni_endpoint()
+
+
 def omni_headers():
-    """Legacy diagnostic Bearer header; the platform path never calls this."""
+    """Bearer header for direct Omni endpoints; the platform path never calls this."""
     token = os.getenv('COFFEE_OMNI_TOKEN', '')
     if not isinstance(token, str):
         return {}
@@ -262,6 +271,16 @@ def omni_headers():
     if not token:
         return {}
     return {'Authorization': f'Bearer {token}'}
+
+
+def omni_ssl_context(url):
+    """Return an SSLContext backed by COFFEE_OMNI_CA_CERT for direct wss:// endpoints."""
+    if not isinstance(url, str) or not url.startswith('wss://'):
+        return None
+    ca_cert = os.getenv('COFFEE_OMNI_CA_CERT', '').strip()
+    if not ca_cert:
+        return None
+    return ssl.create_default_context(cafile=ca_cert)
 
 
 def wmp2_session_init(*, video_enabled):
@@ -434,6 +453,19 @@ CUSTOM_WORDS = [
     '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
     '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
 ]
+_CUSTOM_WORDS_SET = frozenset(CUSTOM_WORDS)
+_HOTWORD_SPLIT_RE = re.compile(r'[，,、。；;！!？?\s]+')
+
+
+def is_custom_words_hallucination(text):
+    """True when ASR leaks the session custom_words list verbatim into a transcript."""
+    if not isinstance(text, str):
+        return False
+    tokens = [token for token in _HOTWORD_SPLIT_RE.split(text.strip()) if token]
+    if len(tokens) < 4:
+        return False
+    matched = sum(1 for token in tokens if token in _CUSTOM_WORDS_SET)
+    return matched >= 4 and (matched / len(tokens) >= 0.75 or matched >= 6)
 
 _NEW_BEAN_ALIASES = {
     'ethiopia_bensa_washed_74158': (
@@ -609,7 +641,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
         'reply_release_hold_ms': 300,
         # Native d1 speech_present gate. Outer VAD, addressed_to_assistant and
         # surface_sentence_complete stay at the service defaults.
-        'decision_speech_threshold': 0.4,
+        'decision_speech_threshold': 0.3,
         'reasoning_effort': 'low', 'video_enabled': bool(getattr(live, 'omni_video', False)),
         'camera_view': 'device',
         'assistant_name': '', 'assistant_aliases': [],
@@ -654,6 +686,9 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '（如“柑橘绿茶吧”“选杏子红茶”“啊，我选平衡坚果”）；'
             '“埃塞”、“埃塞俄比亚”和“74158”同时指向水洗和日晒两款，绝不能用它们单独选定任何一款。'
             '遇到这种未消歧说法，只问用户要水洗的柑橘绿茶，还是日晒的杏子红茶。'
+            '介绍豆单时要极简，直接用豆名加核心风味快速说完：'
+            '《水洗埃塞俄比亚》是柑橘、绿茶风味，《日晒埃塞俄比亚》是杏子、红茶风味，《蜜处理巴西》是平衡坚果风味。'
+            '不要主动展开产地、处理站、海拔或长段口感；只有用户追问某款豆子详情时，再结合豆单详细介绍。'
             '想要柑橘、柚子、绿茶或清爽明亮口感时推荐柑橘绿茶；杏子、甜橙、红茶或果香甜感时推荐杏子红茶；'
             '果脯、坚果、平衡、低酸或醇厚时推荐平衡坚果。一次只推荐一款并完整说出展示名。'
             'evidence摘取原话中支撑选豆的逐字片段，不要改写，也不要要求固定句式。'
@@ -1262,6 +1297,9 @@ def bean_language(text):
         r'74158|七四一五八|埃塞俄比亚|埃塞|巴西)(?:之汁|这汁|这枝|这知)',
         r'\1这支', text)
     text = text.replace('那只', '那支')
+    text = re.sub(
+        r'我想是(?=(?:第[一二三123]|[一二三123]号|这[支只款]|那[支只款]|柑橘绿茶|杏子红茶|平衡坚果|水洗|日晒|蜜处理|巴西|埃塞))',
+        '我想试', text)
     if re.fullmatch(r'确确(?:认|定)[。！!]*', text):
         text = text[1:]
     return text
@@ -1980,7 +2018,7 @@ def _rescuable_bean_choice(live, current, assistant_text):
         normalized = bean_language(raw)
         explicit_intent = (
             bool(_ORDER_VERB.search(normalized))
-            or bool(re.search(r'选择|选用|试一?试|试一下|尝一?尝|尝一下|安排|就(?:这|那|第|[一二三123])', normalized))
+            or bool(re.search(r'选择|选用|试一?[试下]|尝一?[尝下]|想[试是](?:一?[试下])?|安排|就(?:这|那|第|[一二三123])', normalized))
             or bean_dialogue.interpret(selection_command(raw), proposed)[0] == candidate
         )
         if not explicit_intent:
@@ -3745,20 +3783,27 @@ async def serve(ws, live, check):
             raise ValueError('Missing Omni connection ticket')
         marker, pending = relay.consume(
             query[0][1], pending_hint.endpoint, live.epoch, pending_hint.provider)
-        platform = pending.provider == _PLATFORM_PROVIDER
+        direct_wmp2 = pending.provider == _DIRECT_WMP2_PROVIDER
+        platform = pending.provider in (_PLATFORM_PROVIDER, _DIRECT_WMP2_PROVIDER)
         epoch = live.epoch
         await ws.accept()
         upstream_connect_started = time.monotonic()
-        if platform:
+        if pending.provider == _PLATFORM_PROVIDER:
             ticket = omni_platform.EphemeralTicket(
                 session_id=pending.session_id, value=pending.secret,
                 expires_at=pending.expires_at)
             connection = _platform_connect(ticket)
         else:
-            connection = connect(
-                omni_endpoint(), proxy=None, compression=None,
-                max_size=UPSTREAM_MAX_BYTES, additional_headers=omni_headers() or None,
-                max_queue=4, open_timeout=10, close_timeout=3)
+            target_url = pending.endpoint if direct_wmp2 else omni_endpoint()
+            ssl_ctx = omni_ssl_context(target_url)
+            connect_kwargs = {
+                'proxy': None, 'compression': None,
+                'max_size': UPSTREAM_MAX_BYTES, 'additional_headers': omni_headers() or None,
+                'max_queue': 4, 'open_timeout': 10, 'close_timeout': 3,
+            }
+            if ssl_ctx is not None:
+                connect_kwargs['ssl'] = ssl_ctx
+            connection = connect(target_url, **connect_kwargs)
         async with connection as upstream:
             started = last_seen = time.monotonic()
             configuration_sent_at = session_updated_at = bootstrap_forwarded_at = ready_at = None
@@ -3822,7 +3867,8 @@ async def serve(ws, live, check):
 
             milestone('coffee.upstream.opened', started,
                       connect_ms=elapsed(started, upstream_connect_started),
-                      **({'platform_session_id': ticket.session_id} if platform else {}))
+                      **({'platform_session_id': ticket.session_id} if pending.provider == _PLATFORM_PROVIDER
+                         else {'direct_endpoint': pending.endpoint} if direct_wmp2 else {}))
 
             async def send_browser(raw):
                 async with browser_write_lock:
@@ -4118,13 +4164,26 @@ async def serve(ws, live, check):
                     elif kind == 'input_audio_transcription.finalized':
                         row = ((event.get('record') or {}).get('current')
                                if isinstance(event.get('record'), dict) else None)
+                        finalized_text = str(row.get('text') or '') if isinstance(row, dict) else ''
+                        if is_custom_words_hallucination(finalized_text):
+                            live.log('omni-events.jsonl', {
+                                'type': 'coffee.asr.hallucination_filtered',
+                                'epoch': event.get('epoch'),
+                                'item_id': event.get('item_id'),
+                                'stage': event.get('stage'),
+                                'text': finalized_text[:120],
+                                'at': time.time(),
+                                'received_after_open_ms': elapsed(received, started),
+                            })
+                            last_seen = time.monotonic()
+                            continue
                         live.log('omni-events.jsonl', {
                             'type': kind, 'epoch': event.get('epoch'),
                             'item_id': event.get('item_id'), 'stage': event.get('stage'),
                             'reason': event.get('reason'),
                             'recipient_verified': event.get('recipient_verified'),
                             'rejected': row.get('rejected') if isinstance(row, dict) else None,
-                            'text': str(row.get('text') or '')[:120] if isinstance(row, dict) else '',
+                            'text': finalized_text[:120],
                             'at': time.time(),
                             'received_after_open_ms': elapsed(received, started),
                         })
@@ -4225,8 +4284,29 @@ async def serve(ws, live, check):
                         if platform and ready:
                             await greeting.maybe_start()
                     elif kind == 'input_audio_transcription.committed':
-                        if not live.choosing_bean and live.selected_bean is not None and bean_confirmed_at is not None:
-                            post_bean_user_turn = True
+                        committed_text = (
+                            event.get('text') or event.get('transcript')
+                            or ((event.get('record') or {}).get('current') or {}).get('text')
+                            if isinstance(event.get('record'), dict)
+                            else (event.get('text') or event.get('transcript'))
+                        )
+                        if is_custom_words_hallucination(committed_text):
+                            live.log('omni-events.jsonl', {
+                                'type': 'coffee.asr.hallucination_filtered',
+                                'epoch': event.get('epoch'),
+                                'item_id': event.get('item_id'),
+                                'stage': 'committed',
+                                'text': str(committed_text)[:120],
+                                'at': time.time(),
+                                'received_after_open_ms': elapsed(received, started),
+                            })
+                            last_seen = time.monotonic()
+                            continue
+                        was_post_bean = (
+                            not live.choosing_bean
+                            and live.selected_bean is not None
+                            and bean_confirmed_at is not None
+                        )
                         await committed(live, event, connection=marker, heard_scope=heard_scope)
                         heard_scope = None
                         if event.get('item_id') in getattr(live, '_omni_duplicate_items', ()):
@@ -4237,6 +4317,8 @@ async def serve(ws, live, check):
                                 gate.checked[dup_key] = phase_now
                             last_seen = time.monotonic()
                             continue
+                        if was_post_bean:
+                            post_bean_user_turn = True
                         gate.note_input(live, event)
                     elif kind == 'response.tool.call':
                         result = await gate.dispatch_tool(live, event, connection=marker)
@@ -4397,9 +4479,9 @@ async def serve(ws, live, check):
                         )
                         if ((post_bean_spoke and output_state == 'idle' and browser_playback_idle)
                                 or (not post_bean_spoke and waited >= 3.5 and output_state == 'idle' and interruptions.active is None)
-                                or post_bean_user_turn
-                                or (waited >= 26.0 and browser_playback_idle)
-                                or waited >= 40.0):
+                                or (post_bean_user_turn and output_state == 'idle' and browser_playback_idle)
+                                or (waited >= 26.0 and output_state == 'idle' and browser_playback_idle)
+                                or waited >= 90.0):
                             video_activation_sent = True
                             milestone('coffee.video.activation_requested', now_mono, waited_s=round(waited, 2))
                             await send_browser(json.dumps({'type': 'coffee.video.activate'}))

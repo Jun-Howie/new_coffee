@@ -337,7 +337,7 @@ def test_custom_words_leave_room_for_the_assistant_name():
     live = session()
     session_config = rtc_omni.configuration(live)['session']
     assert session_config['custom_words'] == list(words)
-    assert session_config['decision_speech_threshold'] == 0.4
+    assert session_config['decision_speech_threshold'] == 0.3
     assert session_config['assistant_name'] == ''
     assert session_config['assistant_aliases'] == []
     assert len(words) <= 50

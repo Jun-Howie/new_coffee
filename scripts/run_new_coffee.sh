@@ -86,20 +86,20 @@ export COFFEE_OMNI_VIDEO="${COFFEE_OMNI_VIDEO:-1}"
 export COFFEE_OMNI_LIP_SYNC="${COFFEE_OMNI_LIP_SYNC:-1}"
 export COFFEE_OMNI_SKIP_WARMUP="${COFFEE_OMNI_SKIP_WARMUP:-1}"
 
-# Ensure Lizi Omni platform traffic bypasses local HTTP/HTTPS proxy env vars.
+# Ensure Lizi Omni traffic bypasses local HTTP/HTTPS proxy env vars.
 _LIZI_NO_PROXY="api.lizilizi.com,lizilizi.com,.lizilizi.com,127.0.0.1,localhost"
+if [[ -n "${COFFEE_OMNI_URL:-}" ]]; then
+  _DIRECT_HOST="${COFFEE_OMNI_URL#*://}"
+  _DIRECT_HOST="${_DIRECT_HOST%%/*}"
+  _DIRECT_HOST="${_DIRECT_HOST%%:*}"
+  if [[ -n "$_DIRECT_HOST" ]]; then
+    _LIZI_NO_PROXY="${_LIZI_NO_PROXY},${_DIRECT_HOST}"
+  fi
+fi
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$_LIZI_NO_PROXY"
 export no_proxy="${no_proxy:+$no_proxy,}$_LIZI_NO_PROXY"
 
-# Production always uses the fixed HTTPS/WSS platform origins. Ignore stale
-# direct-WebSocket settings so an old shell or .env cannot silently restore a
-# tunnel on a normal launch.
-if [[ -n "${COFFEE_OMNI_URL+x}" || -n "${COFFEE_OMNI_TOKEN+x}" ]]; then
-  echo "提示: COFFEE_OMNI_URL / COFFEE_OMNI_TOKEN 已废弃，本次启动将忽略。" >&2
-fi
-unset COFFEE_OMNI_URL COFFEE_OMNI_TOKEN
-
-if [[ -z "${COFFEE_OMNI_API_KEY:-}" ]]; then
+if [[ -z "${COFFEE_OMNI_URL:-}" && -z "${COFFEE_OMNI_API_KEY:-}" ]]; then
   echo "警告: 未配置 COFFEE_OMNI_API_KEY。页面仍会启动，但无法获取 Lizi Omni 临时凭证。" >&2
   echo "      请在 $REPO_ROOT/.env 中配置平台 API Key。" >&2
 fi
@@ -155,7 +155,11 @@ if [[ "${USER_COUNT:-0}" == "0" ]]; then
 fi
 
 echo "new_coffee  http://${COFFEE_HOST}:${COFFEE_PORT}/stage"
-echo "Omni       https://api.lizilizi.com (WMP2)"
+if [[ -n "${COFFEE_OMNI_URL:-}" ]]; then
+  echo "Omni       ${COFFEE_OMNI_URL} (WMP2 direct)"
+else
+  echo "Omni       https://api.lizilizi.com (WMP2)"
+fi
 echo "数据目录   ${COFFEE_ROOT_ABS}"
 cd "$REPO_ROOT"
 "$PYTHON" "$REPO_ROOT/scripts/start_server.py"

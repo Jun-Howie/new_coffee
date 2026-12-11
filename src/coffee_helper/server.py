@@ -68,7 +68,8 @@ class PrecompressedStaticFiles(StaticFiles):
 async def lifespan(app):
     app.state.omni_warmup={'status':'skipped','elapsed_ms':0}
     if rtc_voice.configuration() is not None and 'PYTEST_CURRENT_TEST' not in os.environ:
-        asyncio.create_task(omni_platform.prewarm_connection())
+        if not rtc_omni.direct_omni_endpoint():
+            asyncio.create_task(omni_platform.prewarm_connection())
         if os.getenv('COFFEE_OMNI_SKIP_WARMUP')!='1':
             started=time.monotonic()
             ok=await rtc_omni.warm_prefix(timeout=30.)
@@ -227,6 +228,15 @@ async def rtc_token(identifier:str,request:Request,response:Response):
     epoch=live.epoch
     relay.minting=True
     try:
+        direct_url=rtc_omni.direct_omni_endpoint()
+        if direct_url:
+            check()
+            if not live.omni_voice or live.epoch!=epoch or relay.active is not None:
+                raise HTTPException(409,'实时语音会话已更新，请重新连接')
+            response.headers['Cache-Control']='no-store'
+            return relay.issue({'value':'','expires_at':int(time.time())+rtc_relay.HANDLE_SECONDS,
+                                'session_id':f'direct-{live.id}'},
+                               direct_url,epoch,rtc_omni._DIRECT_WMP2_PROVIDER)
         try:
             ticket=await omni_platform.fetch_client_secret()
         except omni_platform.TicketError as error:
@@ -1181,7 +1191,7 @@ async def http_start(request:Request):
     http_lives[identifier]=bridge;sessions.add(identifier)
     result={'type':'ready','bean':bean,'session':identifier,'epoch':1,'preview_fps':2,'preview_side':480,'transport':'https_poll','voice_transport':bridge.live.voice_transport,'choosing_bean':bridge.live.choosing_bean}
     if bridge.live.omni_voice:
-        if 'PYTEST_CURRENT_TEST' not in os.environ:
+        if 'PYTEST_CURRENT_TEST' not in os.environ and not rtc_omni.direct_omni_endpoint():
             asyncio.create_task(omni_platform.prewarm_connection())
         opening=bean_dialogue.OPENING if experience else bridge.live.bean_opening
         rtc_session_config={'videoEnabled':bridge.live.omni_video}

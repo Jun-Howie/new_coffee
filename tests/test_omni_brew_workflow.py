@@ -645,7 +645,8 @@ def test_single_node_workflow_definitions_isolate_each_step_observations():
     assert defs[WORKFLOW_ID + '-rinse']['bindings']['rinse']['complete'] == {
         'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}, {'seen': 'grounds_present'}],
     }
-    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.74
+    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.86
+    assert defs[WORKFLOW_ID + '-paper']['confirm_ms'] == 2000
     assert 'bare spiral ribs' in defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['no']
     assert defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['min_confidence'] == 0.56
     assert 'An empty jug alone' not in defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['unknown']

@@ -113,7 +113,7 @@ class DuplexAudio extends AudioWorkletProcessor {
   }
   resume() {
     if (this.hold) this.port.postMessage({type: 'playback.hold', id: this.hold.id, held: false});
-    this.hold = null; this.speechRun = 0; this.cooldown = 30;
+    this.hold = null; this.speechRun = 0; this.cooldown = 50;
   }
   inspectSpeech(input) {
     // High-pass energy after browser AEC rejects DC/rumble. A candidate only
@@ -124,11 +124,11 @@ class DuplexAudio extends AudioWorkletProcessor {
     if (++this.speechSamples < sampleRate * .02) return;
     const rms = Math.sqrt(this.speechEnergy / this.speechSamples);
     this.speechEnergy = 0; this.speechSamples = 0;
-    const speech = !this.inputMuted && rms > Math.max(.018, this.noiseFloor * 3);
+    const speech = !this.inputMuted && rms > Math.max(.035, this.noiseFloor * 4);
     if (this.hold) {
       if (this.hold.confirmed) {
         this.hold.silence = speech ? 0 : (this.hold.silence || 0) + 1;
-        if (!this.hold.speechEnded && this.hold.silence >= 45) {
+        if (!this.hold.speechEnded && this.hold.silence >= 25) {
           this.hold.speechEnded = true;
           this.port.postMessage({type: 'playback.speech_end', id: this.hold.id,
             response_id: this.hold.response_id, epoch: this.hold.epoch});
@@ -148,7 +148,7 @@ class DuplexAudio extends AudioWorkletProcessor {
     if (this.cooldown) {this.cooldown--; return;}
     const unit = this.units.get(this.order[0]);
     if (!unit?.audible || !this.outputGain || this.starved || this.inputMuted) {
-      if (!speech) this.noiseFloor = .98 * this.noiseFloor + .02 * Math.min(rms, .01);
+      if (!speech) this.noiseFloor = .98 * this.noiseFloor + .02 * Math.min(rms, .02);
       this.speechRun = 0; return;
     }
     this.speechRun = speech ? this.speechRun + 1 : 0;

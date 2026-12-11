@@ -245,7 +245,7 @@ def workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
 
 SINGLE_NODE_MIN_CONFIDENCE = {
     'dripper_seated': 0.76,
-    'paper_seated': 0.74,
+    'paper_seated': 0.86,
     'rinsing': 0.50,
     'paper_wet': 0.50,
     'rinse_discarded': 0.56,
@@ -257,12 +257,14 @@ SINGLE_NODE_MIN_CONFIDENCE = {
 SINGLE_NODE_OBSERVATION_HINTS = {
     'paper_seated': {
         'yes': (
-            'A white, cream, or tan conical paper filter is seated inside the dripper, '
-            'lining its inner cone walls or showing a paper rim/edge inside or above the dripper.'
+            'A separate paper filter cone is clearly seated inside the dripper, showing a distinct '
+            'paper rim/edge rising above or separate from the ceramic rim, or a visible folded paper '
+            'seam covering the inner spiral ribs.'
         ),
         'no': (
-            'An empty clear, translucent, or ceramic dripper showing bare spiral ribs, '
-            'glossy inner walls, or the open bottom hole without an opaque conical paper liner.'
+            'An empty white, clear, translucent, or ceramic dripper showing bare spiral ribs, '
+            'glossy white inner ceramic walls, or the open bottom hole without a separate protruding '
+            'paper edge or folded paper seam.'
         ),
     },
     'rinsing': {
@@ -376,6 +378,10 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
                 {'all': [{'seen': 'dripper_seated'}, {'not': {'seen': 'vessel_open'}}]},
                 {'seen': 'grounds_present'},
             ]}
+        elif name == 'paper':
+            # Require 2 consecutive seconds of high-confidence paper_seated=yes so an
+            # empty white ceramic V60 dripper never false-triggers on a single frame.
+            definition['confirm_ms'] = 2000
         elif name.startswith('pour_'):
             # Require 2 consecutive seconds of pouring=no to avoid single-frame
             # hand/kettle occlusion cutting a pour short into bloom.

@@ -493,11 +493,11 @@
       "min_confidence": 0.8
     },
     "paper_seated": {
-      "question": "What color and shape covers the INSIDE of the dripper opening, above the bottom? Ignore any band around the outside of the dripper.",
-      "yes": "A tan, beige or white paper funnel visibly covers the inner walls, with a separate paper edge above the rigid rim or a folded seam inside the opening.",
-      "no": "Bare exposed glossy walls or ribs lead down into a dark or transparent open center, even when there is a brown wooden collar outside. Paper held in a hand outside the dripper is also no.",
-      "unknown": "No visible dripper opening, or the liner cannot be distinguished from the rigid cone itself.",
-      "min_confidence": 0.82
+      "question": "Is a separate paper filter clearly seated INSIDE the dripper? A white ceramic dripper by itself is EMPTY. Ignore any band around the outside of the dripper.",
+      "yes": "A separate tan, beige, or white paper filter cone visibly covers the inner ribs, with a distinct paper edge protruding above the rigid ceramic rim or a clear folded paper seam inside.",
+      "no": "An empty white ceramic or clear dripper with bare exposed glossy walls or ribs, even when the ceramic interior itself is white or there is a wooden collar outside. Paper held in a hand outside the dripper is also no.",
+      "unknown": "No visible dripper opening, or the paper liner cannot be clearly distinguished from the white ceramic cone itself.",
+      "min_confidence": 0.86
     },
     "rinsing": {
       "question": "Is the kettle spout positioned over the EMPTY paper filter for rinsing, not over coffee grounds?",
