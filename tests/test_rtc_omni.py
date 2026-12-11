@@ -2194,5 +2194,34 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
         now[0] = 605.1
         await checkin.tick(ready=True, greeting_clear=True)
         assert sent and sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        # Complete first check-in and verify continuous 5s repeat check-ins keep guiding via backend workflow
+        req1 = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': req1,
+                               'result': {'run_id': 'wf-cont-1', 'state': 'running'}})
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-1',
+                               'status': 'published', 'response_id': 'workflow-cont-1'})
+        now[0] = 607.0
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-1', 'status': 'delivered'})
+        cancel1 = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': cancel1, 'result': {'status': 'cancelled'}})
+        now[0] = 612.1
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert checkin.phase_attempts == 2
+
+        # Also verify _omni_pending_workflow_reminder immediately triggers backend workflow without browser TTS
+        req2 = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': req2,
+                               'result': {'run_id': 'wf-cont-2', 'state': 'running'}})
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-2', 'status': 'delivered'})
+        cancel2 = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': cancel2, 'result': {'status': 'cancelled'}})
+        live._omni_pending_workflow_reminder = (live.epoch, coach.phase.value, '把15克咖啡粉倒进滤杯并拍平。')
+        now[0] = 613.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert live._omni_checkin_override == '把15克咖啡粉倒进滤杯并拍平。'
 
     asyncio.run(run_timer())

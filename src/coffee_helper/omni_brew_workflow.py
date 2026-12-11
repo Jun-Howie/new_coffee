@@ -869,6 +869,11 @@ class BrewWorkflow:
         if self.guidance_status.get(node) == 'ready' and self.input_speaking:
             self.deferred_quiet_nodes.add(node)
             self.last_voice_busy_at = time.monotonic()
+        self.live._omni_pending_workflow_reminder = (
+            getattr(self.live, 'epoch', 0),
+            self.cup.phase.value,
+            action['instruction'],
+        )
         notify = getattr(self.live, 'send', None)
         if callable(notify):
             await notify({'type': 'workflow_voice_fallback',

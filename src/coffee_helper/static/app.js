@@ -62,7 +62,6 @@ const rtc=new RTCVoice({request:api,
   },
   onLipFrame:event=>guide?.setLipFrame52?.(event?.blendshapes ?? null),
   onPlayback:event=>{
-    if(event.type==='start')cancelFallback();
     guide?.onRtcPlayback?.(event);
     if(active&&rtcOwnsAudio()&&(event?.type==='start'||event?.type==='end')&&typeof event.playbackId==='string'){
       send({type:'rtc_playback',state:event.type,playback_id:event.playbackId,utterance_kind:event.kind,
@@ -277,35 +276,7 @@ function localTimers(){
   if(connectionInterrupted||currentState.connection_gap)return;
   if(timer)$('timer').innerHTML=Math.ceil(Math.max(0,timer.deadline-t))+'<small>秒</small>';
 }
-let fallbackSpeech = null;
-const spokenFallbacks = new Set();
-function cancelFallback() {
-  if (fallbackSpeech) {
-    clearTimeout(fallbackSpeech.timeout);
-    if (fallbackSpeech.started) window.speechSynthesis?.cancel();
-  }
-  fallbackSpeech = null;
-}
-function speakFallback(message) {
-  if (message.session !== sessionId || message.epoch !== epoch || message.phase !== currentState.phase ||
-      spokenFallbacks.has(message.id) || !window.speechSynthesis) return;
-  cancelFallback();
-  const speech = new SpeechSynthesisUtterance(message.text);
-  speech.lang = 'zh-CN';
-  spokenFallbacks.add(message.id);
-  fallbackSpeech = {speech, phase: message.phase};
-  speech.onend = speech.onerror = () => {
-    if (fallbackSpeech?.speech === speech) fallbackSpeech = null;
-  };
-  const reminder = fallbackSpeech;
-  reminder.timeout = setTimeout(() => {
-    if (fallbackSpeech !== reminder || !active || currentState.phase !== reminder.phase) return;
-    reminder.started = true;
-    window.speechSynthesis.speak(speech);
-  }, 2500);
-}
 function state(value){
-  if (fallbackSpeech && value.phase !== fallbackSpeech.phase) cancelFallback();
   const revision=Number.isInteger(value.bean_selection_revision)?value.bean_selection_revision:0;
   if(authoritativeBean&&revision<beanSelectionRevision)value={...value,bean:authoritativeBean,bean_selection_revision:beanSelectionRevision};
   else beanChangeAllowed=value.bean_change_allowed===true;
@@ -651,7 +622,6 @@ function applyCupRestart(m){
   if(!active)return;
   if(Number.isInteger(m.revision)&&m.revision<beanSelectionRevision)return;
   if(Number.isInteger(m.revision))beanSelectionRevision=m.revision;
-  cancelFallback();spokenFallbacks.clear();
   currentState={};displayed.clear();
   beanSelectedAt=m.bean?performance.now():null;brewTimingSent=false;$('brewElapsed').hidden=true;
   if(m.choosing_bean||!m.bean){
@@ -679,7 +649,6 @@ function handle(m){
   if(m.type==='cup_restarted'){applyCupRestart(m);return;}
   if(m.type==='stage_demo'){guide?.demonstrateStage?.(m.stage_id, m);return;}
   if(m.type==='workflow_voice_fallback'&&active&&typeof m.id==='string'&&typeof m.text==='string'){
-    speakFallback(m);
     recording?.log('voice.backend_unavailable',{reason:'workflow_audio_missing',id:m.id,text:m.text});
     $('voiceAnswer').textContent=m.text;
     guide?.syncSpeechStage?.(m.text);
@@ -702,7 +671,6 @@ function handle(m){
 async function stop(reason='user_stop'){
   if(stopping)return stopping;
   stopping=(async()=>{
-    cancelFallback();spokenFallbacks.clear();
     ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;cameraHardwareZoomActive=false;
     stopAutoRoi();
     selectRoi(false);

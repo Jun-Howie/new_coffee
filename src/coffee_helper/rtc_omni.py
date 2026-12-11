@@ -781,8 +781,8 @@ def greeting_workflow():
 
 IDLE_CHECKIN_WORKFLOW_ID = 'coffee-idle-checkin'
 IDLE_CHECKIN_SECONDS = 5.0
-IDLE_CHECKIN_REPEAT_SECONDS = 7.0
-IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 12.0
+IDLE_CHECKIN_REPEAT_SECONDS = 5.0
+IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 5.0
 IDLE_DONE_ANNOUNCE_DELAY_SECONDS = 0.8
 _VISUAL_UNCERTAIN_PHASES = frozenset({'paper', 'rinse'})
 _CHECKIN_PREP_ACTIONS = {
@@ -846,7 +846,9 @@ def checkin_prompt_for(live, attempt=1):
             return '就选' + candidate['name'] + '吗？'
         if attempt == 1:
             return '水洗埃塞俄比亚，日晒埃塞俄比亚，蜜处理巴西，想喝哪一款？'
-        return '还在挑豆子吗？告诉我你喜欢的风味吧。'
+        if attempt == 2:
+            return '还在挑豆子吗？告诉我你喜欢的风味吧。'
+        return '可以说第一款、第二款或第三款，想喝清爽果香还是坚果甜感？'
     coach = getattr(live, 'coach', None)
     phase = getattr(getattr(coach, 'phase', None), 'value', None)
     if phase == 'done':
@@ -866,33 +868,53 @@ def checkin_prompt_for(live, attempt=1):
     current_index = min(max(0, pour_count - 1), len(pours) - 1)
     pouring_target = _format_recipe_number(sum(pours[:current_index + 1]))
     if phase in ('acquire', 'dripper'):
-        return ('滤杯架在分享壶上了吗？放稳告诉我。'
-                if attempt == 1 else '滤杯架稳了吗？放好说一声。')
+        if attempt == 1:
+            return '滤杯架在分享壶上了吗？放稳告诉我。'
+        if attempt == 2:
+            return '滤杯架稳了吗？放好说一声。'
+        return '把滤杯架到分享壶上就行，放好了告诉我一声。'
     if phase == 'paper':
         if attempt == 1:
             return '滤纸放进滤杯了吗？放好告诉我一声。'
-        return '滤纸放好了吗？说一声放好了就行。'
+        if attempt == 2:
+            return '滤纸放好了吗？说一声放好了就行。'
+        return '把滤纸折边撑开放进滤杯，放好跟我说一声。'
     if phase == 'rinse':
         if attempt == 1:
             return '滤纸润湿好了吗？润好告诉我一声。'
-        return '滤纸润湿完成了吗？说一声润湿好了就行。'
+        if attempt == 2:
+            return '滤纸润湿完成了吗？说一声润湿好了就行。'
+        return '沿杯壁绕圈把滤纸冲湿贴合，润好了告诉我一声。'
     if phase == 'discard_rinse':
-        return ('润纸水倒掉，滤杯放回去了吗？'
-                if attempt == 1 else '润纸水倒掉放好滤杯了吗？')
+        if attempt == 1:
+            return '润纸水倒掉，滤杯放回去了吗？'
+        if attempt == 2:
+            return '润纸水倒掉放好滤杯了吗？'
+        return '记得把分享壶里的润纸水倒掉再架回滤杯，好了说一声。'
     if phase == 'grounds':
-        return (f'{dose}克咖啡粉倒进滤杯了吗？'
-                if attempt == 1 else '咖啡粉倒好了吗？倒好说一声。')
+        if attempt == 1:
+            return f'{dose}克咖啡粉倒进滤杯了吗？'
+        if attempt == 2:
+            return '咖啡粉倒好了吗？倒好说一声。'
+        return f'把{dose}克咖啡粉倒进滤杯轻轻拍平，倒好告诉我。'
     if phase == 'first_pour':
         first_target = _format_recipe_number(pours[0])
-        return (f'开始第一段注水了吗？注到{first_target}克停水。'
-                if attempt == 1 else f'第一段注水开始了吗？到{first_target}克停。')
+        if attempt == 1:
+            return f'开始第一段注水了吗？注到{first_target}克停水。'
+        if attempt == 2:
+            return f'第一段注水开始了吗？到{first_target}克停。'
+        return f'从中心向外缓慢绕圈注水到{first_target}克闷蒸，注好说一声。'
     if phase in ('next_pour', 'intermediate_wait'):
-        return (f'准备下一段注水了吗？注到累计{cum_target}克。'
-                if attempt == 1 else f'下一段注水开始了吗？到累计{cum_target}克停。')
+        if attempt == 1:
+            return f'准备下一段注水了吗？注到累计{cum_target}克。'
+        if attempt == 2:
+            return f'下一段注水开始了吗？到累计{cum_target}克停。'
+        return f'现在可以继续绕圈注水到累计{cum_target}克，完成后告诉我。'
     if phase == 'pouring':
         return f'正在注水吗？到累计{pouring_target}克停水。'
     if phase == 'drawdown':
-        return '快滴滤完了吗？滴完移开滤杯就能喝啦。'
+        return ('快滴滤完了吗？滴完移开滤杯就能喝啦。'
+                if attempt == 1 else '滤杯滴干了吗？移开滤杯跟我说一声就出杯啦。')
     return None
 
 
@@ -1359,7 +1381,10 @@ class IdleCheckin:
             self.last_activity_at = now
             rid = event.get('response_id')
             uid = event.get('utterance_id')
-            if isinstance(rid, str) and not rid.startswith('workflow-'):
+            if isinstance(rid, str) and (
+                not rid.startswith('workflow-')
+                or (self.state == 'idle' and self.response_id is None)
+            ):
                 self.reminder_due_at = None
                 self.live._omni_checkin_override = None
             if isinstance(rid, str) and isinstance(uid, str):
@@ -1474,6 +1499,14 @@ class IdleCheckin:
             if self.state != 'idle':
                 await self.retire('phase_changed')
             return
+        pending_reminder = getattr(self.live, '_omni_pending_workflow_reminder', None)
+        if isinstance(pending_reminder, tuple) and len(pending_reminder) == 3:
+            rem_epoch, rem_phase, rem_text = pending_reminder
+            self.live._omni_pending_workflow_reminder = None
+            if (rem_epoch == getattr(self.live, 'epoch', 0)
+                    and rem_phase == phase
+                    and isinstance(rem_text, str) and rem_text.strip()):
+                self.schedule_workflow_reminder(rem_text.strip(), delay=0.0)
         if self.state == 'pausing_brew':
             if self.brew is None or self.brew.checkin_paused_ready:
                 await self._start_checkin(now)
@@ -1559,7 +1592,7 @@ class IdleCheckin:
         if self.phase_attempts == 0:
             threshold = self.idle_seconds
         elif phase in _VISUAL_UNCERTAIN_PHASES:
-            threshold = self.repeat_seconds if self.phase_attempts < 6 else max(12.0, self.repeat_seconds * 2.0)
+            threshold = self.repeat_seconds
         else:
             threshold = self.other_repeat_seconds
         if now - self.last_activity_at < threshold:

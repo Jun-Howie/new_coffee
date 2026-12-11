@@ -316,9 +316,8 @@ for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
   assert.equal(source.includes('/voice\''), false);
   assert.equal(source.includes('coffee-avatar.js'), false);
   assert.equal(source.includes('startup-audio.js'), false);
-  // Browser speech is reserved for a scoped workflow reminder when native audio is missing.
-  assert.equal((source.match(/new SpeechSynthesisUtterance/g) || []).length, 1);
-  assert.ok(source.includes('message.session !== sessionId || message.epoch !== epoch || message.phase !== currentState.phase'));
+  assert.equal(source.includes('speechSynthesis'), false);
+  assert.equal(source.includes('SpeechSynthesisUtterance'), false);
   assert.equal(existsSync(new URL('../src/coffee_helper/static/stage-reply.js', import.meta.url)), false);
   assert.ok(source.includes('bean.name'));
   assert.ok(source.includes('bean.tastingNotes'));

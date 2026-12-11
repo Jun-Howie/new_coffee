@@ -903,8 +903,8 @@ class Live:
                 self.omni_preparation_override=self.coach.phase.value
             if event.kind=='speech' and self.voice_transport=='rtc':
                 if self.omni_stage and 'timer_deadline' in event.payload and self.coach.reminder_valid(event):
-                    await self.send({'type':'workflow_voice_fallback','id':f'{self.epoch}:{event.key}:{event.t}',
-                                     'phase':event.phase,'session':self.id,'epoch':self.epoch,'text':event.text})
+                    if not str(event.key).startswith('ready'):
+                        self._omni_pending_workflow_reminder=(self.epoch,event.phase,event.text)
                     self.log('events.jsonl',event.dict())
                 continue
             self.log('events.jsonl',event.dict())
