@@ -1235,7 +1235,8 @@ async def http_start(request:Request):
         rtc_session_config={'videoEnabled':bridge.live.omni_video}
         if rtc_omni.direct_json_media():
             rtc_session_config['mediaProtocol']='json'
-        elif bridge.live.omni_video and bridge.live.omni_stage and bridge.live.choosing_bean:
+        elif (rtc_omni.defer_video_until_bean()
+              and bridge.live.omni_video and bridge.live.omni_stage and bridge.live.choosing_bean):
             rtc_session_config['deferVideoUntilBean']=True
         result['rtc']={'sessionConfig':rtc_session_config,'mode':'omni'}
         if opening:

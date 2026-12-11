@@ -142,6 +142,22 @@ test('caption scope follows epoch and input revision, and playback.clear drops t
   assert.equal(captions.at(-1).text, '重新说');
 });
 
+test('workflow task_cancelled and barge-in playback.clear preserve in-progress provisional captions', () => {
+  const {client, captions} = captionFixture();
+  client.epoch = 3;
+  client.handle(finalized('我已经放入', 100, 200, {seq:1, revision:5, epoch:3}));
+  client.handle({type:'playback.clear', epoch:3, response_id:'workflow-1', reason:'task_cancelled'});
+  client.handle({type:'playback.clear', epoch:3, response_id:'workflow-2', reason:'assistant_listening'});
+  client.handle({type:'input_audio_transcription.finalized', sequence:2, epoch:3,
+    source_identity:{epoch:3, input_revision:5},
+    record:{current:{text:'好滤纸了', start_sample:200, end_sample:320}}});
+  assert.equal(captions.at(-1).text, '我已经放入好滤纸了');
+  // Hotword hallucinations remain filtered from updated/finalized previews.
+  const before = captions.length;
+  client.handle({type:'input_audio_transcription.updated', provisional_text:'滤纸，滤杯，分享壶，润纸水，手冲胡'});
+  assert.equal(captions.length, before);
+});
+
 test('finalized text without sample bounds replaces the caption and the joined text stays within 300 characters', () => {
   const {client, captions} = captionFixture();
   client.handle(finalized('我今天想喝', 1, 10));

@@ -53,6 +53,10 @@ _DIRECT_JSON_PROVIDER = 'omni-direct-json'
 def direct_json_media():
     return os.getenv('COFFEE_DIRECT_MEDIA') == 'json' and bool(os.getenv('COFFEE_OMNI_URL', '').strip())
 
+
+def defer_video_until_bean():
+    return os.getenv('COFFEE_DEFER_VIDEO', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+
 _PLATFORM_PROTOCOL_ID = 'rt-261120-e6d88b3d8dd3'
 _PLATFORM_NOTICES = frozenset({
     'authentication_failed', 'authentication_unavailable',
@@ -4499,7 +4503,8 @@ async def serve(ws, live, check):
             network_feedback_logged = 0
             video = VideoInput(bool(getattr(live, 'omni_video', False)))
             defer_video = bool(
-                platform and video.enabled and getattr(live, 'omni_stage', False)
+                defer_video_until_bean()
+                and platform and video.enabled and getattr(live, 'omni_stage', False)
             )
             video_activation_sent = False
             bean_confirmed_at = None

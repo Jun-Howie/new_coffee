@@ -609,6 +609,7 @@ def test_choose_from_tool_rescues_named_order_when_parallel_asr_hallucinates_wak
 
 
 def test_platform_stage_defers_video_and_starts_greeting_immediately_on_epoch2(monkeypatch):
+    monkeypatch.setenv('COFFEE_DEFER_VIDEO', '1')
     relay = rtc_relay.RelaySession()
     issued = relay.issue(
         {'value': 'one-use-upstream-ticket', 'expires_at': int(time.time()) + 60,
@@ -820,7 +821,9 @@ def test_is_custom_words_hallucination_filters_hotword_dumps_without_false_posit
 
 def test_direct_wmp2_provider_connects_directly_without_platform_ticket(monkeypatch):
     monkeypatch.delenv('COFFEE_OMNI_URL', raising=False)
+    monkeypatch.delenv('COFFEE_DEFER_VIDEO', raising=False)
     assert rtc_omni.direct_omni_endpoint() is None
+    assert rtc_omni.defer_video_until_bean() is False
     direct_url = 'ws://36.103.198.225:20125/v1/realtime'
     monkeypatch.setenv('COFFEE_OMNI_URL', direct_url)
     assert rtc_omni.direct_omni_endpoint() == direct_url
@@ -860,6 +863,32 @@ def test_direct_wmp2_provider_connects_directly_without_platform_ticket(monkeypa
         await connection.send(json.dumps({
             'type': 'session.ready', 'epoch': 1, 'media_protocol': 'wmp2',
         }))
+        for _ in range(100):
+            if any(m.get('type') == 'session.ready' for m in browser.sent):
+                break
+            await asyncio.sleep(0.01)
+        # Default stage startup configures audio + H.264 camera once at opening
+        # so post-bean-selection never pauses the microphone to activate video.
+        await browser.incoming.put({'type': 'websocket.receive', 'bytes': _audio()})
+        seen['first_audio'] = await asyncio.wait_for(connection.recv(), 1)
+        await browser.incoming.put({
+            'type': 'websocket.receive',
+            'text': json.dumps({'type': 'session.update', 'session': {'video_enabled': True}}),
+        })
+        seen['video_enable'] = json.loads(await asyncio.wait_for(connection.recv(), 1))
+        await connection.send(json.dumps({
+            'type': 'session.updated', 'epoch': 2, 'ready': False,
+            'session': {'video_enabled': True, 'output_media': 'json'},
+        }))
+        for _ in range(100):
+            if any(m.get('type') == 'session.updated' and m.get('epoch') == 2 for m in browser.sent):
+                break
+            await asyncio.sleep(0.01)
+        await browser.incoming.put({'type': 'websocket.receive', 'bytes': _video()})
+        seen['first_video'] = await asyncio.wait_for(connection.recv(), 1)
+        await connection.send(json.dumps({
+            'type': 'session.ready', 'epoch': 2, 'media_protocol': 'wmp2',
+        }))
         seen['greeting'] = json.loads(await asyncio.wait_for(connection.recv(), 1))
         await connection.close()
 
@@ -876,7 +905,9 @@ def test_direct_wmp2_provider_connects_directly_without_platform_ticket(monkeypa
     assert seen['url'] == direct_url
     assert seen['proxy'] is None
     assert seen['init']['media_protocol'] == 'wmp2'
+    assert seen['video_enable'] == {'type': 'session.update', 'session': {'video_enabled': True}}
     assert seen['greeting']['type'] == 'workflow.start'
+    assert not any(m.get('type') == 'coffee.video.activate' for m in browser.sent)
     assert any(event.get('type') == 'coffee.upstream.opened'
                and event.get('direct_endpoint') == direct_url for event in logs)
 

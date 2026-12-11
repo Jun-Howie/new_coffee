@@ -509,8 +509,10 @@ export class OmniClient {
   }
   provisionalCaption(event) {
     const current = event.record?.current;
-    if (current?.rejected !== false || typeof current.text !== 'string' || !current.text) return;
-    if (isHotwordHallucination(current.text)) return;
+    const rejected = current?.rejected ?? event.rejected;
+    const rawText = typeof current?.text === 'string' ? current.text : event.text;
+    if (rejected === true || typeof rawText !== 'string' || !rawText) return;
+    if (isHotwordHallucination(rawText)) return;
     const identity = event.source_identity;
     const epoch = identity?.epoch ?? event.epoch ?? this.epoch;
     const scope = `${epoch}:${identity?.input_revision}`;
@@ -518,9 +520,10 @@ export class OmniClient {
       this.captionScope = scope;
       this.captionParts = [];
     }
-    const start = current.start_sample, end = current.end_sample;
+    const start = current?.start_sample ?? event.start_sample;
+    const end = current?.end_sample ?? event.end_sample;
     if (Number.isInteger(start) && Number.isInteger(end)) {
-      const part = {start, end, text: current.text};
+      const part = {start, end, text: rawText};
       let placed = false;
       const next = [];
       for (const prev of this.captionParts) {
@@ -530,7 +533,7 @@ export class OmniClient {
       }
       if (!placed) next.push(part);
       this.captionParts = next;
-    } else this.captionParts = [{text: current.text}];
+    } else this.captionParts = [{text: rawText}];
     const text = this.captionParts.map(part => part.text).join('').slice(0, 300);
     if (text) this.emit('userCaption', {text, provisional: true});
   }
@@ -655,8 +658,10 @@ export class OmniClient {
     } else if (event.type === 'playback.clear') {
       if (event.epoch != null && event.epoch < this.epoch) return;
       this.lipTimeline.observe(event);
-      this.resetCaption();
       const changedEpoch = event.epoch != null && event.epoch !== this.epoch;
+      const preserveCaption = !changedEpoch
+        && ['task_cancelled', 'assistant_listening', 'direct_media_interrupt'].includes(event.reason);
+      if (!preserveCaption) this.resetCaption();
       if (changedEpoch) this.retiredResponses.clear();
       else for (const id of event.response_ids || (event.response_id ? [event.response_id]
         : [...this.units.values()].map(unit => unit.response_id))) this.retiredResponses.add(`${this.epoch}:${id}`);
@@ -665,8 +670,9 @@ export class OmniClient {
       this.clear(changedEpoch ? null : event.response_ids || (event.response_id ? [event.response_id] : null));
       this.generation++;
     } else if (event.type === 'input_audio_transcription.updated') {
-      const text = event.provisional_text ?? event.text;
-      if (!event.rejected && typeof text === 'string' && text.trim()) {
+      const text = event.provisional_text ?? event.text ?? event.record?.current?.text;
+      const rejected = event.rejected ?? event.record?.current?.rejected;
+      if (!rejected && typeof text === 'string' && text.trim() && !isHotwordHallucination(text)) {
         this.emit('userCaption', {text: text.trim().slice(0, 300), provisional: true});
       }
     } else if (event.type === 'input_audio_transcription.finalized') {
