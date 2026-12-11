@@ -118,9 +118,7 @@ export function createStageLiveView(document, location, options = {}) {
   fullscreenNotice.setAttribute('role', 'status');
   fullscreenNotice.hidden = true;
   const spotlight = createBeanSpotlight(document, {
-    holdMs: options.spotlightHoldMs ?? 1600,
-    fallbackMs: options.spotlightFallbackMs ?? 15000,
-    maxMs: options.spotlightMaxMs ?? 45000,
+    durationMs: options.spotlightDurationMs ?? 3000,
   });
   shell.append(fullscreen, fullscreenNotice, spotlight.element);
   document.addEventListener?.('fullscreenchange', () => {
@@ -152,7 +150,6 @@ export function createStageLiveView(document, location, options = {}) {
   let message = '';
   let voiceStatus = 'idle';
   let panelOpen = false;
-  let currentPhase = null;
   let wasChoosingBean = false;
   const needsRecovery = () => state.active && ['failed', 'paused'].includes(voiceStatus);
   function applyPanel() {
@@ -219,25 +216,20 @@ export function createStageLiveView(document, location, options = {}) {
     autoArchive,
     render(next) {
       state = next;
-      if (!state.active) {
-        currentPhase = null;
-        progress.update(null);
-      }
+      if (!state.active) progress.update(null);
       render();
     },
     progress(value) {
-      currentPhase = state.active ? (value?.phase ?? null) : null;
       progress.update(state.active ? value : null);
       spotlight.onProgress(state.active ? value : null);
     },
     notice(text) { message = text; render(); },
     voiceStatus(value) {
       voiceStatus = value;
-      spotlight.onVoiceStatus(value);
       render();
     },
     showBeanSpotlight(bean) {
-      spotlight.show(bean, {voiceStatus, phase: currentPhase});
+      spotlight.show(bean);
     },
     hideBeanSpotlight() {
       spotlight.hide();
@@ -247,7 +239,7 @@ export function createStageLiveView(document, location, options = {}) {
   };
 }
 
-function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs = 45000} = {}) {
+function createBeanSpotlight(document, {durationMs = 3000} = {}) {
   const clean = value => typeof value === 'string' ? value.trim() : '';
   const bilingual = (primary, english) => [clean(primary), clean(english)].filter(Boolean).join(' · ');
   const clearChildren = node => {
@@ -289,22 +281,15 @@ function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs
   element.append(header, title, subtitle, flavors, meta, description);
 
   let open = false;
-  let speechSeen = false;
-  let allowedPhases = new Set(['acquire', 'dripper']);
-  let holdTimer = null;
-  let fallbackTimer = null;
-  let maxTimer = null;
+  let autoHideTimer = null;
 
-  function clearTimers() {
-    if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
-    if (fallbackTimer !== null) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-    if (maxTimer !== null) { clearTimeout(maxTimer); maxTimer = null; }
+  function clearTimer() {
+    if (autoHideTimer !== null) { clearTimeout(autoHideTimer); autoHideTimer = null; }
   }
 
   function hide() {
-    clearTimers();
+    clearTimer();
     open = false;
-    speechSeen = false;
     element.dataset.open = 'false';
     element.hidden = true;
   }
@@ -321,9 +306,9 @@ function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs
     meta.append(row);
   }
 
-  function show(bean, {voiceStatus = 'idle', phase = null} = {}) {
+  function show(bean) {
     if (!bean || typeof bean.name !== 'string' || !bean.name.trim()) return;
-    clearTimers();
+    clearTimer();
     element.dataset.beanId = clean(bean.id);
     title.textContent = clean(bean.name);
 
@@ -373,42 +358,17 @@ function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs
     description.hidden = !desc;
 
     open = true;
-    speechSeen = voiceStatus === 'speaking';
-    allowedPhases = (!phase || phase === 'choose_bean' || phase === 'acquire' || phase === 'dripper')
-      ? new Set(['acquire', 'dripper'])
-      : new Set([phase]);
     element.dataset.open = 'true';
     element.hidden = false;
 
-    if (!speechSeen && fallbackMs > 0) {
-      fallbackTimer = setTimeout(hide, fallbackMs);
-    }
-    if (maxMs > 0) {
-      maxTimer = setTimeout(hide, maxMs);
-    }
-  }
-
-  function onVoiceStatus(status) {
-    if (!open) return;
-    if (status === 'speaking') {
-      speechSeen = true;
-      if (fallbackTimer !== null) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-      if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
-      return;
-    }
-    if (speechSeen && holdTimer === null) {
-      holdTimer = setTimeout(hide, holdMs);
+    if (durationMs > 0) {
+      autoHideTimer = setTimeout(hide, durationMs);
     }
   }
 
   function onProgress(value) {
     if (!open || !value) return;
-    const phase = value.phase;
-    if (value.choosing_bean === true || phase === 'choose_bean') {
-      hide();
-      return;
-    }
-    if (phase && !allowedPhases.has(phase)) {
+    if (value.choosing_bean === true || value.phase === 'choose_bean') {
       hide();
     }
   }
@@ -418,7 +378,7 @@ function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs
     hide();
   });
 
-  return {element, show, hide, onVoiceStatus, onProgress};
+  return {element, show, hide, onProgress};
 }
 
 function createBrewProgress(document) {

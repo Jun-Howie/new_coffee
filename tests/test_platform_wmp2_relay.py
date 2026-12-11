@@ -714,3 +714,97 @@ def test_platform_relay_high_rtt_audio_fallback_starts_greeting_without_extra_up
                for event in logs)
     assert any(notice.get('code') == 'camera_latency_fallback' for notice in notices)
 
+
+def test_platform_relay_reopens_audio_gate_after_fallback_timeout_and_reconnects_if_stuck_preparing(monkeypatch):
+    relay = rtc_relay.RelaySession()
+    issued = relay.issue(
+        {'value': 'one-use-upstream-ticket', 'expires_at': int(time.time()) + 60,
+         'session_id': 'platform-relay-gate-timeout'},
+        rtc_omni.ENDPOINT, 1, 'omni-platform',
+    )
+    browser = _Browser(issued['client_secret']['value'])
+    live = SimpleNamespace(
+        id='cup', epoch=1, active=True, choosing_bean=True,
+        selected_bean=None,
+        omni_stage=False, omni_video=True, rtc_relay=relay,
+        coach=Coach(Recipe()),
+    )
+    logs = []
+    live.log = lambda _name, event: logs.append(event)
+
+    async def send(_value):
+        return None
+
+    live.send = send
+    seen = {}
+    clock = [1000.0]
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(delay):
+        if delay == 1:
+            clock[0] += 1.0
+            await orig_sleep(0.01)
+            return
+        await orig_sleep(delay)
+
+    async def handler(connection):
+        await connection.send(json.dumps({
+            'type': 'session.created', 'epoch': 0,
+            'capabilities': {'wmp2': True, 'output_media': ['json']},
+        }))
+        await connection.recv()  # session.init
+        await connection.recv()  # session.update
+        await connection.send(json.dumps({
+            'type': 'session.updated', 'epoch': 1, 'ready': False,
+            'session': {'video_enabled': False, 'output_media': 'json'},
+        }))
+        await connection.send(json.dumps({
+            'type': 'session.ready', 'epoch': 1, 'media_protocol': 'wmp2',
+        }))
+        await browser.incoming.put({'type': 'websocket.receive', 'bytes': _audio(0)})
+        seen['first_audio'] = await connection.recv()
+        await browser.incoming.put({
+            'type': 'websocket.receive',
+            'text': json.dumps({'type': 'session.update', 'session': {'video_enabled': True}}),
+        })
+        await connection.recv()  # video_enabled=True
+        await browser.incoming.put({
+            'type': 'websocket.receive',
+            'text': json.dumps({'type': 'session.update', 'session': {'video_enabled': False}}),
+        })
+        await connection.recv()  # video_enabled=False
+        # In-flight audio arriving while audio_ready is False must be dropped, not 1008-fatal.
+        await browser.incoming.put({'type': 'websocket.receive', 'bytes': _audio(20)})
+        for _ in range(100):
+            if any(event.get('type') == 'coffee.audio_gate.timeout_reopened' for event in logs):
+                break
+            await orig_sleep(0.01)
+        assert any(event.get('type') == 'coffee.audio_gate.timeout_reopened' for event in logs)
+        await browser.incoming.put({'type': 'websocket.receive', 'bytes': _audio(40)})
+        while True:
+            packet = await asyncio.wait_for(connection.recv(), 1)
+            if isinstance(packet, (bytes, bytearray)):
+                seen['resumed_audio'] = packet
+                break
+        # If upstream is still stuck preparing, relay triggers a clean 1012 reconnect.
+        await connection.send(json.dumps({
+            'type': 'error',
+            'message': 'Session is preparing; wait for session.ready before sending audio',
+        }))
+        await orig_sleep(0.05)
+
+    async def run():
+        fake_time = SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+        monkeypatch.setattr(rtc_omni, 'time', fake_time)
+        monkeypatch.setattr(rtc_omni.asyncio, 'sleep', fast_sleep)
+        monkeypatch.setattr(
+            rtc_omni, '_platform_connect', lambda _ticket: _InProcessConnect(handler))
+        await asyncio.wait_for(rtc_omni.serve(browser, live, lambda: None), 5)
+
+    asyncio.run(run())
+    assert seen['first_audio'] == _audio(0)
+    assert seen['resumed_audio'] == _audio(40)
+    assert any(event.get('type') == 'coffee.audio_gate.reconnect'
+               and event.get('reason') == 'upstream_stuck_preparing' for event in logs)
+    assert browser.close_code == 1012
+

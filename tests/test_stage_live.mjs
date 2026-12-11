@@ -405,8 +405,11 @@ function collectText(node) {
   return [node.textContent || '', ...(node.children || []).map(collectText)].filter(Boolean).join(' ');
 }
 
-test('selected bean pops up full bean card during voice introduction and closes afterwards', async () => {
-  const f = fixture('/stage', '127.0.0.1', {spotlightHoldMs: 30, spotlightFallbackMs: 120, spotlightMaxMs: 400});
+test('selected bean pops up full bean card for 3s and automatically disappears', async () => {
+  const stageLiveSource = readFileSync(new URL('../src/coffee_helper/static/stage-live.js', import.meta.url), 'utf8');
+  assert.match(stageLiveSource, /spotlightDurationMs\s*\?\?\s*3000/);
+
+  const f = fixture('/stage', '127.0.0.1', {spotlightDurationMs: 40});
   const shell = f.document.body.children[0];
   const spotlight = shell.children.find(node => node.id === 'stageBeanSpotlight');
   assert.ok(spotlight, 'spotlight element is mounted');
@@ -450,36 +453,35 @@ test('selected bean pops up full bean card during voice introduction and closes 
     assert.ok(rendered.includes(expected), `spotlight renders ${expected}`);
   }
 
-  // Voice introduction starts and camera transitions acquire -> dripper: card stays open.
+  // Stays open across voice status and brew phase changes before timer elapses.
   f.view.voiceStatus('speaking');
+  f.view.voiceStatus('connected');
   f.view.progress({phase: 'acquire'});
-  f.view.progress({phase: 'dripper'});
+  f.view.progress({phase: 'paper'});
   assert.equal(spotlight.hidden, false);
 
-  // Brief inter-sentence pause (< spotlightHoldMs) keeps card open seamlessly.
-  f.view.voiceStatus('connected');
-  await new Promise(resolve => setTimeout(resolve, 10));
-  f.view.voiceStatus('speaking');
-  assert.equal(spotlight.hidden, false);
-
-  // Once voice introduction finishes and stays silent past spotlightHoldMs, card closes automatically.
-  f.view.voiceStatus('connected');
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // Automatically disappears after spotlightDurationMs elapses.
+  await new Promise(resolve => setTimeout(resolve, 65));
   assert.equal(spotlight.hidden, true);
   assert.equal(spotlight.dataset.open, 'false');
 
-  // Advancing past step 1 (phase: paper) closes an open card immediately.
+  // Returning to choose_bean closes an open card immediately.
   f.view.showBeanSpotlight(sampleBean);
   assert.equal(spotlight.hidden, false);
-  f.view.progress({phase: 'paper'});
+  f.view.progress({phase: 'choose_bean', choosing_bean: true});
   assert.equal(spotlight.hidden, true);
 
   // Manual close button closes the card immediately.
-  f.view.progress({phase: 'acquire'});
   f.view.showBeanSpotlight(sampleBean);
   assert.equal(spotlight.hidden, false);
   const closeBtn = spotlight.children[0].children[1];
   closeBtn.click();
   assert.equal(spotlight.hidden, true);
   assert.equal(spotlight.dataset.open, 'false');
+
+  // Stopping the session closes an open card immediately.
+  f.view.showBeanSpotlight(sampleBean);
+  assert.equal(spotlight.hidden, false);
+  f.view.render({canStart: true, active: false, starting: false, choosingBean: false});
+  assert.equal(spotlight.hidden, true);
 });

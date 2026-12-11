@@ -82,6 +82,7 @@ export class OmniClient {
       this.videoEnableSent = true;
       this.audioGateReady = false;
       this.send({type: 'session.update', session: {video_enabled: true}});
+      this.scheduleVideoWarmupFallback();
     } else if (stream === 2 && this.videoBootstrapPending && !this.videoBootstrapSent) {
       // Keep videoGateReady open so 1 Hz H.264 IDR frames continue while waiting
       // for the second readiness barrier (matching omni-web-sdk under high RTT).
@@ -115,6 +116,7 @@ export class OmniClient {
       this.videoEnableSent = false; this.videoUpdateSeen = false;
       this.videoBootstrapPending = false; this.videoBootstrapSent = false;
       this.videoFallbackPending = false;
+      this.audioGateFallbackTimer = null;
       this.videoFeedbackAccepted = 0; this.videoFeedbackDropped = 0;
       this.audioGateReady = false;
       this.videoGateReady = !video;
@@ -536,6 +538,7 @@ export class OmniClient {
         const videoEnabled = event.session?.video_enabled;
         if (this.videoFallbackPending && videoEnabled === false) {
           if (event.ready === true) {
+            this.clearAudioGateFallback();
             this.videoFallbackPending = false;
             this.audioGateReady = true;
             this.activateWmp2();
@@ -583,6 +586,7 @@ export class OmniClient {
           this.finalReadySeen = true;
           this.maybeCompleteVideoStartup();
         } else if (this.videoFallbackPending) {
+          this.clearAudioGateFallback();
           this.videoFallbackPending = false;
           this.audioGateReady = true;
           this.activateWmp2();
@@ -732,19 +736,22 @@ export class OmniClient {
     this.videoEnableSent = true;
     this.audioGateReady = false;
     this.finalReadySeen = false;
+    this.videoUpdateSeen = false;
     this.videoFeedbackAccepted = 0;
     this.videoFeedbackDropped = 0;
     this.send({type: 'session.update', session: {video_enabled: true}});
+    this.scheduleVideoWarmupFallback();
   }
   scheduleVideoWarmupFallback() {
     if (this.closed || this.finalReadySeen || !this.videoRequested || this.videoWarmupFallbackTimer) return;
     this.videoWarmupFallbackTimer = setTimeout(() => {
       this.videoWarmupFallbackTimer = null;
       if (this.closed || this.finalReadySeen || !this.videoRequested) return;
-      // Degrade early at 4s ONLY when the platform is actively dropping all video frames
-      // (e.g. deadline_expired / transport_late). When frames are accepted, allow GPU
-      // visual workflow warmup up to 12s total so healthy direct connections keep vision.
-      if (this.videoFeedbackDropped > 0 && this.videoFeedbackAccepted === 0) {
+      // Degrade early at 4s when session.updated has not even arrived yet, or when
+      // the platform is actively dropping all video frames (deadline_expired / transport_late).
+      // When session.updated arrived and frames are accepted, allow GPU visual workflow
+      // warmup up to 12s total so healthy direct connections keep vision.
+      if (!this.videoUpdateSeen || (this.videoFeedbackDropped > 0 && this.videoFeedbackAccepted === 0)) {
         this.fallbackToAudioOnly();
         return;
       }
@@ -754,8 +761,26 @@ export class OmniClient {
       }, 8000);
     }, 4000);
   }
+  clearAudioGateFallback() {
+    clearTimeout(this.audioGateFallbackTimer);
+    this.audioGateFallbackTimer = null;
+  }
+  scheduleAudioGateFallback() {
+    this.clearAudioGateFallback();
+    if (this.closed || !this.videoFallbackPending) return;
+    this.audioGateFallbackTimer = setTimeout(() => {
+      this.audioGateFallbackTimer = null;
+      if (this.closed || !this.videoFallbackPending) return;
+      this.videoFallbackPending = false;
+      this.audioGateReady = true;
+      this.emit('mediaDrop', {kind: 'video', reason: 'audio_gate_timeout_recovered'});
+      this.activateWmp2();
+    }, 4000);
+  }
   fallbackToAudioOnly() {
     if (this.closed || this.finalReadySeen || !this.videoRequested) return;
+    clearTimeout(this.videoWarmupFallbackTimer);
+    this.videoWarmupFallbackTimer = null;
     clearTimeout(this.wmp2BootstrapTimer);
     this.wmp2BootstrapTimer = null;
     this.wmp2Video?.close();
@@ -767,11 +792,13 @@ export class OmniClient {
     this.videoFallbackPending = true;
     this.emit('mediaDrop', {kind: 'video', reason: 'warmup_timeout_audio_fallback'});
     this.send({type: 'session.update', session: {video_enabled: false}});
+    this.scheduleAudioGateFallback();
   }
   maybeCompleteVideoStartup() {
     if (this.closed || !this.videoRequested || !this.videoBootstrapSent || !this.finalReadySeen) return;
     clearTimeout(this.videoWarmupFallbackTimer);
     this.videoWarmupFallbackTimer = null;
+    this.clearAudioGateFallback();
     this.audioGateReady = true;
     this.videoGateReady = true;
     this.wmp2Video?.setWarming?.(false);
@@ -830,7 +857,7 @@ export class OmniClient {
     clearTimeout(this.timeout); clearTimeout(this.captureTimer); clearInterval(this.ackTimer);
     clearTimeout(this.interruptTimer);
     clearTimeout(this.bootstrapTimer); clearTimeout(this.wmp2BootstrapTimer);
-    clearTimeout(this.videoWarmupFallbackTimer); clearInterval(this.videoTimer);
+    clearTimeout(this.videoWarmupFallbackTimer); this.clearAudioGateFallback(); clearInterval(this.videoTimer);
     this.bootstrapTimer = this.wmp2BootstrapTimer = this.videoWarmupFallbackTimer = this.videoTimer = null;
     this.video?.pause?.();
     if (this.video) this.video.srcObject = null;

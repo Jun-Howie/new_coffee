@@ -609,7 +609,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
         'reply_release_hold_ms': 300,
         # Native d1 speech_present gate. Outer VAD, addressed_to_assistant and
         # surface_sentence_complete stay at the service defaults.
-        'decision_speech_threshold': 0.3,
+        'decision_speech_threshold': 0.4,
         'reasoning_effort': 'low', 'video_enabled': bool(getattr(live, 'omni_video', False)),
         'camera_view': 'device',
         'assistant_name': '', 'assistant_aliases': [],
@@ -3777,6 +3777,8 @@ async def serve(ws, live, check):
             wmp2_negotiated = False
             ready_barrier_seen = False
             video_enable_requested = False
+            audio_gate_closed_at = None
+            audio_gate_reopened = False
             clock_sync_logged = False
             first_audio_logged = False
             network_feedback_logged = 0
@@ -3854,6 +3856,7 @@ async def serve(ws, live, check):
                 nonlocal last_seen, bootstrap_forwarded_at, video_enable_requested
                 nonlocal updated, ready, audio_ready, ready_barrier_seen
                 nonlocal clock_sync_logged, first_audio_logged, defer_video
+                nonlocal audio_gate_closed_at, audio_gate_reopened
                 while True:
                     message = await ws.receive()
                     if message['type'] == 'websocket.disconnect':
@@ -3870,7 +3873,7 @@ async def serve(ws, live, check):
                         packet = wmp2_packet(raw_media)
                         if packet['stream'] == 'audio.pair':
                             if not audio_ready:
-                                if video_enable_requested and not ready:
+                                if (video_enable_requested or wmp2_negotiated) and not ready:
                                     continue
                                 raise ValueError('Omni audio is not ready')
                         elif not video_enable_requested or not updated:
@@ -3942,6 +3945,8 @@ async def serve(ws, live, check):
                         ready = False
                         audio_ready = False
                         ready_barrier_seen = False
+                        audio_gate_closed_at = time.monotonic()
+                        audio_gate_reopened = False
                         await asyncio.wait_for(upstream.send(json.dumps(value)), 5)
                         last_seen = time.monotonic()
                         milestone('coffee.video.enable_requested', last_seen,
@@ -4008,6 +4013,7 @@ async def serve(ws, live, check):
                 nonlocal code, configuration_sent_at, session_updated_at, ready_at
                 nonlocal bootstrap_forwarded_at, platform_notice, network_feedback_logged
                 nonlocal post_bean_spoke, last_post_bean_output_at, post_bean_user_turn, output_state
+                nonlocal audio_gate_closed_at, audio_gate_reopened
                 configured = False
                 heard_scope = None
                 input_speaking = False
@@ -4044,6 +4050,12 @@ async def serve(ws, live, check):
                     if gate.handle_cancel_error(event):
                         live.log('omni-events.jsonl', {'type': 'coffee.guidance.reconnect',
                                                      'reason': 'stale_targeted_cancel'})
+                        code = 1012
+                        return
+                    if (audio_gate_reopened and kind == 'error'
+                            and 'preparing' in str(event.get('message') or '').lower()):
+                        milestone('coffee.audio_gate.reconnect', received,
+                                  reason='upstream_stuck_preparing')
                         code = 1012
                         return
                     if kind == 'chat.state' and isinstance(event.get('output'), str):
@@ -4179,10 +4191,14 @@ async def serve(ws, live, check):
                                       jpeg_bytes=len(placeholder_bytes), bootstrap=True)
                         if platform and event.get('ready') is True:
                             audio_ready = True
+                            audio_gate_closed_at = None
+                            audio_gate_reopened = False
                             ready = (not video.enabled or video_enable_requested
                                      or (defer_video and not video_activation_sent))
                         elif platform and ready_barrier_seen:
                             audio_ready = True
+                            audio_gate_closed_at = None
+                            audio_gate_reopened = False
                             ready = (not video.enabled or video_enable_requested
                                      or (defer_video and not video_activation_sent))
                         if not platform or ready:
@@ -4203,6 +4219,9 @@ async def serve(ws, live, check):
                                                  or (defer_video and not video_activation_sent))
                         else:
                             audio_ready = ready = True
+                        if audio_ready:
+                            audio_gate_closed_at = None
+                            audio_gate_reopened = False
                         if platform and ready:
                             await greeting.maybe_start()
                     elif kind == 'input_audio_transcription.committed':
@@ -4360,6 +4379,8 @@ async def serve(ws, live, check):
 
             async def watchdog():
                 nonlocal video_activation_sent, bean_confirmed_at
+                nonlocal audio_ready, ready, video_enable_requested
+                nonlocal audio_gate_closed_at, audio_gate_reopened
                 while True:
                     await asyncio.sleep(1)
                     valid()
@@ -4377,10 +4398,21 @@ async def serve(ws, live, check):
                         if ((post_bean_spoke and output_state == 'idle' and browser_playback_idle)
                                 or (not post_bean_spoke and waited >= 3.5 and output_state == 'idle' and interruptions.active is None)
                                 or post_bean_user_turn
-                                or waited >= 26.0):
+                                or (waited >= 26.0 and browser_playback_idle)
+                                or waited >= 40.0):
                             video_activation_sent = True
                             milestone('coffee.video.activation_requested', now_mono, waited_s=round(waited, 2))
                             await send_browser(json.dumps({'type': 'coffee.video.activate'}))
+                    if platform and audio_gate_closed_at is not None and not audio_ready:
+                        closed_for = time.monotonic() - audio_gate_closed_at
+                        if (not video_enable_requested and closed_for >= 4.0) or closed_for >= 16.0:
+                            video.enabled = False
+                            video_enable_requested = False
+                            audio_ready = True
+                            ready = True
+                            audio_gate_closed_at = None
+                            audio_gate_reopened = True
+                            milestone('coffee.audio_gate.timeout_reopened', waited_s=round(closed_for, 2))
                     if brew is not None:
                         visual_ready = (not video.enabled
                                         or (not platform and ready)

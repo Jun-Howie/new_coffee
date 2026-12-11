@@ -1146,3 +1146,75 @@ test('playback.speech_end shortens post-speech hold and superseding response.utt
   assert.equal(client.units.has('u-fresh'), true);
   assert.ok(messages.some(m => m.type === 'clear' && Array.isArray(m.response_ids) && m.response_ids.includes('r-old')));
 });
+
+test('deferred video activation schedules warmup fallback before session.updated and recovers audio gate on timeout', async t => {
+  const timers = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    const entry = {fn, delay, cleared: false};
+    timers.push(entry);
+    return entry;
+  });
+  t.mock.method(globalThis, 'clearTimeout', entry => { if (entry) entry.cleared = true; });
+  const browser = installBrowser();
+  const video = {
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const drops = [];
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  client.on('mediaDrop', event => drops.push(event));
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}, deferVideo: true});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    await readyWmp2(socket);
+    await connecting;
+    client.worklet({type: 'started'});
+    // Trigger deferred video activation without any upstream session.updated reply.
+    socket.onmessage({data: JSON.stringify({type: 'coffee.video.activate'})});
+    assert.equal(client.audioGateReady, false);
+    assert.deepEqual(socket.sent.at(-1), {type: 'session.update', session: {video_enabled: true}});
+    const warmupTimer = timers.find(item => !item.cleared && item.delay === 4000);
+    assert.ok(warmupTimer, 'warmup fallback timer is scheduled immediately when audio gate closes');
+
+    // First 4s timeout fires with !videoUpdateSeen -> falls back to audio-only immediately.
+    warmupTimer.fn();
+    assert.deepEqual(socket.sent.at(-1), {type: 'session.update', session: {video_enabled: false}});
+    assert.equal(client.videoFallbackPending, true);
+    assert.equal(client.audioGateReady, false);
+    assert.ok(drops.some(item => item.reason === 'warmup_timeout_audio_fallback'));
+
+    // Second 4s timeout fires without session.ready -> force-reopens audio gate.
+    const gateTimer = timers.findLast(item => !item.cleared && item.delay === 4000 && item !== warmupTimer);
+    assert.ok(gateTimer, 'audio gate fallback timer is scheduled during audio-only fallback');
+    gateTimer.fn();
+    assert.equal(client.videoFallbackPending, false);
+    assert.equal(client.audioGateReady, true);
+    assert.ok(drops.some(item => item.reason === 'audio_gate_timeout_recovered'));
+
+    const beforeAudio = socket.sent.filter(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 3).length;
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    await nextTurn();
+    const afterAudio = socket.sent.filter(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 3).length;
+    assert.equal(afterAudio, beforeAudio + 1, 'microphone audio resumes after audio gate timeout recovery');
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    await client.disconnect();
+    browser.restore();
+  }
+});
