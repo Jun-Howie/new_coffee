@@ -2207,18 +2207,39 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
         now[0] = 610.1
         await checkin.tick(ready=True, greeting_clear=True)
         assert sent[-1]['type'] == 'workflow.start'
-        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_REPEAT_WORKFLOW_ID
         assert checkin.phase_attempts == 2
+
+        # Unverified background noise / empty response.done must NOT reset the 3s timer or phase_attempts!
+        req2_pre = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': req2_pre,
+                               'result': {'run_id': 'wf-cont-2', 'state': 'running'}})
+        now[0] = 612.0
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-2', 'status': 'delivered'})
+        cancel2_pre = sent[-1]['request_id']
+        await checkin.observe({'type': 'workflow.result', 'request_id': cancel2_pre, 'result': {'status': 'cancelled'}})
+        now[0] = 614.0
+        await checkin.observe({'type': 'response.done', 'response_id': 'empty-silent-resp'})
+        await checkin.observe({'type': 'chat.state', 'output': 'idle'})
+        await checkin.observe({'type': 'input_audio_transcription.finalized',
+                               'recipient_verified': False, 'rejected': False, 'text': '这个盒子我给了三个。'})
+        assert checkin.last_activity_at == 612.0
+        assert checkin.phase_attempts == 2
+        now[0] = 615.1
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert checkin.phase_attempts == 3
 
         # Also verify _omni_pending_workflow_reminder immediately triggers backend workflow without browser TTS
         req2 = sent[-1]['request_id']
         await checkin.observe({'type': 'workflow.result', 'request_id': req2,
-                               'result': {'run_id': 'wf-cont-2', 'state': 'running'}})
-        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-2', 'status': 'delivered'})
+                               'result': {'run_id': 'wf-cont-3', 'state': 'running'}})
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-3', 'status': 'delivered'})
         cancel2 = sent[-1]['request_id']
         await checkin.observe({'type': 'workflow.result', 'request_id': cancel2, 'result': {'status': 'cancelled'}})
         live._omni_pending_workflow_reminder = (live.epoch, coach.phase.value, '把15克咖啡粉倒进滤杯并拍平。')
-        now[0] = 613.0
+        now[0] = 616.0
         await checkin.tick(ready=True, greeting_clear=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID

@@ -637,7 +637,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
     else:
         workflows.append(omni_clarification.workflow())
     if include_idle_checkin:
-        workflows.append(idle_checkin_workflow())
+        workflows.extend(idle_checkin_workflows())
     advertised_media = (capabilities.get('output_media')
                         if isinstance(capabilities, dict) else None)
     advertised_media = (advertised_media if isinstance(advertised_media, list)
@@ -669,10 +669,10 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '明确可见就说看到什么，看不清就直接告诉用户哪里看不清。问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
             '不要说让我检查一下，不读工具参数。' +
             ('语音可选豆、换豆、重开和询问进度。实体操作由摄像头冲煮工作流判断。'
-             '教每一步后等待摄像头证据；但在放入滤纸和润湿滤纸这两步，或系统发起主动确认提问时，可以亲切向用户口头确认是否完成。'
+             '【每3秒持续推进最高规则】当系统每隔3秒触发进度推进工作流时，即使你3秒前刚刚提醒过同一步骤且用户一直没说话，你也绝对禁止保持沉默（禁止输出silence），必须每次先静默调用coffee_state读取最新checkin_prompt，并换一句简短自然的中文继续开口提醒用户推进当前节点！'
              '摄像头确认当前动作或用户报告当前动作已完成，两者都有效。用户说做好了时按当前节点静默提交confirm_brew_step。'
              '按回执给出下一步指引，用户确认的动作不要声称亲眼看见。'
-             '系统按画面确认后会自己提示下一步。仅在当前步骤或轮次不清楚时先读coffee_state。'
+             '系统按画面确认后会自己提示下一步；普通用户话轮仅在当前步骤或轮次不清楚时先读coffee_state，但3秒进度推进工作流每次都必须读coffee_state。'
              if native_stage else '今天使用语音和用户明确确认推进。') +
             ('你可以依据本次实时相机画面回答看见的器具和动作。画面不清楚时如实说明；'
              '画面问答不能替代coffee_state中的步骤确认。只有清楚看见独立纸边或折缝时才能说滤纸已放入，滤杯的棱纹不算滤纸。' if getattr(live, 'omni_video', False) else
@@ -781,6 +781,7 @@ def greeting_workflow():
 
 
 IDLE_CHECKIN_WORKFLOW_ID = 'coffee-idle-checkin'
+IDLE_CHECKIN_REPEAT_WORKFLOW_ID = 'coffee-idle-checkin-repeat'
 IDLE_CHECKIN_SECONDS = 3.0
 IDLE_CHECKIN_REPEAT_SECONDS = 3.0
 IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 3.0
@@ -820,21 +821,41 @@ def _step_already_completed(live, action, round_number=None):
 
 
 def idle_checkin_workflow():
-    """Periodic 3s progress check & brew-done prompt sent to backend model to guide next step."""
+    """Primary 3s progress check & brew-done prompt sent to backend model to guide next step."""
     return {
         'format': 'mm-omni/pipecat-workflow/1',
-        'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度检查与下一步引导',
+        'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度推进A',
         'flow': {'initial_node': 'ask', 'nodes': {'ask': {
             'task_messages': [{'role': 'developer', 'content':
-                '【每3秒进度检查与引导】请勿在工具返回前抢先说话。先静默调用一次coffee_state读取当前最新阶段和checkin_prompt，'
-                '拿到结果后严禁保持沉默（禁止输出空回复），必须立刻开口按照checkin_prompt用一句简短、自然、亲切的中文直接引导用户做下一步操作（只说这一句，绝不追加第二句补充）。'
-                '不要解释工具，不要自行推进步骤，不要重复豆名选豆前奏，说完后等待用户。'}],
+                '【每3秒进度推进-强制开口】用户又静默了3秒仍未完成当前节点！请勿在工具返回前抢先说话，立即静默调用一次coffee_state读取当前最新阶段和checkin_prompt，'
+                '拿到结果后严禁因为刚才问过或等待画面而保持沉默（绝对禁止输出空回复），必须立刻开口按照checkin_prompt用一句简短、自然、亲切的中文直接引导用户推进当前步骤（只说这一句，绝不追加第二句补充）。'}],
             'respond_immediately': True}}},
         'observations': {'unused': 'No physical observation completes this check-in.'},
         'bindings': {'ask': {'complete': {'done': 'ask'}}},
         'finish_when': {'done': 'ask'}, 'provider': {'kind': 'resident'},
         'timeout_seconds': 25, 'interval_ms': 10000,
     }
+
+
+def idle_checkin_repeat_workflow():
+    """Alternating 3s repeat workflow so consecutive silent checks never deduplicate into silence."""
+    return {
+        'format': 'mm-omni/pipecat-workflow/1',
+        'id': IDLE_CHECKIN_REPEAT_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度推进B',
+        'flow': {'initial_node': 'ask', 'nodes': {'ask': {
+            'task_messages': [{'role': 'developer', 'content':
+                '【持续3秒催促推进-必须再次开口】距离上一次提醒又过了3秒，当前节点仍未完成且用户未回应！请立即静默调用一次coffee_state获取新一轮checkin_prompt，'
+                '换一种自然简短的说法再次开口提醒用户完成当前操作（只说一句，绝对禁止输出静默）！'}],
+            'respond_immediately': True}}},
+        'observations': {'unused': 'No physical observation completes this check-in.'},
+        'bindings': {'ask': {'complete': {'done': 'ask'}}},
+        'finish_when': {'done': 'ask'}, 'provider': {'kind': 'resident'},
+        'timeout_seconds': 25, 'interval_ms': 10000,
+    }
+
+
+def idle_checkin_workflows():
+    return [idle_checkin_workflow(), idle_checkin_repeat_workflow()]
 
 
 def checkin_prompt_for(live, attempt=1):
@@ -874,17 +895,21 @@ def checkin_prompt_for(live, attempt=1):
             return '滤杯架稳了吗？放好说一声。'
         return '把滤杯架到分享壶上就行，放好了告诉我一声。'
     if phase == 'paper':
-        if attempt == 1:
-            return '滤纸放进滤杯了吗？放好告诉我一声。'
-        if attempt == 2:
-            return '滤纸放好了吗？说一声放好了就行。'
-        return '把滤纸折边撑开放进滤杯，放好跟我说一声。'
+        variants = (
+            '滤纸放进滤杯了吗？放好告诉我一声。',
+            '滤纸放好了吗？说一声放好了就行。',
+            '把滤纸折边撑开放进滤杯贴住杯壁，好了跟我说一声。',
+            '还没放滤纸哦，先把滤纸放进滤杯咱们再继续下一步。',
+        )
+        return variants[0] if attempt == 1 else variants[1 + (attempt - 2) % (len(variants) - 1)]
     if phase == 'rinse':
-        if attempt == 1:
-            return '滤纸润湿好了吗？润好告诉我一声。'
-        if attempt == 2:
-            return '滤纸润湿完成了吗？说一声润湿好了就行。'
-        return '沿杯壁绕圈把滤纸冲湿贴合，润好了告诉我一声。'
+        variants = (
+            '滤纸润湿好了吗？润好告诉我一声。',
+            '滤纸润湿完成了吗？说一声润湿好了就行。',
+            '沿杯壁绕圈把滤纸冲湿贴合，润好了告诉我一声。',
+            '先把滤纸冲湿贴住杯壁哦，弄好了跟我说一声。',
+        )
+        return variants[0] if attempt == 1 else variants[1 + (attempt - 2) % (len(variants) - 1)]
     if phase == 'discard_rinse':
         if attempt == 1:
             return '润纸水倒掉，滤杯放回去了吗？'
@@ -1260,9 +1285,14 @@ class IdleCheckin:
         self.utterance_id = None
         self.guidance_ready = False
         self.request_id = self._next_request('start')
+        workflow_id = (
+            IDLE_CHECKIN_REPEAT_WORKFLOW_ID
+            if self.current_kind == 'checkin' and self.phase_attempts >= 2 and self.phase_attempts % 2 == 0
+            else IDLE_CHECKIN_WORKFLOW_ID
+        )
         await self.send({
             'type': 'workflow.start',
-            'workflow_id': IDLE_CHECKIN_WORKFLOW_ID,
+            'workflow_id': workflow_id,
             'request_id': self.request_id,
         })
 
@@ -1326,13 +1356,17 @@ class IdleCheckin:
                     await self.retire('user_speaking')
             if isinstance(event.get('output'), str):
                 self.output_state = event['output']
-                self.last_activity_at = now
+                if event['output'] != 'idle':
+                    self.last_activity_at = now
             return
         if kind == 'input_audio_transcription.finalized':
             row = ((event.get('record') or {}).get('current')
                    if isinstance(event.get('record'), dict) else None)
-            text = str(row.get('text') or '').strip() if isinstance(row, dict) else ''
-            if text and not (isinstance(row, dict) and row.get('rejected') is True):
+            text = str(row.get('text') or '').strip() if isinstance(row, dict) else str(event.get('text') or '').strip()
+            cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
+            rejected = (isinstance(row, dict) and row.get('rejected') is True) or event.get('rejected') is True
+            unverified = (isinstance(row, dict) and row.get('recipient_verified') is False) or event.get('recipient_verified') is False
+            if cleaned and not rejected and not unverified:
                 self.last_activity_at = now
                 self.phase_attempts = 0
                 self.live._omni_checkin_attempts = 0
@@ -1412,8 +1446,9 @@ class IdleCheckin:
                 await self.retire('empty_response')
             return
         if kind == 'response.done':
-            self.last_activity_at = now
             rid = event.get('response_id')
+            if isinstance(rid, str) and (rid in self.seen_utterances or rid in self.seen_audio):
+                self.last_activity_at = now
             is_workflow_done = isinstance(rid, str) and rid.startswith('workflow-')
             if (self.state == 'running' and self.guidance_ready
                     and not self.playback_active
@@ -1928,7 +1963,7 @@ def bean_language(text):
             .replace('埃塞阿比亚', '埃塞俄比亚').replace('爱塞俄比亚', '埃塞俄比亚').replace('艾塞俄比亚', '埃塞俄比亚')
             .replace('水洗爱塞', '水洗埃塞').replace('水洗艾塞', '水洗埃塞').replace('水喜埃塞', '水洗埃塞')
             .replace('日晒爱塞', '日晒埃塞').replace('日晒艾塞', '日晒埃塞').replace('日哂埃塞', '日晒埃塞')
-            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理')
+            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理').replace('秘鲁里', '蜜处理')
             .replace('第一碗', '第一款').replace('第一罐', '第一款')
             .replace('第二碗', '第二款').replace('第二罐', '第二款')
             .replace('第三碗', '第三款').replace('第三罐', '第三款'))

@@ -32,7 +32,7 @@ def interpret(text, proposed=None):
     text = (text.replace('埃塞阿比亚', '埃塞俄比亚').replace('爱塞俄比亚', '埃塞俄比亚').replace('艾塞俄比亚', '埃塞俄比亚')
             .replace('水洗爱塞', '水洗埃塞').replace('水洗艾塞', '水洗埃塞').replace('水喜埃塞', '水洗埃塞')
             .replace('日晒爱塞', '日晒埃塞').replace('日晒艾塞', '日晒埃塞').replace('日哂埃塞', '日晒埃塞')
-            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理')
+            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理').replace('秘鲁里', '蜜处理')
             .replace('第一碗', '第一款').replace('第一罐', '第一款')
             .replace('第二碗', '第二款').replace('第二罐', '第二款')
             .replace('第三碗', '第三款').replace('第三罐', '第三款'))
