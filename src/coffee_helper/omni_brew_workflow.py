@@ -336,6 +336,39 @@ SINGLE_NODE_TITLES = {
     'finish': '等待滴滤完成出杯',
 }
 
+_VISUAL_TRANSITION_PREFIXES = {
+    'paper': '我看到你架好滤杯了，接下来',
+    'rinse': '我看到你放好滤纸了，接下来',
+    'discard': '我看到你润湿滤纸了，接下来',
+    'grounds': '我看到你倒掉润纸水、放回滤杯了，接下来',
+    'start_pour_1': '我看到你加好咖啡粉了，接下来',
+    'start_pour_2': '闷蒸时间到啦，接下来',
+    'finish': '第三段注水完成啦，接下来',
+}
+
+
+def visual_transition_prompt(coach, phase):
+    """Build a natural bridge prompt acknowledging the completed step before guiding the next."""
+    node_key = PREPARATION_NODES.get(phase)
+    if phase == 'acquire':
+        node_key = 'setup'
+    elif phase == 'pouring':
+        node_key = f'pour_{max(1, getattr(coach, "pour_count", 1))}'
+    elif phase == 'wait':
+        node_key = 'bloom'
+    elif phase in ('next_pour', 'intermediate_wait'):
+        node_key = f'start_pour_{getattr(coach, "pour_count", 0) + 1}'
+    elif phase == 'drawdown':
+        node_key = 'finish'
+    entry = workflow_definition(recipe=coach.recipe)['flow']['nodes'].get(node_key) if node_key else None
+    if not entry:
+        return None
+    instruction = entry['task_messages'][0]['content'].strip()
+    prefix = _VISUAL_TRANSITION_PREFIXES.get(node_key)
+    if prefix and not instruction.startswith(prefix):
+        return prefix + instruction
+    return instruction
+
 
 def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None,
                                      interactive_prep=False):
@@ -354,6 +387,11 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
         definition['flow']['initial_node'] = name
         node = deepcopy(full['flow']['nodes'][name])
         node.pop('functions', None)
+        transition_prefix = _VISUAL_TRANSITION_PREFIXES.get(name)
+        if transition_prefix and node.get('task_messages'):
+            base_content = node['task_messages'][0].get('content', '')
+            if isinstance(base_content, str) and base_content and not base_content.startswith(transition_prefix):
+                node['task_messages'][0]['content'] = transition_prefix + base_content
         if name.startswith('pour_'):
             # start_pour_* already announced the pour target; pour_* silently watches for stop.
             node['respond_immediately'] = False
@@ -581,7 +619,7 @@ class BrewWorkflow:
         self.definition = next(definition for definition in catalog
                                if definition['id'] == identifier)
 
-    async def _switch(self, phase, *, cancel_remote=True, keep_bloom=False):
+    async def _switch(self, phase, *, cancel_remote=True, keep_bloom=False, visual_advance=False):
         if self.request_id:
             self.retired_requests.add(self.request_id)
         retired_run = self.run_id
@@ -617,11 +655,13 @@ class BrewWorkflow:
             self.cancel_request = self._request('cancel')
             self.cancel_started_at = time.monotonic()
             await self.send({'type': 'workflow.cancel', 'run_id': retired_run, 'request_id': self.cancel_request})
-        elif not cancel_remote and self.single_node and getattr(self.live, 'stage_live', False) and phase in ('discard_rinse', 'grounds'):
-            action = next_visual_action(self.cup)
-            if action and action.get('instruction'):
+        if (visual_advance and self.single_node
+                and getattr(self.live, 'stage_live', False)
+                and phase in ('rinse', 'discard_rinse', 'grounds')):
+            prompt = visual_transition_prompt(self.cup, phase)
+            if prompt:
                 self.live._omni_pending_workflow_reminder = (
-                    getattr(self.live, 'epoch', 0), phase, action['instruction'],
+                    getattr(self.live, 'epoch', 0), phase, prompt,
                 )
 
     def _preparation_override_restarts(self, override):
@@ -862,7 +902,11 @@ class BrewWorkflow:
                            'workflow_id': self.definition['id'], 'run_id': self.run_id,
                            'job_id': result['job_id'], 'request_id': self.request_id, 'at': time.time()})
                 self.request_id = None
+                self.request_started_at = None
                 await self._publish()
+            else:
+                self.request_id = None
+                self.request_started_at = None
             return
         if (kind == 'response.done' and isinstance(event.get('response_id'), str)
                 and event['response_id'].startswith('workflow-')
@@ -1044,27 +1088,27 @@ class BrewWorkflow:
             if facts.get('grounds_present') == 'yes' and (
                 grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
             ):
-                self.nodes['paper'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+                self.nodes['paper'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True, 'local_complete': True}
         elif active == 'rinse':
             grounds_conf = confs.get('grounds_present')
             if facts.get('grounds_present') == 'yes' and (
                 grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
             ):
-                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True, 'local_complete': True}
             elif facts.get('rinsing') == 'yes':
                 self._rinsing_seen = True
                 if self.nodes.get('rinse', {}).get('status') != 'running':
                     self.nodes['rinse'] = {'status': 'running', 'source_t': stamp}
             elif (self._rinsing_seen and facts.get('rinsing') == 'no') or facts.get('paper_wet') == 'yes':
-                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp}
+                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp, 'local_complete': True}
         elif active == 'discard':
             grounds_conf = confs.get('grounds_present')
             if facts.get('grounds_present') == 'yes' and (
                 grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
             ):
-                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True, 'local_complete': True}
             elif facts.get('rinse_discarded') == 'yes':
-                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp}
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp, 'local_complete': True}
             elif facts.get('vessel_open') == 'yes' or facts.get('dripper_seated') == 'no':
                 self._discard_unseated_seen = True
                 if self.nodes.get('discard', {}).get('status') != 'running':
@@ -1072,7 +1116,7 @@ class BrewWorkflow:
             elif (self._discard_unseated_seen
                   and facts.get('dripper_seated') == 'yes'
                   and facts.get('vessel_open') != 'yes'):
-                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp}
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp, 'local_complete': True}
         elif active == 'finish':
             vessel_conf = confs.get('vessel_open')
             if facts.get('vessel_open') == 'yes' and (
@@ -1080,7 +1124,7 @@ class BrewWorkflow:
             ):
                 self._finish_yes_streak += 1
                 if self._finish_yes_streak >= 2:
-                    self.nodes['finish'] = {'status': 'completed', 'source_t': stamp}
+                    self.nodes['finish'] = {'status': 'completed', 'source_t': stamp, 'local_complete': True}
                 elif self.nodes.get('finish', {}).get('status') != 'running':
                     self.nodes['finish'] = {'status': 'running', 'source_t': stamp}
             else:
@@ -1161,10 +1205,17 @@ class BrewWorkflow:
         if not self.single_node or not self.run_id:
             return False
         active_node = self.definition['flow']['initial_node']
-        if self.nodes.get(active_node, {}).get('status') != 'completed':
+        node_state = self.nodes.get(active_node) or {}
+        if node_state.get('status') != 'completed':
             return False
+        local_complete = bool(node_state.get('local_complete'))
         next_phase = projection['phase']
-        await self._switch(next_phase, cancel_remote=False, keep_bloom=(next_phase == 'wait'))
+        await self._switch(
+            next_phase,
+            cancel_remote=local_complete,
+            keep_bloom=(next_phase == 'wait'),
+            visual_advance=True,
+        )
         next_node = self.definition['flow']['initial_node']
         user_busy = (self.input_speaking
                      and self.definition['flow']['nodes'].get(next_node, {}).get('respond_immediately')
@@ -1174,6 +1225,7 @@ class BrewWorkflow:
                 and not self.cancel_request and not self.request_id
                 and not self.live.choosing_bean and self.live.selected_bean):
             self.request_id = self._request('start')
+            self.request_started_at = time.monotonic()
             await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
         return True
 

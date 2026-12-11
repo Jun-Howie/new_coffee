@@ -2405,6 +2405,11 @@ def test_interactive_paper_rinse_discard_until_visual_grounds_starts_three_pours
         assert updates[-1]['observed_steps'] == {
             'paper': 'observed', 'rinse': 'observed', 'rinse_discarded': 'observed', 'grounds': 'observed',
         }
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'wf-p-inter'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
         assert sent[-1]['workflow_id'] == 'coffee-live-guide-start_pour_1'
 
     asyncio.run(run_flow())
@@ -2723,6 +2728,91 @@ def test_stage_streamlined_flow_no_pouring_pause_no_double_prep_speech_and_fuzzy
         assert rtc_omni._native_step_mismatch(live, '现在把润纸水倒掉，然后我们加咖啡粉。') is False
 
     asyncio.run(run())
+
+
+def test_incremental_local_agreement_asr_stitches_and_triggers_unanswered_question():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [49.0]
+    sent = []
+    logs = []
+    marker = object()
+
+    async def send(event):
+        sent.append(event)
+
+    coach = Coach(Recipe())
+    coach.phase = Phase.PAPER
+    coach.observed_steps['dripper'] = 'observed'
+    live = SimpleNamespace(
+        id='cup-stitch', epoch=3, active=True, choosing_bean=False, omni_stage=True,
+        stage_live=True, omni_video=True,
+        selected_bean={'id': 'brazil_daterra_honey_yellow_catuai', 'name': '蜜处理巴西'},
+        bean_proposal=None, coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda name, payload: logs.append((name, payload)),
+    )
+    checkin = rtc_omni.IdleCheckin(live, marker, send, brew=None, clock=lambda: now[0])
+    gate = rtc_omni.GuidanceGate()
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+
+        # Replay exact 20126 local_agreement incremental chunks for "一定要放滤纸吗？"
+        now[0] = 49.53
+        await checkin.observe({'type': 'input_audio_transcription.updated', 'epoch': 3, 'provisional_text': '一定要。'})
+        now[0] = 49.89
+        await checkin.observe({
+            'type': 'input_audio_transcription.finalized', 'epoch': 3, 'item_id': 'seg-1',
+            'reason': 'local_agreement', 'recipient_verified': False, 'rejected': False,
+            'record': {'current': {'text': '一定要', 'rejected': False}},
+        })
+        await checkin.observe({'type': 'input_audio_transcription.updated', 'epoch': 3, 'provisional_text': '放滤纸。'})
+        now[0] = 50.26
+        await checkin.observe({
+            'type': 'input_audio_transcription.finalized', 'epoch': 3, 'item_id': 'seg-2',
+            'reason': 'local_agreement', 'recipient_verified': False, 'rejected': False,
+            'record': {'current': {'text': '放滤纸', 'rejected': False}},
+        })
+        await checkin.observe({'type': 'input_audio_transcription.updated', 'epoch': 3, 'provisional_text': '吗？'})
+        assert live._omni_pending_user_question['text'] == '一定要放滤纸吗？'
+
+        now[0] = 50.54
+        await checkin.observe({
+            'type': 'input_audio_transcription.finalized', 'epoch': 3, 'item_id': 'seg-3',
+            'reason': 'local_agreement', 'recipient_verified': False, 'rejected': False,
+            'record': {'current': {'text': '吗', 'rejected': False}},
+        })
+        await checkin.observe({'type': 'input_audio_transcription.updated', 'epoch': 3, 'provisional_text': '？'})
+        assert live._omni_pending_user_question['text'] == '一定要放滤纸吗？'
+
+        # After 2.2s with no upstream commit/response, local unanswered_question rescue fires!
+        now[0] = 52.8
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert len(sent) == 1
+        assert sent[0]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        triggered = [p for _, p in logs if p.get('type') == 'coffee.unanswered_question.triggered']
+        assert len(triggered) == 1
+        assert triggered[0]['question'] == '一定要放滤纸吗？'
+
+        # coffee_state surfaces the full stitched question in reply_instruction
+        gate.allow(live, {'type': 'response.created', 'epoch': 3, 'response_id': 'workflow-stitch-1'})
+        tool_res = await gate.dispatch_tool(
+            live,
+            {'type': 'response.tool.call', 'epoch': 3, 'response_id': 'workflow-stitch-1', 'name': 'coffee_state', 'arguments': {}},
+            connection=marker,
+        )
+        assert tool_res['pending_user_question'] == '一定要放滤纸吗？'
+        assert '一定要放滤纸吗？' in tool_res['reply_instruction']
+
+        # Cumulative updates do not duplicate text, and a >3.5s gap starts a fresh utterance
+        assert rtc_omni._stitch_provisional_asr_text(live, '一定要', 60.0, finalized=True, item_id='c-1') == '一定要'
+        assert rtc_omni._stitch_provisional_asr_text(live, '一定要放滤纸吗？', 60.3, finalized=False) == '一定要放滤纸吗？'
+        assert rtc_omni._stitch_provisional_asr_text(live, '水温多少？', 65.0, finalized=False) == '水温多少？'
+
+    asyncio.run(run())
+
 
 
 

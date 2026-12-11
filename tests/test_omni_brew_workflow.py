@@ -747,6 +747,11 @@ def test_single_node_rinse_stop_and_discard_grounds_catchup_advance_locally():
                             'facts': {'rinsing': 'no', 'paper_wet': 'unknown'},
                             'confidence': {'rinsing': 0.75, 'paper_wet': 0.46}})
         assert updates[-1]['phase'] == 'discard_rinse'
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-rinse'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-discard'
         await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
@@ -758,6 +763,11 @@ def test_single_node_rinse_stop_and_discard_grounds_catchup_advance_locally():
                             'confidence': {'rinse_discarded': 0.50, 'grounds_present': 0.91}})
         assert updates[-1]['phase'] == 'first_pour'
         assert updates[-1]['observed_steps'] == {'rinse_discarded': 'observed', 'grounds': 'observed'}
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-discard'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-start_pour_1'
 
@@ -790,6 +800,11 @@ def test_single_node_rinse_grounds_catchup_jumps_straight_to_first_pour():
         assert updates[-1]['observed_steps'] == {
             'rinse': 'observed', 'rinse_discarded': 'observed', 'grounds': 'observed',
         }
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-rinse'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-start_pour_1'
 
@@ -882,6 +897,11 @@ def test_single_node_discard_completes_on_unseat_then_reseat_without_false_posit
                             'confidence': {'rinse_discarded': 0.52, 'vessel_open': 0.80, 'dripper_seated': 0.84}})
         assert updates[-1]['phase'] == 'grounds'
         assert updates[-1]['observed_steps'] == {'rinse_discarded': 'observed'}
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-discard'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
 
@@ -976,6 +996,59 @@ def test_single_node_finish_does_not_complete_on_coffee_visible_while_dripper_on
                             'run_id': 'run-finish', 'source': {'frame_capture_us': [205_000_000]},
                             'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.75}})
         assert updates[-1]['phase'] == 'done'
+
+    asyncio.run(run())
+
+
+def test_single_node_rinse_local_complete_cancels_upstream_and_queues_bridge_prompt():
+    from coffee_helper.domain import Phase
+    from coffee_helper.omni_brew_workflow import single_node_workflow_definitions
+
+    defs = {item['id']: item for item in single_node_workflow_definitions(rounds=3, interactive_prep=True)}
+    assert defs[WORKFLOW_ID + '-paper']['flow']['nodes']['paper']['task_messages'][0]['content'].startswith('我看到你架好滤杯了，接下来')
+    assert defs[WORKFLOW_ID + '-rinse']['flow']['nodes']['rinse']['task_messages'][0]['content'].startswith('我看到你放好滤纸了，接下来')
+    assert defs[WORKFLOW_ID + '-discard']['flow']['nodes']['discard']['task_messages'][0]['content'].startswith('我看到你润湿滤纸了，接下来')
+    assert defs[WORKFLOW_ID + '-grounds']['flow']['nodes']['grounds']['task_messages'][0]['content'].startswith('我看到你倒掉润纸水、放回滤杯了，接下来')
+    assert defs[WORKFLOW_ID + '-start_pour_1']['flow']['nodes']['start_pour_1']['task_messages'][0]['content'].startswith('我看到你加好咖啡粉了，接下来')
+
+    live, _, sent, updates, now = setup()
+    live.stage_live = True
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase.RINSE
+        await flow.observe({'type': 'session.ready'})
+        await flow._switch('rinse', cancel_remote=False)
+        await flow.tick(greeting_done=True, camera_t=66.0)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-rinse'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-rinse', 'run_id': 'run-rinse'}})
+        # Local paper_wet='yes' observation must cancel still-running upstream rinse run instead of
+        # colliding workflow.start('discard'), and queue a bridged voice reminder for discard_rinse.
+        await flow.observe({'type': 'workflow.observation', 'seq': 10, 'workflow_id': WORKFLOW_ID + '-rinse',
+                            'run_id': 'run-rinse', 'source': {'frame_capture_us': [76_000_000]},
+                            'facts': {'rinsing': 'unknown', 'paper_wet': 'yes'},
+                            'confidence': {'rinsing': 0.72, 'paper_wet': 0.60}})
+        assert updates[-1]['phase'] == 'discard_rinse'
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-rinse'
+        reminder = getattr(live, '_omni_pending_workflow_reminder', None)
+        assert reminder is not None
+        assert reminder[1] == 'discard_rinse'
+        assert reminder[2].startswith('我看到你润湿滤纸了，接下来')
+        # Once cancel acks, next tick starts coffee-live-guide-discard cleanly.
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True, camera_t=77.0)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-discard'
 
     asyncio.run(run())
 

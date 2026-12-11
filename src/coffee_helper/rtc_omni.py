@@ -797,6 +797,7 @@ IDLE_OUTPUT_STALE_TIMEOUT_SECONDS = 6.0
 IDLE_PLAYBACK_STALE_TIMEOUT_SECONDS = 45.0
 UNANSWERED_QUESTION_DELAY_SECONDS = 2.2
 UNANSWERED_QUESTION_MAX_AGE_SECONDS = 18.0
+ASR_UTTERANCE_STITCH_GAP_SECONDS = 3.5
 UNCOMMITTED_BEAN_RESCUE_DELAY_SECONDS = 1.4
 _BEAN_QUERY_OR_NEGATION = re.compile(
     r'有什么|有哪些|哪几款|几款|区别|不同|介绍|风味|口感|推荐|比较|对比|不喝|不要|别选|不是|[?？]'
@@ -902,6 +903,66 @@ def _record_uncommitted_bean_choice(live, text, now):
         'epoch': getattr(live, 'epoch', 0),
         'handled': False,
     }
+
+
+def _reset_provisional_asr_buffer(live):
+    live._omni_asr_utterance_buf = None
+
+
+def _stitch_provisional_asr_text(live, text, now, *, finalized=False, item_id=None):
+    """Stitch incremental local_agreement ASR chunks into one utterance.
+
+    Some realtime gateways (e.g. wmp2 20126) emit incremental `local_agreement`
+    finalized slices (`"一定要"`, `"放滤纸"`, `"吗"`) plus a short tail in
+    `input_audio_transcription.updated` (`"吗？"`, `"？"`), while others emit
+    cumulative text in each event. This helper reconstructs the full utterance
+    for both protocols so unanswered-question and bean-rescue checks see the
+    complete sentence.
+    """
+    if not isinstance(text, str):
+        return ''
+    piece = text.strip()
+    if not piece:
+        return ''
+    epoch = getattr(live, 'epoch', 0)
+    buf = getattr(live, '_omni_asr_utterance_buf', None)
+    if (not isinstance(buf, dict)
+            or buf.get('epoch') != epoch
+            or (now is not None and (now - buf.get('updated_at', now)) > ASR_UTTERANCE_STITCH_GAP_SECONDS)):
+        buf = {
+            'epoch': epoch,
+            'finalized_text': '',
+            'last_item_id': None,
+            'updated_at': now,
+        }
+        live._omni_asr_utterance_buf = buf
+    prev_final = buf.get('finalized_text') or ''
+    if finalized:
+        if item_id is not None and item_id == buf.get('last_item_id'):
+            buf['updated_at'] = now
+            return prev_final
+        if prev_final and (piece.startswith(prev_final) or (
+            re.sub(r'[。，、！？,.!?\s]+', '', piece).startswith(re.sub(r'[。，、！？,.!?\s]+', '', prev_final))
+            and re.sub(r'[。，、！？,.!?\s]+', '', prev_final)
+        )):
+            combined = piece
+        else:
+            combined = prev_final + piece
+        buf['finalized_text'] = combined[-200:]
+        buf['last_item_id'] = item_id
+        buf['updated_at'] = now
+        return buf['finalized_text']
+    buf['updated_at'] = now
+    if not prev_final:
+        return piece
+    prev_clean = re.sub(r'[。，、！？,.!?\s]+', '', prev_final)
+    piece_clean = re.sub(r'[。，、！？,.!?\s]+', '', piece)
+    if piece.startswith(prev_final) or (prev_clean and piece_clean.startswith(prev_clean)):
+        return piece
+    # Avoid duplicating trailing punctuation if prev_final already ends with the same punctuation
+    if not piece_clean and prev_final.endswith(piece):
+        return prev_final
+    return (prev_final + piece)[-200:]
 
 
 def _record_provisional_user_question(live, text, now):
@@ -1544,21 +1605,23 @@ class IdleCheckin:
             text = (event.get('provisional_text') or event.get('text')
                     or (row.get('text') if isinstance(row, dict) else '') or '')
             text = str(text).strip()
-            cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
             rejected = (isinstance(row, dict) and row.get('rejected') is True) or event.get('rejected') is True
-            if cleaned and not rejected and not is_custom_words_hallucination(text):
-                if self.input_speaking:
-                    self.input_speaking_at = now
-                _record_uncommitted_bean_choice(self.live, text, now)
-                if not _is_recently_handled_question(self.live, text, now):
-                    self.last_activity_at = now
-                    _record_provisional_user_question(self.live, text, now)
-                    if (self.state in ('starting', 'running')
-                            and self.current_kind in ('unanswered_question', 'done')
-                            and self.started_at is not None
-                            and now - self.started_at >= 0.5
-                            and len(cleaned) >= 4):
-                        await self.retire('user_interrupted')
+            if text and not rejected and not is_custom_words_hallucination(text):
+                stitched = _stitch_provisional_asr_text(self.live, text, now, finalized=False)
+                cleaned = re.sub(r'[。，、！？,.!?\s]+', '', stitched)
+                if cleaned and not is_custom_words_hallucination(stitched):
+                    if self.input_speaking:
+                        self.input_speaking_at = now
+                    _record_uncommitted_bean_choice(self.live, stitched, now)
+                    if not _is_recently_handled_question(self.live, stitched, now):
+                        self.last_activity_at = now
+                        _record_provisional_user_question(self.live, stitched, now)
+                        if (self.state in ('starting', 'running')
+                                and self.current_kind in ('unanswered_question', 'done')
+                                and self.started_at is not None
+                                and now - self.started_at >= 0.5
+                                and len(cleaned) >= 4):
+                            await self.retire('user_interrupted')
             return
         if kind == 'input_audio_transcription.finalized':
             row = ((event.get('record') or {}).get('current')
@@ -1568,18 +1631,27 @@ class IdleCheckin:
             rejected = (isinstance(row, dict) and row.get('rejected') is True) or event.get('rejected') is True
             unverified = (isinstance(row, dict) and row.get('recipient_verified') is False) or event.get('recipient_verified') is False
             is_decoder_boundary = event.get('reason') == 'decoder_boundary'
+            is_local_agreement = event.get('reason') == 'local_agreement'
+            stitched = text
+            if cleaned and not rejected and not is_decoder_boundary and (is_local_agreement or not unverified):
+                stitched = _stitch_provisional_asr_text(
+                    self.live, text, now, finalized=True, item_id=event.get('item_id'),
+                )
             if cleaned and not rejected:
-                _record_uncommitted_bean_choice(self.live, text, now)
+                _record_uncommitted_bean_choice(self.live, stitched, now)
+            if cleaned and not rejected and not is_decoder_boundary and is_local_agreement and unverified:
+                if not _is_recently_handled_question(self.live, stitched, now):
+                    _record_provisional_user_question(self.live, stitched, now)
             if cleaned and not rejected and not unverified and not is_decoder_boundary:
                 if self.input_speaking:
                     self.input_speaking_at = now
                 self.last_activity_at = now
                 self.phase_attempts = 0
                 self.live._omni_checkin_attempts = 0
-                _record_provisional_user_question(self.live, text, now)
+                _record_provisional_user_question(self.live, stitched, now)
                 if (self.state in ('starting', 'running')
                         and self.current_kind in ('unanswered_question', 'done')
-                        and not _is_recently_handled_question(self.live, text, now)):
+                        and not _is_recently_handled_question(self.live, stitched, now)):
                     await self.retire('user_interrupted')
             return
         if kind == 'input_audio_transcription.committed':
@@ -1594,6 +1666,7 @@ class IdleCheckin:
                 _remember_handled_question(self.live, text, now)
                 self.live._omni_pending_user_question = None
                 self.live._omni_pending_uncommitted_bean = None
+                _reset_provisional_asr_buffer(self.live)
                 self.last_activity_at = now
                 self.phase_attempts = 0
                 self.live._omni_checkin_attempts = 0
@@ -1640,6 +1713,7 @@ class IdleCheckin:
             uid = event.get('utterance_id')
             if isinstance(rid, str) and not rid.startswith('workflow-'):
                 self.live._omni_pending_user_question = None
+                _reset_provisional_asr_buffer(self.live)
             if isinstance(rid, str) and (
                 not rid.startswith('workflow-')
                 or (self.state == 'idle' and self.response_id is None)
@@ -1869,6 +1943,7 @@ class IdleCheckin:
                 and UNANSWERED_QUESTION_DELAY_SECONDS <= now - pending_q.get('updated_at', now) <= UNANSWERED_QUESTION_MAX_AGE_SECONDS):
             pending_q['triggered'] = True
             _remember_handled_question(self.live, pending_q.get('text', ''), now)
+            _reset_provisional_asr_buffer(self.live)
             self.current_kind = 'unanswered_question'
             log = getattr(self.live, 'log', None)
             if callable(log):
@@ -1933,7 +2008,7 @@ class IdleCheckin:
             if self.brew is not None and not getattr(self.live, 'choosing_bean', False):
                 paused = await self.brew.pause_for_checkin()
                 if paused is None:
-                    self.live._omni_checkin_override = None
+                    self.reminder_due_at = now + 0.3
                     return
                 if paused is False:
                     self.state = 'pausing_brew'
