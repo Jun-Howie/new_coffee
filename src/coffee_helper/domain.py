@@ -908,9 +908,12 @@ class Coach:
             'paper_rinsed': (Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
             'prep_ready': (Phase.DRIPPER, Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
             'rinse_discarded': (Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST),
-            'dripper_returned': (Phase.DISCARD, Phase.FIRST),
-            'rinse_prepared': (Phase.DISCARD, Phase.FIRST),
-            'grounds_added': (Phase.GROUNDS, Phase.RINSE, Phase.DISCARD),
+            'dripper_returned': ((Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST)
+                                 if stage_workflow else (Phase.DISCARD, Phase.FIRST)),
+            'rinse_prepared': ((Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.FIRST)
+                               if stage_workflow else (Phase.DISCARD, Phase.FIRST)),
+            'grounds_added': ((Phase.PAPER, Phase.RINSE, Phase.DISCARD, Phase.GROUNDS)
+                              if stage_workflow else (Phase.GROUNDS, Phase.RINSE, Phase.DISCARD)),
             'pour_started': (Phase.FIRST, Phase.NEXT),
             'pour_ended': (Phase.FIRST, Phase.NEXT, Phase.POURING, Phase.CONFIRM),
             'surface_low': (Phase.BETWEEN,),
@@ -953,7 +956,8 @@ class Coach:
         elif action == 'paper_placed':
             if self.observed_steps.get('paper') not in ('observed', 'visual'):
                 self.observed_steps['paper'] = 'user_confirmed'
-            self.pending_actions.add('paper_checked')
+            if not stage_workflow:
+                self.pending_actions.add('paper_checked')
             self.rinse_guidance.required = True
             self.transition(Phase.RINSE, 'user_confirmed_paper')
         elif action == 'prep_ready':
@@ -987,12 +991,13 @@ class Coach:
             if self.phase != Phase.FIRST:
                 self.transition(Phase.DISCARD, 'user_confirmed_rinse')
         elif action in ('rinse_discarded', 'dripper_returned', 'rinse_prepared'):
-            if action == 'rinse_discarded' and self.phase in (Phase.PAPER, Phase.RINSE):
-                # Early catch-up: pouring out rinse water implies the earlier preparation steps.
+            if (action == 'rinse_discarded' or stage_workflow) and self.phase in (Phase.PAPER, Phase.RINSE):
+                # Early catch-up: completing discard/return implies the earlier preparation steps.
                 for key in ('paper', 'rinse', 'paper_quality', 'assembly'):
                     if self.observed_steps.get(key) not in ('observed', 'visual'):
                         self.observed_steps[key] = 'user_confirmed'
                 self.rinsed = self.rinse_water_seen = self.quality_confirmed = True
+                self.disposal_confirmed = True
                 self.dripper_returned = True
                 self.rinse_active = False
                 self.rinse_stopped_at = self.clock
@@ -1014,7 +1019,12 @@ class Coach:
                 if self.phase != Phase.FIRST:
                     self.transition(Phase.GROUNDS, 'user_confirmed_rinse_preparation')
         elif action == 'grounds_added':
-            self.voice_preparation_pending = (self.phase != Phase.GROUNDS or 'paper_checked' in self.pending_actions)
+            if stage_workflow:
+                self.voice_preparation_pending = False
+                self.rinsed = self.quality_confirmed = self.disposal_confirmed = self.dripper_returned = True
+                self.pending_actions.discard('paper_checked')
+            else:
+                self.voice_preparation_pending = (self.phase != Phase.GROUNDS or 'paper_checked' in self.pending_actions)
             self.powder_added = True
             self.rinse_active = False
             if self.observed_steps.get('grounds') not in ('observed', 'visual'):

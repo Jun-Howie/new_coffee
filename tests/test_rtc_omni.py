@@ -2299,3 +2299,108 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
         assert '严禁保持沉默' in res.get('reply_instruction', '')
 
     asyncio.run(run_30235_fix())
+
+
+def test_interactive_paper_rinse_discard_until_visual_grounds_starts_three_pours():
+    from coffee_helper import omni_brew_workflow
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    # 1. On stage_live=True, paper/rinse/discard cancel mandatory visual checks and only watch grounds_present
+    defs = {
+        d['id']: d
+        for d in omni_brew_workflow.single_node_workflow_definitions(recipe=Recipe(), interactive_prep=True)
+    }
+    for step in ('paper', 'rinse', 'discard'):
+        wf_def = defs[f'coffee-live-guide-{step}']
+        assert set(wf_def['observations']) == {'grounds_present'}
+        assert wf_def['bindings'][step]['complete'] == {'seen': 'grounds_present'}
+
+    # 2. Conversational replies ("好了" / "下一步" / multi-step catchup) advance paper -> rinse -> discard -> grounds
+    coach = Coach(Recipe())
+    coach.phase = Phase.PAPER
+    published = []
+    sent = []
+
+    async def publish():
+        published.append(coach.phase.value)
+
+    async def send(ev):
+        sent.append(ev)
+
+    live = SimpleNamespace(
+        id='cup-inter', epoch=1, active=True, choosing_bean=False,
+        omni_stage=True, stage_live=True, omni_video=True,
+        selected_bean={'id': 'ethiopia_bensa_washed_74158', 'name': '水洗埃塞俄比亚'},
+        coach=coach, resume_needs_confirmation=False, omni_workflow_paused=False,
+        omni_preparation_override=None, omni_visual=None,
+        publish=publish, log=lambda *_a, **_kw: None, log_voice_session=lambda *_a, **_kw: None,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+    )
+    updates = []
+
+    async def apply_visual(proj):
+        updates.append(proj)
+        if proj['phase'] == 'first_pour':
+            coach.phase = Phase.FIRST
+            coach.powder_added = True
+
+    live.apply_omni_visual_state = apply_visual
+
+    async def run_flow():
+        # Casual "好了。" / "下一步" in paper/rinse/discard parses cleanly for gate_rescue & tool confirmation
+        assert rtc_omni.controlled_completion('好了。', 'paper') == ('paper_placed', None)
+        assert rtc_omni.controlled_completion('下一步。', 'rinse') == ('paper_rinsed', None)
+        assert rtc_omni.controlled_completion('可以了。', 'discard_rinse') == ('rinse_discarded', None)
+        assert rtc_omni.controlled_completion('倒掉了。', 'discard_rinse') == ('rinse_prepared', None)
+
+        src1 = {'epoch': 1, 'configuration_revision': 1, 'input_revision': 1}
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed', 'item_id': 'u1',
+            'source_identity': src1,
+            'record': {'current': {'text': '好了。', 'rejected': False}},
+        })
+        res1 = await rtc_omni.confirm_from_tool(live, {
+            'source_identity': src1, 'arguments': {'action': 'paper_placed'},
+        })
+        assert res1['accepted'] is True
+        assert coach.phase == Phase.RINSE
+        assert 'paper_checked' not in coach.pending_actions
+
+        # Multi-step tool confirmation (rinse_discarded directly from paper/rinse) jumps straight to grounds!
+        coach.phase = Phase.PAPER
+        src2 = {'epoch': 1, 'configuration_revision': 1, 'input_revision': 2}
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed', 'item_id': 'u2',
+            'source_identity': src2,
+            'record': {'current': {'text': '滤纸冲好了，润纸水我也倒掉了。', 'rejected': False}},
+        })
+        res2 = await rtc_omni.confirm_from_tool(live, {
+            'source_identity': src2, 'arguments': {'action': 'rinse_discarded'},
+        })
+        assert res2['accepted'] is True
+        assert coach.phase == Phase.GROUNDS
+
+        # Also test visual grounds_present catch-up straight from paper -> first_pour (three pours)!
+        coach.phase = Phase.PAPER
+        live.omni_preparation_override = None
+        flow = omni_brew_workflow.BrewWorkflow(live, send, single_node=True)
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['workflow_id'] == 'coffee-live-guide-paper'
+        await flow.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'workflow_id': 'coffee-live-guide-paper', 'run_id': 'wf-p-inter', 'state': 'running'},
+        })
+        await flow.observe({
+            'type': 'workflow.observation', 'seq': 1,
+            'workflow_id': 'coffee-live-guide-paper', 'run_id': 'wf-p-inter',
+            'source': {'frame_capture_us': [15_000_000]},
+            'facts': {'grounds_present': 'yes'}, 'confidence': {'grounds_present': 0.91},
+        })
+        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['observed_steps'] == {
+            'paper': 'observed', 'rinse': 'observed', 'rinse_discarded': 'observed', 'grounds': 'observed',
+        }
+        assert sent[-1]['workflow_id'] == 'coffee-live-guide-start_pour_1'
+
+    asyncio.run(run_flow())

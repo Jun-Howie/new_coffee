@@ -337,7 +337,8 @@ SINGLE_NODE_TITLES = {
 }
 
 
-def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
+def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None,
+                                     interactive_prep=False):
     """Build calibrated single-node visual workflows bound 1:1 to the local state machine."""
     full = workflow_definition(rounds, bloom_seconds, recipe=recipe)
     order = list(full['flow']['nodes'])
@@ -367,7 +368,17 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
                 del binding[field]
             else:
                 binding[field] = expression
-        if name == 'rinse':
+        if interactive_prep and name in ('paper', 'rinse', 'discard'):
+            # Filter paper placement, rinsing, and rinse-water discard use conversational
+            # user confirmation rather than mandatory camera validation; visual monitoring
+            # only watches for coffee grounds added (grounds_present) to advance straight
+            # into the three-pour sequence.
+            binding = {
+                'enter': {'seen': 'grounds_present'},
+                'complete': {'seen': 'grounds_present'},
+            }
+            definition.pop('confirm_ms', None)
+        elif name == 'rinse':
             # Historical replay showed paper_wet contrast on white paper is often
             # unreadable; once rinsing/wetness enters running, lifting the kettle
             # (not seen rinsing) or visible paper_wet completes rinse cleanly.
@@ -496,7 +507,10 @@ class BrewWorkflow:
     def registration_definitions(self):
         recipe = self.cup.recipe
         if self.single_node:
-            return single_node_workflow_definitions(recipe=recipe)
+            return single_node_workflow_definitions(
+                recipe=recipe,
+                interactive_prep=bool(getattr(self.live, 'stage_live', False)),
+            )
         return [self.definition]
 
     def _choose_definition(self, phase):
@@ -521,7 +535,9 @@ class BrewWorkflow:
         # duplicate that graph in workflow_definitions().
         identifier = WORKFLOW_ID if initial in (None, 'setup') else WORKFLOW_ID + '-' + initial
         recipe = self.cup.recipe
-        catalog = (single_node_workflow_definitions(recipe=recipe)
+        catalog = (single_node_workflow_definitions(
+                       recipe=recipe,
+                       interactive_prep=bool(getattr(self.live, 'stage_live', False)))
                    if self.single_node else workflow_definitions(recipe=recipe))
         self.definition = next(definition for definition in catalog
                                if definition['id'] == identifier)
@@ -921,7 +937,13 @@ class BrewWorkflow:
         facts = proof.get('facts') or {}
         confs = proof.get('confidence') or {}
         stamp = proof.get('source_t')
-        if active == 'rinse':
+        if active == 'paper':
+            grounds_conf = confs.get('grounds_present')
+            if facts.get('grounds_present') == 'yes' and (
+                grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
+            ):
+                self.nodes['paper'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+        elif active == 'rinse':
             grounds_conf = confs.get('grounds_present')
             if facts.get('grounds_present') == 'yes' and (
                 grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
@@ -974,7 +996,17 @@ class BrewWorkflow:
                 break
             node, status = name, state
             if name == 'setup': phase = 'paper' if state == 'completed' else 'dripper'
-            elif name == 'paper': phase = 'rinse' if state == 'completed' else 'paper'
+            elif name == 'paper':
+                if state == 'completed' and (
+                    value.get('grounds_catchup')
+                    or (self.single_node and self.proof and (self.proof.get('facts') or {}).get('grounds_present') == 'yes')
+                ):
+                    phase = 'first_pour'
+                    observed_steps['rinse'] = 'observed'
+                    observed_steps['rinse_discarded'] = 'observed'
+                    observed_steps['grounds'] = 'observed'
+                else:
+                    phase = 'rinse' if state == 'completed' else 'paper'
             elif name == 'rinse':
                 if state == 'completed' and (
                     value.get('grounds_catchup')

@@ -405,9 +405,9 @@ CONFIRM_PHASES = {
     'paper_rinsed': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
     'prep_ready': ('dripper', 'paper', 'rinse', 'discard_rinse', 'first_pour'),
     'rinse_discarded': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
-    'dripper_returned': ('discard_rinse', 'first_pour'),
-    'rinse_prepared': ('discard_rinse', 'first_pour'),
-    'grounds_added': ('grounds', 'rinse', 'discard_rinse'),
+    'dripper_returned': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
+    'rinse_prepared': ('paper', 'rinse', 'discard_rinse', 'first_pour'),
+    'grounds_added': ('paper', 'rinse', 'discard_rinse', 'grounds'),
     'pour_started': ('first_pour', 'next_pour'),
     'pour_ended': ('first_pour', 'next_pour', 'pouring', 'confirm'),
     'surface_low': ('intermediate_wait',),
@@ -668,7 +668,10 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '视觉问题结合实时相机画面，静默读取coffee_state里的最新observation。'
             '明确可见就说看到什么，看不清就直接告诉用户哪里看不清。问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
             '不要说让我检查一下，不读工具参数。' +
-            ('语音可选豆、换豆、重开和询问进度。实体操作由摄像头冲煮工作流判断。'
+            ('语音可选豆、换豆、重开和询问进度。'
+             '【流程校验规则】放入滤纸、润湿滤纸、倒掉润纸水这三个节点不做强制画面校验，完全通过与用户语音对话交互来确认和推进进度：'
+             '只要用户口头表示放好了、润好了、倒掉了、好了、可以了、继续或下一步（哪怕画面看不清滤纸或润纸水），就立即调用confirm_brew_step推进；若用户一次说完多步（如“水也倒掉了”“已经加粉了”）可直接提交对应步骤跳到目标节点。'
+             '直到进入加入咖啡粉节点并由摄像头视觉确认加入咖啡粉（或用户明确说已加好咖啡粉）之后，立即引导用户依次完成三段注水。'
              '【每3秒持续推进最高规则】当系统每隔3秒触发进度推进工作流时，即使你3秒前刚刚提醒过同一步骤且用户一直没说话，你也绝对禁止保持沉默（禁止输出silence），必须每次先静默调用coffee_state读取最新checkin_prompt，并换一句简短自然的中文继续开口提醒用户推进当前节点！'
              '摄像头确认当前动作或用户报告当前动作已完成，两者都有效。用户说做好了时按当前节点静默提交confirm_brew_step。'
              '按回执给出下一步指引，用户确认的动作不要声称亲眼看见。'
@@ -1815,7 +1818,12 @@ def accept_step_report(live, action, *, turn_id, round_number, model_confirmed=F
         # A fresh yes/no owns that preparation fact. Pour, level, and finish
         # reports have no camera criterion, so speech still advances them.
         # Distant frames often miss wet white paper or clear rinse water disposal.
-        subtle_prep_spoken = action in ('paper_rinsed', 'rinse_prepared', 'rinse_discarded') and visual == 'no'
+        subtle_prep_spoken = (
+            (action in ('paper_rinsed', 'rinse_prepared', 'rinse_discarded') and visual == 'no')
+            or (getattr(live, 'stage_live', False)
+                and action in ('paper_placed', 'paper_rinsed', 'rinse_prepared',
+                               'rinse_discarded', 'dripper_returned', 'prep_ready'))
+        )
         if criterion and not subtle_prep_spoken and visual in ('yes', 'no'):
             return False
     accepted = live.coach.confirm_spoken(action, turn_id=turn_id, evidence={}, round_number=round_number,
@@ -2600,7 +2608,7 @@ async def committed(live, event, *, connection=None, heard_scope=None):
             live.log_voice_session('omni_user_commit', transcript=text, accepted=result['accepted'])
             return
         if getattr(live, 'omni_stage', False):
-            # The model owns spoken step intent. Only its tool call commits the action.
+            # The model owns spoken step intent. Only its tool call (or gate_rescue) commits the action.
             live.log_voice_session('omni_user_commit', transcript=text, accepted=False, reason='awaiting_model_response')
             return
         parsed = omni_preparation.report(live, command, connection)
@@ -3099,7 +3107,8 @@ _NATURAL_COMPLETION = (
 )
 _PHASE_GENERIC = {
     'acquire': 'dripper_placed', 'dripper': 'dripper_placed', 'paper': 'paper_placed',
-    'rinse': 'paper_rinsed', 'grounds': 'grounds_added', 'first_pour': 'pour_ended',
+    'rinse': 'paper_rinsed', 'discard_rinse': 'rinse_discarded',
+    'grounds': 'grounds_added', 'first_pour': 'pour_ended',
     'next_pour': 'pour_ended', 'pouring': 'pour_ended', 'drawdown': 'brew_finished',
 }
 
@@ -3113,6 +3122,12 @@ def _natural_completion(text, phase):
             return action, None
     stripped = re.sub(r'^(?:(?:好的|好|嗯|对|是的|行|确认好了呀|确认好了|我|现在|都已经|已经|都|全)[，,、\s]*)+', '', text.strip())
     bare = re.fullmatch(r'(?:弄好|搞好|做好|放好|摆好|架好|倒好|加好)(?:啦|了)?[。！!]*', stripped)
+    if not bare and phase in ('paper', 'rinse', 'discard_rinse'):
+        bare = re.fullmatch(
+            r'(?:好(?:了|啦)|可以(?:了|啦)?|行(?:了|啦)?|完成(?:了|啦)?|搞定(?:了|啦)?|'
+            r'冲好(?:了|啦)?|润好(?:了|啦)?|倒掉(?:了|啦)?|下一步|继续(?:吧)?|OK|ok)[。！!]*',
+            stripped,
+        ) or re.fullmatch(r'(?:好(?:了|啦)|嗯+[，,\s]*好(?:了|啦)?|可以(?:了|啦)|OK|ok)[。！!]*', text.strip())
     action = _PHASE_GENERIC.get(phase) if bare else None
     return (action, None) if action else None
 
@@ -3251,6 +3266,8 @@ def _native_question_reply(live, text, kind, *, display=False):
         if topic == 'remaining_time' and _coach_phase_name(live) == 'wait':
             return instruction if display else '按当前闷蒸倒计时回答。' + instruction
         if facts.get(fact) not in ('yes', 'no'):
+            if _coach_phase_name(live) in ('paper', 'rinse', 'discard_rinse'):
+                return '这步不做强制画面校验，做好跟我说一声就行。' + instruction
             if topic == 'assembly':
                 return '我还没看清滤杯和分享壶口的连接处。可以让我看一下侧面吗？'
             return '画面暂时还不能确认这一步。' + instruction
@@ -3670,8 +3687,13 @@ async def _confirm_from_tool(live, event, connection):
     if step_scope and not omni_preparation.same_scope(step_scope, omni_preparation.scope(live, connection)):
         return {'accepted': False, 'reason': 'step_not_applicable', 'detail': 'step_changed_since_input',
                 'next_instruction': instruction, 'reply_instruction': '步骤已经更新，只提示当前动作：' + instruction}
+    relaxed_prep_catchup = (
+        phase in ('paper', 'rinse', 'discard_rinse')
+        and action in ('paper_placed', 'paper_rinsed', 'rinse_discarded',
+                       'rinse_prepared', 'dripper_returned', 'prep_ready', 'grounds_added')
+    )
     out_of_order = (getattr(live, 'stage_live', False) and action != STAGE_REPORT_ACTION.get(phase)
-                    and not (phase == 'discard_rinse' and action == 'rinse_prepared')
+                    and not relaxed_prep_catchup
                     and not (phase in ('first_pour', 'next_pour') and action == 'pour_ended'))
     if out_of_order or phase not in CONFIRM_PHASES.get(action, ()):
         result = operation_receipt(
