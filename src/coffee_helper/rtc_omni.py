@@ -7,19 +7,26 @@ import binascii
 import contextlib
 import io
 import json
+import logging
+import math
 import os
 import re
+import ssl
+import struct
 import time
 import unicodedata
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from PIL import Image
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from . import bean_dialogue, rtc_relay, spoken_confirmation, focused_question, omni_preparation, omni_clarification
+from . import (bean_dialogue, rtc_relay, spoken_confirmation, focused_question,
+               omni_preparation, omni_clarification, omni_platform)
 from .beans import BEANS
-from .domain import COFFEE_DOSE_GRAMS, SAY
+from .domain import SAY, Coach, Recipe
 from . import omni_brew_workflow
 
 def validate_jpeg(data: bytes):
@@ -29,15 +36,203 @@ def validate_jpeg(data: bytes):
         image.verify()
 
 
-ENDPOINT = 'ws://127.0.0.1:30015/v1/realtime'
+ENDPOINT = omni_platform.WEBSOCKET_URL
 # Lip frames and camera JSON can exceed the previous 512 KiB downlink cap.
-UPSTREAM_MAX_BYTES = 2 * 1024 * 1024
+UPSTREAM_MAX_BYTES = 3 * 1024 * 1024
 _LIP_SYNC_OFF = frozenset({'0', 'false', 'no', 'off'})
 _REALTIME_PATH = '/v1/realtime'
+_WARMUP_STATUS = {'stage': 'idle', 'elapsed_ms': 0}
+_WMP2_HEADER = struct.Struct('>4sBBIdIfH')
+_APR1_HEADER = struct.Struct('>4sBHHh')
+_WMP2_STREAMS = {2: ('video', 2), 3: ('audio.pair', 1)}
+_PLATFORM_PROVIDER = 'omni-platform'
+_PLATFORM_PROTOCOL_ID = 'rt-261120-e6d88b3d8dd3'
+_PLATFORM_NOTICES = frozenset({
+    'authentication_failed', 'authentication_unavailable',
+    'client_secret_invalid', 'client_secret_used', 'client_secret_expired',
+    'api_key_revoked', 'api_key_disabled', 'api_key_expired',
+    'account_disabled', 'service_access_disabled', 'points_exhausted',
+    'api_key_quota_exhausted', 'server_shutdown', 'service_unavailable',
+    'session_terminated',
+})
+
+# A ticket lives in the websocket query string.  The client logger and redirect
+# handling must never expose or carry it to a second origin.
+_QUIET_LOGGER = logging.Logger('coffee-omni-platform', level=logging.CRITICAL + 1)
+_QUIET_LOGGER.addHandler(logging.NullHandler())
+_QUIET_LOGGER.propagate = False
+_QUIET_LOGGER.disabled = True
+
+
+class _FixedOriginConnect(connect):
+    def process_redirect(self, exc):
+        return exc
+
+
+def _retryable_platform_handshake(error):
+    """Documented pre-exchange 503 failures may reuse a still-valid ticket."""
+    response = getattr(error, 'response', None)
+    if not isinstance(error, InvalidStatus) or getattr(response, 'status_code', None) != 503:
+        return False
+    body = bytes(getattr(response, 'body', b''))
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        payload = None
+    error_value = payload.get('error') if isinstance(payload, dict) else None
+    code = error_value.get('code') if isinstance(error_value, dict) else payload.get('code') if isinstance(payload, dict) else None
+    return code in {
+        'no_capacity', 'no_instance', 'seat_reservation_unavailable',
+        'gateway_unavailable',
+    }
+
+
+def _platform_handshake_status(error):
+    """Return only the HTTP status, never the ticket URI or response body."""
+    response = getattr(error, 'response', None)
+    status = getattr(response, 'status_code', None)
+    return status if type(status) is int and 100 <= status <= 599 else None
+
+
+def _platform_notice(event):
+    """Return only a documented platform notice code, never its raw message."""
+    if not isinstance(event, dict) or event.get('type') != 'error':
+        return None
+    code = event.get('code')
+    return code if code in _PLATFORM_NOTICES else None
+
+
+def _platform_target_configuration(event):
+    """True when session.updated echoes the audio-only target, not session.init."""
+    echoed = event.get('session') if isinstance(event, dict) else None
+    if not isinstance(echoed, dict):
+        return False
+    prompt = echoed.get('system_prompt')
+    tools = echoed.get('tools')
+    return (
+        echoed.get('video_enabled') is False
+        or (isinstance(prompt, str) and len(prompt) > 0)
+        or (isinstance(tools, (list, tuple, dict)) and len(tools) > 0)
+    )
+
+
+def _platform_close_code(code, notice=None):
+    """Translate upstream auth lifecycle closes without exposing a reason."""
+    if code in (1000, 4401, 4005, 1001, 1013, 4000, 4500, 1009):
+        return code
+    if code == 1006:
+        if notice == 'server_shutdown':
+            return 1001
+        if notice == 'authentication_unavailable':
+            return 4500
+        if notice == 'session_terminated':
+            return 4000
+        if notice == 'service_unavailable':
+            return 1013
+        if notice in {
+            'api_key_revoked', 'api_key_disabled', 'api_key_expired',
+            'account_disabled', 'service_access_disabled', 'points_exhausted',
+            'api_key_quota_exhausted',
+        }:
+            return 4005
+        if (isinstance(notice, str) and notice.startswith('client_secret_')
+                or notice == 'authentication_failed'):
+            return 4401
+    return 1011
+
+
+class _PlatformConnect:
+    """Fixed-origin connection with two bounded, ticket-safe handshake retries."""
+    def __init__(self, ticket):
+        self.ticket = ticket
+        self.connection = None
+
+    def _connection(self):
+        return _FixedOriginConnect(
+            omni_platform.ticket_ws_uri(self.ticket), proxy=None,
+            ssl=ssl.create_default_context(), logger=_QUIET_LOGGER,
+            compression=None, max_size=UPSTREAM_MAX_BYTES, max_queue=4,
+            open_timeout=10, close_timeout=3,
+        )
+
+    async def __aenter__(self):
+        delays = (0.5, 1.0)
+        for attempt in range(3):
+            connection = self._connection()
+            try:
+                socket = await connection.__aenter__()
+                self.connection = connection
+                return socket
+            except InvalidStatus as error:
+                if (attempt >= 2 or not self.ticket.usable()
+                        or not _retryable_platform_handshake(error)):
+                    raise
+                await asyncio.sleep(delays[attempt])
+        raise RuntimeError('unreachable')
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        if self.connection is not None:
+            return await self.connection.__aexit__(exc_type, exc, traceback)
+        return False
+
+
+def warm_prefix_status():
+    return dict(_WARMUP_STATUS)
+
+
+def _warmup_stage(stage, started=None, **values):
+    _WARMUP_STATUS.clear()
+    _WARMUP_STATUS.update({'stage': stage, **values})
+    if started is not None:
+        _WARMUP_STATUS['elapsed_ms'] = round((time.monotonic() - started) * 1000, 1)
+
+
+def sanitized_workflow_event(event):
+    """Keep workflow evidence useful for diagnosis without logging image payloads."""
+    if not isinstance(event, dict) or event.get('type') not in ('workflow.observation', 'workflow.node'):
+        return None
+    kind = event['type']
+    logged = {'type': kind}
+    for key in ('seq', 'workflow_id', 'run_id', 'request_id'):
+        value = event.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            logged[key] = value[:160] if isinstance(value, str) else value
+    if kind == 'workflow.node':
+        for key in ('node', 'status', 'reason'):
+            value = event.get(key)
+            if isinstance(value, str):
+                logged[key] = value[:240]
+        stamp = event.get('time_ms')
+        if type(stamp) is int and stamp >= 0:
+            logged['time_ms'] = stamp
+        return logged
+
+    facts = event.get('facts')
+    if isinstance(facts, dict):
+        logged['facts'] = {
+            str(key)[:80]: value for key, value in list(facts.items())[:32]
+            if isinstance(value, str) and value in ('yes', 'no', 'unknown')
+        }
+    confidence = event.get('confidence')
+    if isinstance(confidence, dict):
+        logged['confidence'] = {
+            str(key)[:80]: float(value) for key, value in list(confidence.items())[:32]
+            if type(value) in (int, float) and 0 <= value <= 1
+        }
+    evidence = event.get('evidence')
+    if isinstance(evidence, str):
+        logged['evidence'] = evidence[:1024]
+    source = event.get('source')
+    captures = source.get('frame_capture_us') if isinstance(source, dict) else None
+    if isinstance(captures, list):
+        captures = [stamp for stamp in captures[:16] if type(stamp) is int and stamp >= 0]
+        if captures:
+            logged['source'] = {'frame_capture_us': captures}
+    return logged
 
 
 def omni_endpoint():
-    """Upstream realtime URL. ``COFFEE_OMNI_URL`` overrides the local default."""
+    """Official upstream URL; an explicit override remains for isolated tests."""
     value = os.environ['COFFEE_OMNI_URL'] if 'COFFEE_OMNI_URL' in os.environ else ENDPOINT
     if not isinstance(value, str) or not value or any(char.isspace() for char in value):
         raise ValueError('invalid Omni endpoint')
@@ -59,7 +254,7 @@ def omni_endpoint():
 
 
 def omni_headers():
-    """Bearer header for the upstream. An empty token sends no Authorization."""
+    """Legacy diagnostic Bearer header; the platform path never calls this."""
     token = os.getenv('COFFEE_OMNI_TOKEN', '')
     if not isinstance(token, str):
         return {}
@@ -67,6 +262,70 @@ def omni_headers():
     if not token:
         return {}
     return {'Authorization': f'Bearer {token}'}
+
+
+def wmp2_session_init(*, video_enabled):
+    """Build the documented WMP2 negotiation sent after ``session.created``."""
+    value = {
+        'type': 'session.init',
+        'media_protocol': 'wmp2',
+        'audio': {
+            'codec': 'opus', 'sample_rate': 16000, 'channels': 1,
+            'frame_duration_ms': 20, 'bitrate_bps': 24000,
+            'use_aec_ref': True,
+        },
+        'video': ({'codec': 'h264', 'width': 960, 'height': 540}
+                  if video_enabled else {'codec': 'off'}),
+    }
+    return value
+
+
+def wmp2_packet(value):
+    """Validate one browser WMP2 packet without decoding private media."""
+    if not isinstance(value, bytes) or not _WMP2_HEADER.size < len(value) <= 1024 * 1024:
+        raise ValueError('Invalid WMP2 frame')
+    magic, stream_id, codec_id, sequence, capture_wall, media_ms, duration_ms, deadline_ms = (
+        _WMP2_HEADER.unpack_from(value))
+    expected = _WMP2_STREAMS.get(stream_id)
+    if (magic != b'WMP2' or expected is None or codec_id != expected[1]
+            or not math.isfinite(capture_wall) or not 0 < capture_wall < 10**15
+            or not math.isfinite(media_ms) or not 0 <= media_ms <= 86400_000
+            or not math.isfinite(duration_ms) or not 0 < duration_ms <= 5000
+            or not 0 < deadline_ms <= 5000):
+        raise ValueError('Invalid WMP2 frame')
+    if stream_id == 3 and (duration_ms != 20 or len(value) > 8192):
+        raise ValueError('Invalid WMP2 audio frame')
+    if stream_id == 3:
+        payload = memoryview(value)[_WMP2_HEADER.size:]
+        if len(payload) < _APR1_HEADER.size:
+            raise ValueError('Invalid WMP2 audio pair')
+        apr_magic, flags, mic_bytes, ref_bytes, _ = _APR1_HEADER.unpack_from(payload)
+        ref_present, ref_silence = bool(flags & 1), bool(flags & 2)
+        if (apr_magic != b'APR1' or flags & ~3 or mic_bytes <= 0
+                or len(payload) != _APR1_HEADER.size + mic_bytes + ref_bytes
+                or ref_present != bool(ref_bytes)
+                or ref_present == ref_silence):
+            raise ValueError('Invalid WMP2 audio pair')
+    if stream_id == 2 and len(value) > 512 * 1024:
+        raise ValueError('Invalid WMP2 video frame')
+    return {
+        'stream': expected[0], 'sequence': sequence,
+        'capture_wall_ms': capture_wall, 'media_timestamp_ms': media_ms,
+        'duration_ms': duration_ms, 'deadline_offset_ms': deadline_ms,
+    }
+
+
+def _safe_error_message(error):
+    """Keep logs useful without ever persisting a query credential."""
+    if isinstance(error, omni_platform.TicketError):
+        return f'{error.code} ({error.status if error.status is not None else "network"})'
+    message = str(error)
+    message = re.sub(r'([?&]token=)[^&\s]+', r'\1<redacted>', message, flags=re.I)
+    return message[:500]
+
+
+def _platform_connect(ticket):
+    return _PlatformConnect(ticket)
 
 
 def omni_lip_sync_enabled():
@@ -170,14 +429,119 @@ STEP_REJECTION = '这一步现在还不能确认。不要说已经完成或跳�
 # dilutes speech_present under the default 0.5 gate. The session also sends the
 # assistant name and two aliases; the service accepts at most 50 words.
 CUSTOM_WORDS = [
-    '滤纸', '滤杯', '分享壶', '闷蒸', '这支', '埃塞', '耶加雪啡',
-    '云南', '卡蒂姆', '哥伦比亚', '卡杜拉',
+    '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
+    '这支', '柑橘绿茶', '杏子红茶',
+    '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
+    '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
 ]
+
+_NEW_BEAN_ALIASES = {
+    'ethiopia_bensa_washed_74158': (
+        '柑橘绿茶', '水洗埃塞俄比亚', '水洗埃塞', '邦比处理站', '邦比',
+        'Bombe Station', 'Bombe', '第一支', '第一款', '第一种', '第1支', '第1款', '第1种', '一号', '1号'),
+    'ethiopia_bensa_natural_74158': (
+        '杏子红茶', '日晒埃塞俄比亚', '日晒埃塞', '基拉卡处理站', '基拉卡',
+        'Chilaka Station', 'Chilaka', '第二支', '第二款', '第二种', '第2支', '第2款', '第2种', '二号', '2号'),
+    'brazil_daterra_honey_yellow_catuai': (
+        '平衡坚果', '蜜处理巴西', '巴西', '米纳斯吉拉斯', '达特拉庄园', '达特拉',
+        'Daterra', '黄卡杜艾', 'Yellow Catuai', '第三支', '第三款', '第三种', '第3支', '第3款', '第3种', '三号', '3号'),
+}
+_ETHIOPIA_74158_IDS = (
+    'ethiopia_bensa_washed_74158', 'ethiopia_bensa_natural_74158',
+)
+_AMBIGUOUS_ETHIOPIA_74158 = re.compile(r'埃塞俄比亚|埃塞|74158|七四一五八')
+_RECIPE_FIELDS = (
+    'dose_grams', 'pours', 'bloom_seconds', 'water_temperature_c', 'total_water_grams',
+    'pour_water_grams', 'total_duration_seconds', 'grind', 'water_flow', 'dripper',
+    'filter_paper', 'method', 'wait_between_pours',
+)
+
+
+def bean_aliases(bean, index=None):
+    """Catalog aliases, with shared Ethiopia/74158 references kept ambiguous."""
+    aliases = list(_NEW_BEAN_ALIASES.get(bean.get('id'), ()))
+    if not aliases and index is not None and index < len(bean_dialogue.ALIASES):
+        aliases.extend(bean_dialogue.ALIASES[index])
+    for key in ('name', 'productName', 'product_name', 'productNameEn', 'product_name_en',
+                'station', 'stationName', 'station_name', 'producer', 'producerEn',
+                'producer_en', 'variety', 'varietyEn', 'origin', 'region'):
+        value = bean.get(key)
+        if isinstance(value, str) and value.strip():
+            aliases.append(value.strip())
+    aliases.extend(alias.strip() for alias in bean.get('aliases', ())
+                   if isinstance(alias, str) and alias.strip())
+    if bean.get('id') in _ETHIOPIA_74158_IDS:
+        aliases = [alias for alias in aliases if not _AMBIGUOUS_ETHIOPIA_74158.fullmatch(alias)]
+    return tuple(dict.fromkeys(aliases))
+
+
+def iter_bean_aliases():
+    for index, bean in enumerate(BEANS):
+        yield bean, bean_aliases(bean, index)
+
+
+def recipe_values(live):
+    """Return only the live Coach recipe values used by speech and state."""
+    recipe = getattr(getattr(live, 'coach', None), 'recipe', None) or Recipe()
+    values = {field: getattr(recipe, field) for field in _RECIPE_FIELDS if hasattr(recipe, field)}
+    values = {key: list(value) if isinstance(value, tuple) else value for key, value in values.items()}
+    values.setdefault('dose_grams', 15)
+    schedule = values.get('pour_water_grams')
+    if isinstance(schedule, list) and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool) for value in schedule):
+        running = 0
+        values['pour_targets_grams'] = []
+        for value in schedule:
+            running += value
+            values['pour_targets_grams'].append(running)
+    return values
+
+
+def _format_recipe_number(value):
+    return f'{value:g}' if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+
+def recipe_summary(live):
+    """Short, speakable projection of the same live recipe sent in state."""
+    recipe = recipe_values(live)
+    amount = lambda key: _format_recipe_number(recipe.get(key, ''))
+    schedule = '/'.join(_format_recipe_number(value) for value in recipe.get('pour_water_grams', ()))
+    pours = recipe.get('pours')
+    pours_label = ('零一二三四五'[pours] if type(pours) is int and 0 <= pours <= 5 else amount('pours'))
+    seconds = recipe.get('total_duration_seconds')
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        minutes, remainder = divmod(seconds, 60)
+        duration = ((f'{_format_recipe_number(minutes)}分' if minutes else '')
+                    + (f'{_format_recipe_number(remainder)}秒' if remainder or not minutes else ''))
+    else:
+        duration = str(seconds or '')
+    return (
+        f'本杯固定{amount("dose_grams")}克咖啡粉、{amount("water_temperature_c")}°C水、'
+        f'总{amount("total_water_grams")}克，{pours_label}段{schedule}克，'
+        f'闷蒸{amount("bloom_seconds")}秒，总时长{duration}内，'
+        f'{recipe.get("grind", "")}/{recipe.get("water_flow", "")}/'
+        f'{recipe.get("dripper", "")}/{recipe.get("filter_paper", "")}。')
+
+
+def recommendation_candidate(text):
+    """Resolve one stated flavor preference; generic Ethiopia references stay unresolved."""
+    if not isinstance(text, str) or re.search(r'不要|不想|先别|不喝|不选', text):
+        return None
+    preferences = {
+        'ethiopia_bensa_washed_74158': ('柑橘', '柚子', '绿茶', '清爽', '明亮', '干净'),
+        'ethiopia_bensa_natural_74158': ('杏子', '甜橙', '红茶', '果香', '甜感', '水果'),
+        'brazil_daterra_honey_yellow_catuai': ('果脯', '坚果', '平衡', '低酸', '醇厚'),
+    }
+    available = {bean['id'] for bean in BEANS}
+    matches = [identifier for identifier, words in preferences.items()
+               if identifier in available and any(word in text for word in words)]
+    return matches[0] if len(matches) == 1 else None
 
 ALLOWED_CLIENT = {
     'input_audio_buffer.append', 'playback.ack', 'response.cancel',
     'input_media.start', 'input_audio_buffer.discontinuity', 'chat.state.get',
-    'input_video_frame.append', 'coffee.playback.interrupt',
+    'input_video_frame.append', 'coffee.playback.interrupt', 'clock.sync',
+    'session.update',
 }
 
 
@@ -204,33 +568,58 @@ def session_tools(live):
     return tools
 
 
-def configuration(live, *, capabilities=None):
-    menu = json.dumps(BEANS, ensure_ascii=False)
+def omni_single_node_workflow_enabled():
+    value = os.environ.get('COFFEE_OMNI_SINGLE_NODE_WORKFLOW', '1').strip().lower()
+    return value not in ('0', 'false', 'no', 'off')
+
+
+def configuration(live, *, capabilities=None, prefer_pcm16=False,
+                  brew_definition=None, brew_definitions=None):
+    menu = json.dumps([
+        {key: value for key, value in bean.items() if key != 'brewRecipe'} for bean in BEANS
+    ], ensure_ascii=False)
+    recipe_data = recipe_values(live)
+    recipe_prompt = json.dumps(recipe_data, ensure_ascii=False)
+    recipe_brief = recipe_summary(live)
     native_stage = getattr(live, 'omni_stage', False)
     workflows = [greeting_workflow()]
     if native_stage:
         recipe = live.coach.recipe
-        workflows.extend(omni_brew_workflow.workflow_definitions(recipe.pours, recipe.bloom_seconds))
+        if brew_definitions is not None:
+            workflows.extend(brew_definitions)
+        elif brew_definition is not None:
+            workflows.append(brew_definition)
+        else:
+            workflows.append(omni_brew_workflow.workflow_definition(recipe=recipe))
     else:
         workflows.append(omni_clarification.workflow())
+    advertised_media = (capabilities.get('output_media')
+                        if isinstance(capabilities, dict) else None)
+    advertised_media = (advertised_media if isinstance(advertised_media, list)
+                        and all(isinstance(value, str) for value in advertised_media) else [])
+    output_media = ('pcm16' if prefer_pcm16
+                    and (not advertised_media or 'pcm16' in advertised_media) else 'json')
     session = {
-        'output_media': 'json', 'output_format': 'compact', 'thinking_budget': 0,
+        'output_media': output_media, 'output_format': 'compact', 'thinking_budget': 0,
         # Short SOP reports still go through addressed-speech and semantic checks.
         # The optional acoustic hint recalled complete responses on these reports.
         'acoustic_completion_observation': False,
-        # Once the native semantic and addressee checks have approved a turn,
-        # don't wait for speech to remain audible after the speaker has stopped.
-        'reply_release_hold_ms': 0,
+        # Wait briefly after apparent end-of-speech before committing a final
+        # response so natural pauses and final syllables are not split in two.
+        'reply_release_hold_ms': 300,
         # Native d1 speech_present gate. Outer VAD, addressed_to_assistant and
         # surface_sentence_complete stay at the service defaults.
         'decision_speech_threshold': 0.3,
         'reasoning_effort': 'low', 'video_enabled': bool(getattr(live, 'omni_video', False)),
         'camera_view': 'device',
-        'assistant_name': '小熊', 'assistant_aliases': ['咖啡大师小熊', '咖啡师'],
+        'assistant_name': '', 'assistant_aliases': [],
         'custom_words': list(CUSTOM_WORDS),
         'system_prompt': (
             '你是小熊（咖啡大师小熊），一位自然亲切的手冲咖啡师。屏幕上正在做手冲动作的3D小熊就是你自己。'
-            '每个已听清的用户话轮都要开口回应。视觉问题结合实时相机画面，静默读取coffee_state里的最新observation。'
+            '每个已听清的用户话轮都要开口回应。'
+            '这是一对一实时手冲对话，用户的插话、提问、确认或闲聊都在直接对你说话；'
+            '只要你在播报时听到用户开口说话，立刻停止当前播报、让出发言倾听并直接回应用户，不要自顾自把旧指引播完。'
+            '视觉问题结合实时相机画面，静默读取coffee_state里的最新observation。'
             '明确可见就说看到什么，看不清就直接告诉用户哪里看不清。问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
             '不要说让我检查一下，不读工具参数。' +
             ('语音可选豆、换豆、重开和询问进度。实体操作由摄像头冲煮工作流判断。'
@@ -243,21 +632,32 @@ def configuration(live, *, capabilities=None):
              '画面问答不能替代coffee_state中的步骤确认。只有清楚看见独立纸边或折缝时才能说滤纸已放入，滤杯的棱纹不算滤纸。' if getattr(live, 'omni_video', False) else
              '摄像头独立视觉模型未启用，不能说看到了或用视觉确定操作。') +
             '选豆必须以coffee_state的bean已提交为准；只是候选或确认问句时不能口称已经选好。'
-            '确认候选时完整说出唯一豆名，等用户回答，再调用coffee_state检查实际提交结果。'
-            '选豆成功后只用一句确认豆名，再说服务器给的本步指引；除非用户问风味，不作豆款介绍，也不提前教下一步。'
+            '确认候选时完整说出唯一豆名，等用户回答，再调用coffee_state检查实际提交结果。' +
+            ('首次选豆成功后（中途换豆除外），先用一句简短确认豆名，接着在正式开冲前分成四句独立短句'
+             '（每句必须以句号结尾，配合你自己的3D拿起展示动作）依次快速介绍器具：'
+             '“这是手冲壶，用来稳定控制水流。”“这是分享壶，用来承接咖啡液。”“这是滤杯。”“这是滤纸，用来过滤细粉。”'
+             '四样器具介绍完后，再独立一句衔接第一步：准备90℃热水，全程控制在2分30秒内，现在先把分享壶放稳，再把滤杯稳稳架在分享壶口上。'
+             '除非用户问风味，不作长篇豆款介绍，也不提前指令用户放滤纸或倒粉。'
+             if native_stage else
+             '选豆成功后只用一句确认豆名，再说服务器给的本步指引；除非用户问风味，不作豆款介绍，也不提前教下一步。'
+             '选豆后第一步必须明确提醒用户：先把分享壶放稳，再把滤杯稳稳架在分享壶口上，不要只说摆在桌上。') +
             '听到当前步骤的完成报告（例如“放好了，你看一下呢”“滤纸也放好了”）就是一个完整话轮，请直接回应。'
             '操作报告即使附带“你看一下”也先提交完成动作并等回执。第一句话直接给当前下一步，不复述用户原话；只有用户单独询问画面时再描述画面。'
             '用户想换豆时先查coffee_state，严格按bean_change与bean回应。准备阶段允许改选，已加入咖啡粉后需说明当前杯已开始制作。换豆只简短确认新豆名，不重复开场和摆器具提示。'
-            '准备阶段自然改口（如“算了吧，我想喝埃塞这个”“还是喝哥伦比亚吧”）直接调用choose_coffee_bean换豆；只有accepted=true且reason=replaced才可以说已换。'
+            '准备阶段自然改口（如“算了吧，我想喝柑橘绿茶”“还是喝平衡坚果吧”）直接调用choose_coffee_bean换豆；只有accepted=true且reason=replaced才可以说已换。'
             '用户说重新选豆、重开一杯或从头开始时调用restart_brew；已加粉后若只说换豆，先问一句是否放弃这杯重开，用户确认后再调用restart_brew。'
             '返回grounds_already_added时说明不能换，禁止声称已经换成任何豆。'
             '尚未提交且无法确定唯一豆款时再询问确认；明确点单时调用choose_coffee_bean，不要在accepted前声称已选定或开始指导摆器具。'
             '当coffee_state的candidate_bean已存在，且用户表达肯定确认（如“可以”“可以啊”“好呀”“行”“就这支”“按你说的来”）时，'
             '直接调用choose_coffee_bean提交该candidate_bean。判断整句话的意图：刚推荐唯一豆款后，“我们试试吧”是接受推荐，填basis=accept_recommendation。'
-            '用户任何自然点单都直接静默调用choose_coffee_bean，包括省略主语、语气词和直接说豆名'
-            '（如“埃塞吧”“云南。”“选云南”“啊，我选云南”“今天我想喝埃塞”）；'
+            '用户任何自然点单都直接静默调用choose_coffee_bean，包括省略主语、语气词和直接说完整展示名'
+            '（如“柑橘绿茶吧”“选杏子红茶”“啊，我选平衡坚果”）；'
+            '“埃塞”、“埃塞俄比亚”和“74158”同时指向水洗和日晒两款，绝不能用它们单独选定任何一款。'
+            '遇到这种未消歧说法，只问用户要水洗的柑橘绿茶，还是日晒的杏子红茶。'
+            '想要柑橘、柚子、绿茶或清爽明亮口感时推荐柑橘绿茶；杏子、甜橙、红茶或果香甜感时推荐杏子红茶；'
+            '果脯、坚果、平衡、低酸或醇厚时推荐平衡坚果。一次只推荐一款并完整说出展示名。'
             'evidence摘取原话中支撑选豆的逐字片段，不要改写，也不要要求固定句式。'
-            '用户明确报告当前步骤已经完成时调用confirm_brew_step，按语义给出action。起水提交pour_started，停水提交pour_ended，都给出round_number。用户只说“做好了”时查coffee_state，使用workflow.report_action确认当前节点；闷蒸等待计时结束。例如“我已经完成第一轮注水了”提交pour_ended和1。'
+            '用户明确报告当前步骤已经完成时调用confirm_brew_step，按语义给出action。起水提交pour_started，停水提交pour_ended，都给出round_number。用户只说“做好了”时查coffee_state，使用workflow.report_action确认当前节点；闷蒸等待计时结束。闷蒸倒计时未结束前若用户催促继续、提问或闲聊，先自然回应或说明闷蒸还差几秒、稍等片刻，禁止在倒计时结束前提前宣布开始第二段注水。例如“我已经完成第一轮注水了”提交pour_ended和1。'
             '自然口语也算完成报告，例如“弄好了”“杯子和壶都架稳啦”“纸折好放进去了”“绿植放好了”“滤纸冲湿贴紧了”“停水了”“全都滴完了”。'
             '只有accepted=true才可以说进入下一步；未调用confirm_brew_step并收到accepted=true（或coffee_state已推进）前，禁止口头说这一步就算确认啦或提前教下一步；bean_not_selected或step_not_applicable时只复述返回的当前真实步骤，不能越步。'
             '用户说某一步还没做或跳太快（例如“我还没加咖啡粉呢”“你跳太快了”）时调用rollback_brew_step，给出target_phase、逐字transcript和evidence；只有accepted=true且reason=rolled_back才可以说已经退回，并立刻只引导返回的当前步骤。'
@@ -277,9 +677,10 @@ def configuration(live, *, capabilities=None):
             '静默调用工具，禁止说我帮你确认一下这杯的状态、让我检查一下或其他检查前奏。'
             '同一轮不重复风味介绍或确认问句。'
             '明确选豆时先静默调用工具，成功后才开口；若本轮已经回应过豆名，成功后不要再说豆名或已选好，直接说返回的下一步。'
-            f'本杯配方固定使用{COFFEE_DOSE_GRAMS}克咖啡粉，coffee_state的dose_grams给出同一粉量。'
-            '用户询问本杯粉量时直接告知这个数值，只有流程进入加粉步骤时才引导倒粉。'
-            '水温和注水量以coffee_state已知值为准。'
+            '本杯配方以coffee_state和下列实时recipe为准。' + recipe_brief
+            + '实时recipe：' + recipe_prompt + '。'
+            '用户询问本杯粉量、水温、总水量、注水轮数或每轮水量时，只回答recipe中对应的当前值。'
+            '只有流程进入加粉步骤时才引导倒粉。'
             '用户询问进度时读取coffee_state，用实际阶段回答。'
             '用户闲聊或拒绝喝咖啡时自然聊天，不强迫选豆。豆单为：' + menu),
         'tools': session_tools(live),
@@ -321,40 +722,180 @@ def _warmup_jpeg():
 
 
 async def warm_prefix(endpoint=None, timeout=25.0):
-    """Warm the camera-session KV prefix without delaying server startup."""
+    """Warm the real Stage registry, vision prefix, greeting decision and TTS."""
+    started = time.monotonic()
+    _warmup_stage('starting', started)
     try:
-        target = omni_endpoint() if endpoint is None else endpoint
-        return await asyncio.wait_for(_warm_prefix(target), timeout)
+        async def run():
+            # Explicit endpoints are retained only for isolated compatibility tests.
+            # Stale COFFEE_OMNI_URL / TOKEN values can survive a managed
+            # process restart, so production warmup never consults them.
+            legacy = endpoint is not None
+            ticket = None if legacy else await omni_platform.fetch_client_secret()
+            target = endpoint if legacy else ENDPOINT
+            return await _warm_prefix(target, started=started, platform_ticket=ticket)
+
+        # Include ticket issuance in the warmup budget.  A stalled credential
+        # dependency must not leave server startup waiting beyond this timeout.
+        result = await asyncio.wait_for(run(), timeout)
+        _WARMUP_STATUS['ok'] = result
+        _WARMUP_STATUS['elapsed_ms'] = round((time.monotonic() - started) * 1000, 1)
+        return result
     except asyncio.CancelledError:
+        _warmup_stage('cancelled', started, ok=False)
         return False
-    except Exception:
+    except asyncio.TimeoutError:
+        _warmup_stage('timeout', started, ok=False,
+                      timeout_from=_WARMUP_STATUS.get('stage'))
+        return False
+    except Exception as error:
+        _warmup_stage('error', started, ok=False,
+                      error_type=type(error).__name__,
+                      message=_safe_error_message(error))
         return False
 
 
-async def _warm_prefix(endpoint):
-    live = type('WarmLive', (), {'omni_video': True, 'choosing_bean': True, 'epoch': 1})()
+async def _warm_prefix(endpoint, *, started=None, platform_ticket=None):
+    # Exercise the exact first-cup Stage registry.  The old lightweight warmup
+    # registered only greeting + clarification, so the real resident workflow
+    # still paid its prefix/graph compilation cost on the first visitor.
+    live = SimpleNamespace(
+        omni_video=platform_ticket is None,
+        omni_stage=True,
+        choosing_bean=True,
+        selected_bean=None,
+        epoch=1,
+        coach=Coach(Recipe()),
+    )
     jpeg = base64.b64encode(_warmup_jpeg()).decode()
-    async with connect(endpoint, proxy=None, compression=None, max_size=UPSTREAM_MAX_BYTES,
-                       additional_headers=omni_headers() or None,
-                       open_timeout=5, close_timeout=2) as upstream:
-        async for raw in upstream:
+    silence = base64.b64encode(bytes(320 * 2)).decode()
+    greeting_started = False
+    greeting_deadline = None
+    clock_sample = None
+    clock_samples = 0
+    bootstrap_sent = False
+    audio_task = None
+
+    async def finish(value):
+        nonlocal audio_task
+        if audio_task is not None:
+            audio_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await audio_task
+            audio_task = None
+        return value
+
+    async def start_greeting():
+        nonlocal greeting_started, greeting_deadline, audio_task
+        if greeting_started:
+            return
+        greeting_started = True
+        greeting_deadline = time.monotonic() + 5
+        _warmup_stage('warming_greeting', started, prefix_ready=True)
+        if platform_ticket is None:
+            await upstream.send(json.dumps({'type': 'input_audio_buffer.append', 'start_sample': 0,
+                                            'audio': silence, 'playback_reference': silence}))
+        await upstream.send(json.dumps({'type': 'workflow.start', 'workflow_id': 'coffee-greeting',
+                                        'request_id': 'coffee-stage-warmup'}))
+        if platform_ticket is None:
+            async def audio_clock():
+                for index in range(1, 251):
+                    await asyncio.sleep(.02)
+                    await upstream.send(json.dumps({'type': 'input_audio_buffer.append',
+                        'start_sample': index * 320, 'audio': silence, 'playback_reference': silence}))
+            audio_task = asyncio.create_task(audio_clock())
+
+    connection = (_platform_connect(platform_ticket) if platform_ticket is not None else
+        connect(endpoint, proxy=None, compression=None, max_size=UPSTREAM_MAX_BYTES,
+                additional_headers=omni_headers() or None,
+                open_timeout=5, close_timeout=2))
+    async with connection as upstream:
+        _warmup_stage('connected', started)
+        iterator = upstream.__aiter__()
+        while True:
+            try:
+                pending = iterator.__anext__()
+                if greeting_started:
+                    raw = await asyncio.wait_for(
+                        pending, max(.01, greeting_deadline - time.monotonic()))
+                else:
+                    raw = await pending
+            except StopAsyncIteration:
+                return await finish(greeting_started)
+            except asyncio.TimeoutError:
+                # Prefix and vision are already hot.  Greeting/TTS is best effort:
+                # older upstream builds may not emit it without a live audio clock.
+                _warmup_stage('ready_without_audio', started, prefix_ready=True)
+                return await finish(True)
             if not isinstance(raw, str):
                 continue
             event = json.loads(raw)
             kind = event.get('type')
-            if kind == 'session.created':
+            if kind == 'heartbeat.ping':
+                seq, stamp = event.get('seq'), event.get('ts')
+                if (set(event) != {'type', 'seq', 'ts'}
+                        or type(seq) is not int or not 0 <= seq <= 2**53 - 1
+                        or type(stamp) is not int or not 0 <= stamp <= 2**53 - 1):
+                    _warmup_stage('protocol_error', started, ok=False)
+                    return await finish(False)
                 await upstream.send(json.dumps(
-                    configuration(live, capabilities=event.get('capabilities')), ensure_ascii=False))
+                    {'type': 'heartbeat.pong', 'seq': seq, 'ts': stamp}))
+            elif kind == 'session.created':
+                _warmup_stage('configuring', started)
+                if platform_ticket is not None:
+                    await upstream.send(json.dumps(wmp2_session_init(video_enabled=False)))
+                    warm_config = configuration(
+                        live, capabilities=event.get('capabilities'))
+                else:
+                    warm_config = configuration(live, capabilities=event.get('capabilities'))
+                await upstream.send(json.dumps(warm_config, ensure_ascii=False))
             elif kind == 'session.updated':
-                await upstream.send(json.dumps({'type': 'input_video_frame.append', 'capture_us': 0, 'jpeg': jpeg}))
-            elif kind in ('session.ready', 'error'):
-                return True
+                _warmup_stage('bootstrapping', started)
+                if platform_ticket is None and not bootstrap_sent:
+                    await upstream.send(json.dumps({'type': 'input_video_frame.append', 'capture_us': 0, 'jpeg': jpeg}))
+                    bootstrap_sent = True
+            elif kind == 'session.ready' and not greeting_started:
+                if platform_ticket is not None and event.get('media_protocol') != 'wmp2':
+                    _warmup_stage('protocol_error', started, ok=False)
+                    return await finish(False)
+                if platform_ticket is not None:
+                    clock_sample = round(time.time() * 1000)
+                    _warmup_stage('synchronizing_clock', started, prefix_ready=True)
+                    await upstream.send(json.dumps({
+                        'type': 'clock.sync', 'client_send_wall_ms': clock_sample,
+                    }))
+                else:
+                    await start_greeting()
+            elif (kind == 'clock.sync.ack' and platform_ticket is not None
+                  and not greeting_started
+                  and event.get('client_send_wall_ms') == clock_sample):
+                clock_samples += 1
+                if clock_samples < 5:
+                    clock_sample += 1
+                    await upstream.send(json.dumps({
+                        'type': 'clock.sync', 'client_send_wall_ms': clock_sample,
+                    }))
+                else:
+                    await start_greeting()
+            elif kind in ('response.audio.delta', 'response.audio.done') and greeting_started:
+                _warmup_stage('audio_ready', started, prefix_ready=True, audio_ready=True)
+                return await finish(True)
+            elif kind == 'error':
+                detail = event.get('error') if isinstance(event.get('error'), dict) else {}
+                code = event.get('code') or detail.get('code')
+                message = event.get('message') or detail.get('message')
+                _warmup_stage('upstream_error', started, ok=False,
+                              code=code if isinstance(code, str) and re.fullmatch(r'[\w.-]{1,160}', code) else None,
+                              message=(_safe_error_message(RuntimeError(message))
+                                       if isinstance(message, str) and message else None))
+                return await finish(False)
     return False
 
 
 class Greeting:
-    def __init__(self, live, send, clock=None):
+    def __init__(self, live, send, clock=None, expiry_seconds=18):
         self.clock = clock or time.monotonic
+        self.expiry_seconds = expiry_seconds
         self.expires_at = None
         self.live = live
         self.send = send
@@ -370,7 +911,7 @@ class Greeting:
                 or getattr(self.live, '_omni_greeting_started', False)):
             return
         self.live._omni_greeting_started = True
-        self.expires_at = self.clock() + 18
+        self.expires_at = self.clock() + self.expiry_seconds
         self.foreground_clear = False
         await self.send({'type': 'workflow.start', 'workflow_id': 'coffee-greeting',
                          'request_id': self.request_id})
@@ -418,8 +959,15 @@ class Greeting:
 
 
 def change_acknowledgement(bean):
-    origin = bean.get('origin') or bean['name']
-    return '只说一句“好，换成' + origin + '了。”然后等用户。'
+    return '只说一句“好，换成' + bean['name'] + '了。”然后等用户。'
+
+
+def _recipe_dose_instruction(live, instruction):
+    """Project the live recipe dose into legacy/static instruction wording."""
+    if not isinstance(instruction, str):
+        return instruction
+    dose = _format_recipe_number(recipe_values(live)['dose_grams'])
+    return re.sub(r'\d+(?:\.\d+)?\s*克(?=咖啡粉)', dose + '克', instruction)
 
 
 def brew_instruction(live):
@@ -435,10 +983,33 @@ def brew_instruction(live):
             return '视觉引导已暂停，刚才的进度保留。想重开一杯可以直接告诉我。'
         action = omni_brew_workflow.next_visual_action(coach)
         if action:
-            return action['instruction']
+            return _recipe_dose_instruction(live, action['instruction'])
     if phase == 'rinse':
         return '沿杯壁把滤纸润湿并贴好，完成后告诉我。'
-    return spoken_confirmation.next_instruction(coach)
+    instruction_coach = coach
+    if not hasattr(instruction_coach, 'recipe'):
+        instruction_coach = SimpleNamespace(**vars(coach), recipe=Recipe())
+    return _recipe_dose_instruction(live, spoken_confirmation.next_instruction(instruction_coach))
+
+
+def _select_bean_reply_instruction(live, instruction, *, mentioned=False):
+    if getattr(live, 'omni_stage', False):
+        prefix = (
+            '不要继续调用工具。本轮已说过豆名，不要再重复确认豆名；'
+            if mentioned else
+            '不要继续调用工具。先用一句简短确认已提交豆名；'
+        )
+        return (
+            prefix + '接着在正式开冲前分成四句独立短句（每句必须以句号结尾，配合你自己的3D拿起展示动作）依次快速介绍器具：'
+            '“这是手冲壶，用来稳定控制水流。”'
+            '“这是分享壶，用来承接咖啡液。”'
+            '“这是滤杯。”'
+            '“这是滤纸，用来过滤细粉。”'
+            '四样器具介绍完后，最后独立一句衔接到第一步：' + instruction
+        )
+    if mentioned:
+        return '不要继续调用工具。本轮已说过豆名，不要再确认豆名或重复已选好，只说这一步：' + instruction
+    return '不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction
 
 
 def operation_receipt(live, *, accepted, reason, operation, bean=None, **extra):
@@ -499,7 +1070,40 @@ NATIVE_PREPARATION_FACTS = {
 
 def accept_step_report(live, action, *, turn_id, round_number, model_confirmed=False):
     stage = getattr(live, 'omni_stage', False)
-    previous = live.coach.phase if stage else None
+    previous = (live.coach.phase, getattr(live.coach, 'pour_count', 0)) if stage else None
+    if action == 'all_pours_ended':
+        if not model_confirmed:
+            return False
+        progressed = False
+        for _ in range(max(1, getattr(live.coach.recipe, 'pours', 3))):
+            phase_val = live.coach.phase.value
+            if phase_val == 'intermediate_wait':
+                if not live.coach.confirm_spoken('surface_low', turn_id=f'{turn_id}:surface:{live.coach.pour_count}',
+                                                 evidence={}, stage_workflow=stage):
+                    break
+                progressed = True
+                phase_val = live.coach.phase.value
+            if phase_val == 'wait' and live.coach.deadline is not None:
+                live.coach.release_bloom(live.coach.deadline)
+                progressed = True
+                phase_val = live.coach.phase.value
+            if phase_val not in ('first_pour', 'next_pour', 'pouring', 'confirm'):
+                break
+            if live.coach.pour_count >= live.coach.recipe.pours and live.coach.pour_started is None:
+                break
+            target_round = live.coach.pour_count if live.coach.pour_started is not None else live.coach.pour_count + 1
+            if live.coach.deadline is not None and live.coach.clock < live.coach.deadline:
+                live.coach.deadline = live.coach.clock
+            if not live.coach.confirm_spoken('pour_ended', turn_id=f'{turn_id}:pour:{target_round}',
+                                             evidence={}, round_number=target_round, stage_workflow=stage):
+                break
+            progressed = True
+            if live.coach.phase.value == 'wait' and target_round < live.coach.recipe.pours and live.coach.deadline is not None:
+                live.coach.release_bloom(live.coach.deadline)
+        if progressed and stage and (live.coach.phase, getattr(live.coach, 'pour_count', 0)) != previous:
+            live.omni_preparation_override = live.coach.phase.value
+            live.omni_visual = None
+        return progressed
     if stage and not model_confirmed:
         criterion = NATIVE_PREPARATION_FACTS.get(action)
         facts = (current_native_proof(live) or {}).get('facts', {})
@@ -512,7 +1116,7 @@ def accept_step_report(live, action, *, turn_id, round_number, model_confirmed=F
             return False
     accepted = live.coach.confirm_spoken(action, turn_id=turn_id, evidence={}, round_number=round_number,
                                          stage_workflow=stage)
-    if accepted and stage and live.coach.phase != previous:
+    if accepted and stage and (live.coach.phase, getattr(live.coach, 'pour_count', 0)) != previous:
         live.omni_preparation_override = live.coach.phase.value
         live.omni_visual = None
     return accepted
@@ -534,11 +1138,13 @@ def state(live):
     fresh = proof is not None
     report = workflow.get('voice_confirmation') or {}
     user_confirmed = not native_stage or report.get('phase') == live.coach.phase.value
+    recipe = recipe_values(live)
     return {'bean': live.selected_bean, 'candidate_bean': candidate if live.choosing_bean else None,
             'choosing_bean': live.choosing_bean,
             'phase': 'choose_bean' if live.choosing_bean else live.coach.phase.value,
             'workflow': workflow,
-            'dose_grams': COFFEE_DOSE_GRAMS,
+            'recipe': recipe, **recipe,
+            'target_pours': recipe.get('pours'),
             'visual_available': native_stage, 'fresh': fresh, 'observation': proof,
             'camera_input': bool(getattr(live, 'omni_video', False)),
             'confirmation_source': 'user' if user_confirmed else 'camera', 'epoch': live.epoch,
@@ -561,6 +1167,13 @@ def client_message(raw):
                 or any(not isinstance(value.get(key), str) or not 0 < len(value[key]) <= 160
                        for key in ('response_id', 'utterance_id'))):
             raise ValueError('Invalid local playback interruption')
+        return value
+    if kind == 'session.update':
+        session = value.get('session')
+        if (set(value) != {'type', 'session'} or not isinstance(session, dict)
+                or set(session) != {'video_enabled'}
+                or type(session.get('video_enabled')) is not bool):
+            raise ValueError('Invalid camera session update')
         return value
     if kind != 'input_video_frame.append' and len(raw.encode()) > 16000:
         raise ValueError('Invalid Omni client frame')
@@ -610,6 +1223,11 @@ def client_message(raw):
     elif kind == 'chat.state.get':
         if set(value) != {'type'}:
             raise ValueError('Unexpected status fields')
+    elif kind == 'clock.sync':
+        if (set(value) != {'type', 'client_send_wall_ms'}
+                or type(value.get('client_send_wall_ms')) not in (int, float)
+                or not 0 < value['client_send_wall_ms'] < 10**15):
+            raise ValueError('Invalid clock synchronization sample')
     elif kind == 'input_media.start':
         if (type(value.get('first_audio_end_sample')) is not int
                 or not 0 < value['first_audio_end_sample'] <= 480000
@@ -630,14 +1248,18 @@ def client_message(raw):
 def bean_language(text):
     """Normalize catalog homophones and classifiers without changing an intent or log."""
     text = unicodedata.normalize('NFKC', text)
-    text = text.replace('耶加雪菲', '耶加雪啡').replace('卡图拉', '卡杜拉')
-    text = re.sub(r'梦莲|梦连|孟莲', '孟连', text)
+    text = (text.replace('邦比处理店', '邦比处理站').replace('帮比处理店', '邦比处理站')
+            .replace('基拉卡处理店', '基拉卡处理站').replace('吉拉卡处理店', '基拉卡处理站')
+            .replace('黄卡杜埃', '黄卡杜艾').replace('黄卡杜爱', '黄卡杜艾'))
+    text = re.sub(r'帮比(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '邦比', text)
+    text = re.sub(r'吉拉卡(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '基拉卡', text)
     text = re.sub(
-        r'([这一])只(?=(?:咖啡)?豆(?:子)?|云南|埃塞|哥伦比亚|孟连|耶加|卡蒂姆|卡杜拉|[，,。!！?？\s]*(?:吗|么)?[，,。!！?？\s]*$)',
+        r'([这一])只(?=(?:咖啡)?豆(?:子)?|柑橘绿茶|杏子红茶|平衡坚果|水洗埃塞|日晒埃塞|邦比|基拉卡|达特拉|巴西|埃塞|[，,。!！?？\s]*(?:吗|么)?[，,。!！?？\s]*$)',
         r'\1支', text)
     text = re.sub(
-        r'(埃塞俄比亚|哥伦比亚圣洁庄园|云南孟连|耶加雪啡|圣洁庄园|卡蒂姆|卡杜拉|'
-        r'74110|七四一一零|埃塞|耶加|云南|孟连|哥伦比亚|哥伦)(?:之汁|这汁|这枝|这知)',
+        r'(柑橘绿茶|杏子红茶|平衡坚果|水洗埃塞俄比亚|日晒埃塞俄比亚|'
+        r'邦比处理站|基拉卡处理站|达特拉庄园|黄卡杜艾|蜜处理巴西|'
+        r'74158|七四一五八|埃塞俄比亚|埃塞|巴西)(?:之汁|这汁|这枝|这知)',
         r'\1这支', text)
     text = text.replace('那只', '那支')
     if re.fullmatch(r'确确(?:认|定)[。！!]*', text):
@@ -666,10 +1288,8 @@ def addressed_main_clause(text):
 def replacement_target(text):
     """Require a complete catalog noun phrase, excluding equipment or settings."""
     targets = []
-    for bean, aliases in zip(BEANS, bean_dialogue.ALIASES):
+    for bean, aliases in iter_bean_aliases():
         names = {*aliases, bean['name']}
-        if bean['id'] == 'ethiopia_74110':
-            names.update(bean['name'] + suffix for suffix in ('74110', '七四一一零'))
         names_pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         pattern = (r'(?:(?:这个|这支|这只|这款|一支|一款)(?:的)?)?(?:' + names_pattern
                    + r')(?:产的)?(?:的)?(?:这支|这只|那支|那只|这款|那款|这个)?'
@@ -742,6 +1362,10 @@ def _explicit_replacement_command(value):
 def selection_command(text):
     """Resolve a complete order after normalizing its conversational skeleton."""
     original = bean_language(text).strip()
+    if re.search(r'如果|假如|明天|以后|昨天|上次|之前|以前|前天|曾经', original):
+        return original
+    if re.search(r'[“”"「」《》]|他说|她说|你说|朗读|复述|举例|不|没(?!问题)|未|别|算了', original):
+        return original
     text = addressed_main_clause(original)
     text = re.sub(r'[，,、\s]+(?:' + _ASSISTANT_VOCATIVE + r')[。！!]*$', '', text)
     plain = text.rstrip('。！？!?')
@@ -753,26 +1377,33 @@ def selection_command(text):
     else:
         text = plain
     when = r'(?:(?:今天|这次|这回|现在)[，,\s]*)?'
-    match = re.fullmatch(
-        when + r'我' + when + r'(?:就)?(?:想|还是)?' + when
-        + r'(?:选择|选用|喝|选|要)(?:这个|这支|这款|一杯|一支|一款|一包)?'
-        r'([^，,。！？?！<>“”"「」]+?)(?:吧|啊|呀|就好)?', text)
+    subject_verb = (
+        r'(?:(?:我们|咱们|我)' + when + r'(?:就)?(?:想|还是)?' + when
+        + r'(?:选择|选用|想喝|想选|想要|想试试|想尝尝|想试一下|想尝一下|喝|选|要|来|试试|试一下|尝尝|尝一下)'
+        + r'|(?:那)?(?:就)?(?:选择|选用|想喝|想选|想要|想试试|想尝尝|想试一下|想尝一下|选|来|试试|试一下|尝尝|尝一下))'
+    )
+    order_re = (
+        when + subject_verb + r'(?:这个|这支|这款|一杯|一支|一款|一包)?'
+        r'([^，,。！？?！<>“”"「」]+?)(?:吧|啊|呀|就好|好了|了)?'
+    )
+    match = re.fullmatch(order_re, text)
     if not match:
+        parts = [part.strip() for part in re.split(r'[，,、]', text) if part.strip()]
+        ids = bean_ids_in(text)
+        if (len(parts) == 2 and len(ids) == 1
+                and len(_choice_clauses(text, ids[0])) == len(parts)
+                and any(re.fullmatch(order_re, part) for part in parts)):
+            body = next(bean['name'] for bean in BEANS if bean['id'] == ids[0])
+            return '我选' + body
         return original
     body = re.sub(r'(?:这支|这款|这个)?(?:的)?(?:咖啡豆|豆子|咖啡)$', '', match.group(1)).strip()
     body = re.sub(r'(?:这支|这款)$', '', body)
     body = re.sub(r'的$', '', body)
-    regional = (
-        ('yunnan_catimor', r'云南(?:的)?(?:孟连|梦莲|梦连|孟莲)?卡蒂姆'),
-        ('ethiopia_74110', r'(?:埃塞俄比亚|埃塞)(?:的)?耶加雪啡(?:74110)?'),
-        ('colombia_caturra', r'哥伦比亚(?:的)?(?:圣洁庄园)?卡杜拉'),
-    )
-    matches = [identifier for identifier, pattern in regional if re.fullmatch(pattern, body)]
+    matches = bean_ids_in(body)
     if len(matches) == 1:
         body = next(bean['name'] for bean in BEANS if bean['id'] == matches[0])
     command = '我选' + body
-    identifier, _, _ = bean_dialogue.interpret(command)
-    return command if identifier else original
+    return command if len(bean_ids_in(command)) == 1 else original
 
 
 _SHORT_CONFIRM = re.compile(
@@ -795,19 +1426,46 @@ def _bean_offer_question(text):
     if re.search(r'(?:确认|确定)(?:就)?选(?:这款|这支|这个)(?:豆子|咖啡豆)?(?:吗|么)[。！!？?]*$', text):
         return True
     polite = re.search(r'(?:可以吗|好吗|行吗|好不好)[。！!？?]*$', text)
-    pointed = re.search(r'(?:对吧|对吗)[。！!？?]*$', text)
+    pointed = re.search(r'(?:对吧|对吗|怎么样)[。！!？?]*$', text)
     if not polite and not pointed:
         return (not re.search(r'[？?]|吗|要不要|想不想', text)
                 and any(len(bean_ids_in(clause)) == 1 and re.search(
                     r'^(?:那|那么|好呀|好的)?(?:我(?:给你)?推荐|推荐你|(?:你可以|咱们|我们)?试(?:一)?试|可以试喝)', clause.strip())
                     for clause in re.split(r'[，,。！!]', text)))
-    if pointed and not re.search(r'就选|要选|选定|选择|想要|试试|试喝|想试|冲|来一杯|来杯|喝(?!过)', text):
+    if pointed and not re.search(r'就选|要选|选定|选择|想要|试一?试|试喝|想试|推荐|冲|来一杯|来杯|喝(?!过)', text):
         return False
     return True
 
 
+def _bean_heard_min_samples(text):
+    """Minimum 24 kHz samples played before a single named bean has been spoken."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    cleaned = bean_language(text)
+    ids = bean_ids_in(cleaned)
+    if len(ids) != 1:
+        return None
+    target = ids[0]
+    folded = cleaned.casefold()
+    earliest_end = None
+    for bean, aliases in iter_bean_aliases():
+        if bean['id'] != target:
+            continue
+        for alias in aliases:
+            if not alias:
+                continue
+            pos = folded.find(alias.casefold())
+            if pos >= 0:
+                end = pos + len(alias)
+                if earliest_end is None or end < earliest_end:
+                    earliest_end = end
+    if earliest_end is None:
+        return None
+    return max(18000, int(earliest_end * 3400))
+
+
 def note_bean_output(live, event, connection=None):
-    """Authorize yes only after one response's named proposal is fully played."""
+    """Authorize yes after a single named proposal finishes or is heard before barge-in."""
     if not live.choosing_bean:
         _note_restart_offer(live, event)
         return
@@ -824,7 +1482,8 @@ def note_bean_output(live, event, connection=None):
             responses.pop(next(iter(responses)))
         row = responses.setdefault(response, {'epoch': live.epoch, 'connection': connection,
             'sequence': getattr(live, '_omni_user_sequence', 0), 'source': source_key(event),
-            'units': {}, 'candidates': set(), 'question': False, 'invalid': False})
+            'units': {}, 'min_samples': {}, 'heard_units': set(),
+            'candidates': set(), 'question': False, 'invalid': False})
         if (row['epoch'] != live.epoch or row['connection'] is not connection or row['source'] != source_key(event)
                 or row['sequence'] != getattr(live, '_omni_user_sequence', 0)):
             return
@@ -832,12 +1491,25 @@ def note_bean_output(live, event, connection=None):
             return
         live._omni_bean_offer = None
         row['units'][unit] = False
+        min_samples = _bean_heard_min_samples(text)
+        if min_samples is not None:
+            row['min_samples'][unit] = min_samples
         text = bean_language(text)
-        row['candidates'].update(bean['id'] for bean, aliases in zip(BEANS, bean_dialogue.ALIASES)
-                                 if any(alias in text for alias in aliases))
+        row['candidates'].update(bean_ids_in(text))
         row['invalid'] |= bool(re.search(r'不是|不(?:要|想|能|用|再)?(?:选|喝)|不能|别选|取消|如果|假如', text))
         row['question'] |= len(row['candidates']) == 1 and _bean_offer_question(text)
         live._omni_bean_responses = responses
+    elif kind == 'playback.ack':
+        unit = event.get('utterance_id')
+        played = event.get('played_samples')
+        if not isinstance(unit, str) or type(played) is not int or played < 0:
+            return
+        for row in responses.values():
+            if row['connection'] is not connection or row['epoch'] != live.epoch or unit not in row['units']:
+                continue
+            threshold = row.get('min_samples', {}).get(unit)
+            if threshold is not None and played >= threshold:
+                row.setdefault('heard_units', set()).add(unit)
     elif kind == 'playback.completed':
         response = event.get('response_id')
         if response is not None and response not in responses:
@@ -848,6 +1520,8 @@ def note_bean_output(live, event, connection=None):
             if row['connection'] is not connection or unit not in row['units']:
                 continue
             row['units'][unit] = True
+            if unit in row.get('min_samples', {}):
+                row.setdefault('heard_units', set()).add(unit)
             if (row['epoch'] == live.epoch and row['sequence'] == getattr(live, '_omni_user_sequence', 0)
                     and not row['invalid'] and row['question'] and len(row['candidates']) == 1
                     and all(row['units'].values())):
@@ -860,18 +1534,38 @@ def note_bean_output(live, event, connection=None):
         retired = event.get('response_ids')
         if not isinstance(retired, list):
             retired = [event['response_id']] if event.get('response_id') else None
+        preserved_offer = None
+        if event.get('reason') in ('direct_media_interrupt', 'assistant_listening'):
+            for resp_id, row in responses.items():
+                if retired is not None and resp_id not in retired:
+                    continue
+                min_map = row.get('min_samples') or {}
+                heard_units = row.get('heard_units') or set()
+                if (row['connection'] is connection and row['epoch'] == live.epoch
+                        and row['sequence'] == getattr(live, '_omni_user_sequence', 0)
+                        and not row['invalid'] and row['question'] and len(row['candidates']) == 1
+                        and bool(min_map) and set(min_map).issubset(heard_units)):
+                    bean = next(iter(row['candidates']))
+                    preserved_offer = {'bean_id': bean, 'epoch': row['epoch'], 'connection': connection,
+                        'sequence': row['sequence'], 'response_id': resp_id}
+                    live._omni_played_candidate = bean
+                    live.bean_proposal = bean
+                    break
         live._omni_bean_responses = {key: row for key, row in responses.items()
                                    if retired is not None and key not in retired}
-        offer = getattr(live, '_omni_bean_offer', None)
-        if offer and (retired is None or offer['response_id'] in retired):
-            live._omni_bean_offer = None
+        if preserved_offer is not None:
+            live._omni_bean_offer = preserved_offer
+        else:
+            offer = getattr(live, '_omni_bean_offer', None)
+            if offer and (retired is None or offer['response_id'] in retired):
+                live._omni_bean_offer = None
 
 
 def premature_selection(text):
     if not isinstance(text, str):
         return False
     text = bean_language(text)
-    aliases = '|'.join(re.escape(alias) for names in bean_dialogue.ALIASES for alias in names)
+    aliases = '|'.join(re.escape(alias) for _bean, names in iter_bean_aliases() for alias in names)
     named_confirmation = (
         r'(?:' + aliases + r'|这支豆|这款豆|这个豆款|豆款)'
         r'[，,、\s]*(?:这就|我|已经|已)?(?:给你|为你|帮你)?(?:安排上(?:了)?|确认(?:了|啦|好(?:了)?))(?=[，,。！!\s]|$)'
@@ -881,11 +1575,11 @@ def premature_selection(text):
             continue
         if re.search(
                 r'(?:已(?:经)?|确认|就)(?:给你|为你|帮你)?(?:选好|选定|选择了|选了|提交)|'
-                r'(?:就选|已经选|已选)(?:云南|埃塞|哥伦|这支|这款)', clause
+                r'(?:就选|已经选|已选)(?:柑橘绿茶|杏子红茶|平衡坚果|水洗埃塞|日晒埃塞|巴西|埃塞|这支|这款)', clause
         ) or re.search(named_confirmation, clause):
             return True
     conditional = re.search(r'选好后|选定后|选择后|选完后|确认后|如果|等你|一般|通常|例如|建议|不要|不能|还不能|先别|[？?]', text)
-    named = any(alias in text for names in bean_dialogue.ALIASES for alias in names)
+    named = bool(bean_ids_in(text))
     setup = (not conditional and '分享壶' in text and '滤杯' in text
              and re.search(r'(?:现在|接下来|请|先)(?:你)?(?:先)?(?:把)?.{0,30}(?:摆好|放好|架好|放稳)', text)
              and (re.search(r'(?:准备|开始|开冲|冲煮)', text) or named))
@@ -1018,6 +1712,42 @@ async def committed(live, event, *, connection=None, heard_scope=None):
         return
     seen.add(identity)
     live._omni_committed = seen
+    fingerprint = unicodedata.normalize('NFKC', text)
+    fingerprint = re.sub(r'[\s，,。.!！?？；;、]+', '', fingerprint)
+    # Streaming ASR can revise the same short action from “倒掉润纸水” to
+    # “倒了润纸水”, or re-commit the same utterance ~0.7–2.0s later with a
+    # revised leading filler (“好，我也…” -> “哦，我也…”).
+    fingerprint = re.sub(r'(?:润湿|滤纸|洗纸)水', '润纸水', fingerprint)
+    fingerprint = re.sub(r'倒(?:掉|了)(?=润纸水)', '倒', fingerprint)
+    dedup_body = re.sub(r'^(?:嗯|好|好的|好了|哦|噢|啊|诶|哎)+', '', fingerprint)
+    dedup_key = dedup_body if len(dedup_body) >= 4 else fingerprint
+    now = time.monotonic()
+    prior = getattr(live, '_omni_last_commit', None)
+    fast_variant = (prior and prior.get('fingerprint') == fingerprint and prior.get('text') != text
+                    and 0 <= now - prior.get('at', 0) <= .5)
+    live_recommit = (prior and connection is not None and len(dedup_key) >= 4
+                     and prior.get('dedup_key') == dedup_key and 0 <= now - prior.get('at', 0) <= 2.2)
+    live._omni_last_commit = {'fingerprint': fingerprint, 'dedup_key': dedup_key, 'text': text, 'at': now,
+                              'epoch': live.epoch, 'connection': connection}
+    if (prior and prior.get('epoch') == live.epoch and prior.get('connection') is connection
+            and (fast_variant or live_recommit)):
+        dup_items = getattr(live, '_omni_duplicate_items', set())
+        if len(dup_items) >= 256:
+            dup_items.clear()
+        dup_items.add(identity)
+        live._omni_duplicate_items = dup_items
+        dup_key = source_key(event)
+        latest_key = (getattr(live, '_omni_latest_input', None) or {}).get('key')
+        if dup_key is not None and latest_key is not None:
+            dup_keys = getattr(live, '_omni_duplicate_keys', {})
+            if len(dup_keys) >= 128:
+                dup_keys.clear()
+            dup_keys[dup_key] = latest_key
+            live._omni_duplicate_keys = dup_keys
+        log = getattr(live, 'log_voice_session', None)
+        if callable(log):
+            log('omni_user_duplicate', transcript=text, accepted=False, reason='duplicate_asr_commit')
+        return
     rtc_relay.audit_voice_utterance(live, 'user', text)
     command = re.sub(r'^(?:' + _ASSISTANT_VOCATIVE + r')[，,、：:\s]+', '', text.strip(), count=1)
     command = selection_command(command)
@@ -1055,6 +1785,8 @@ async def committed(live, event, *, connection=None, heard_scope=None):
             live._omni_latest_input['heard_offer'] = offer
         confirmed = short and live._omni_latest_input.get('heard_offer')
         identifier, proposal, _ = bean_dialogue.interpret(command, None)
+        if proposal is None:
+            proposal = recommendation_candidate(command)
         if confirmed:
             identifier = offer['bean_id']
         live._omni_bean_offer = None
@@ -1074,7 +1806,7 @@ async def committed(live, event, *, connection=None, heard_scope=None):
                 remember_operation(live, live._omni_latest_input, operation_receipt(
                     live, accepted=True, reason='committed', operation='select_bean',
                     bean=selected, terminal=True, next_instruction=instruction,
-                    reply_instruction='不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction))
+                    reply_instruction=_select_bean_reply_instruction(live, instruction)))
         elif proposal:
             live.bean_proposal = proposal
     else:
@@ -1133,7 +1865,9 @@ async def committed(live, event, *, connection=None, heard_scope=None):
                     live, accepted=True, reason='confirmed', operation='confirm_step',
                     bean=getattr(live, 'selected_bean', None), terminal=True,
                     next_instruction=instruction, confirmed_action=action,
-                    reply_instruction='步骤已更新。只说当前动作：' + instruction))
+                    confirmation_source='user',
+                    reply_instruction=('这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
+                                       '不要复述已完成的动作，只说当前下一步：' + instruction)))
                 await live.publish()
     input_detail = {}
     if not accepted and live.choosing_bean and live._omni_latest_input.get('heard_offer'):
@@ -1230,6 +1964,38 @@ def semantic_choice_allowed(text, evidence, identifier, *, proposed=None):
     return bool(_choice_clauses(text, identifier)) and bool(_choice_clauses(evidence, identifier))
 
 
+def _rescuable_bean_choice(live, current, assistant_text):
+    """Recover a missed choose_coffee_bean tool call when user semantics are unambiguous."""
+    if not getattr(live, 'choosing_bean', False) or not isinstance(current, dict):
+        return None
+    raw = current.get('text')
+    if not isinstance(raw, str) or not raw.strip() or current.get('committed_bean_id'):
+        return None
+    heard = (current.get('heard_offer') or {}).get('bean_id')
+    proposed = heard or (getattr(live, 'bean_proposal', None)
+                         if getattr(live, '_omni_played_candidate', None) is None else None)
+    ids = bean_ids_in(raw)
+    if len(ids) == 1:
+        candidate = ids[0]
+        normalized = bean_language(raw)
+        explicit_intent = (
+            bool(_ORDER_VERB.search(normalized))
+            or bool(re.search(r'选择|选用|试一?试|试一下|尝一?尝|尝一下|安排|就(?:这|那|第|[一二三123])', normalized))
+            or bean_dialogue.interpret(selection_command(raw), proposed)[0] == candidate
+        )
+        if not explicit_intent:
+            return None
+    elif not ids and heard:
+        candidate = heard
+    else:
+        return None
+    if not semantic_choice_allowed(raw, raw, candidate, proposed=proposed):
+        return None
+    if isinstance(assistant_text, str) and _names_different_bean(assistant_text, candidate):
+        return None
+    return candidate
+
+
 _REPLACEMENT_FORBIDDEN = re.compile(
     r'不换|别换|不要换|不用换|不能换|不想换|没换|未换|'
     r'[?？]|吗|(?<![这那怎多])么|好不好|如果|假如|明天|'
@@ -1258,7 +2024,9 @@ _BREW_POWDER_DOSE = re.compile(
 _BREW_VISUAL_QUERY = re.compile(
     r'(?:放|做|架)(?:得|的)?对(?:吗|不对)|(?:放|架)好了(?:吗|没有)|'
     r'(?:现在|当前).{0,8}(?:状态|进度|步骤|做的对)|(?:看|确认)(?:看|一下|一眼)(?:当前|现在)?(?:进度|状态)')
-_UNCERTAIN_VISUAL_ANSWER = re.compile(r'(?:画面|镜头|我).{0,8}(?:还没看清|还看不清|看不清|还不能确认|暂时无法确认)')
+_UNCERTAIN_VISUAL_ANSWER = re.compile(
+    r'(?:画面|镜头|我).{0,16}(?:还没看清|还看不清|看不清|还不能确认|暂时无法确认|暂时没看到|还没看到|没看到|看不到|不太确定|不能确定|不确定)'
+)
 _CURRENT_PHASE_FACT = {
     'acquire': 'dripper_seated', 'dripper': 'dripper_seated', 'paper': 'paper_seated',
     'rinse': 'paper_wet', 'discard_rinse': 'rinse_discarded', 'grounds': 'grounds_present',
@@ -1296,7 +2064,9 @@ _CURRENT_COMPLETION = {
     'dripper': re.compile(r'滤杯.{0,12}(?:架|放)(?:稳|好)(?:了|啦)|滤杯.{0,12}已经.{0,4}(?:架|放)'),
     'paper': re.compile(r'滤纸.{0,10}(?:放好了|放好啦|已经.{0,5}放[好进]|放进.{0,6}(?:了|啦))'),
     'rinse': re.compile(r'滤纸.{0,12}(?:已经.{0,6}(?:润|打|冲)湿|(?:润|打|冲)湿了|润好啦)'),
-    'discard_rinse': re.compile(r'(?:润纸水|洗纸水|滤纸水).{0,8}倒(?:掉|好)(?:了|啦)'),
+    'discard_rinse': re.compile(
+        r'(?:润纸水|洗纸水|滤纸水).{0,8}倒(?:掉|好)(?:了|啦)(?![，,、\s]*(?:再|然后|接着)?(?:把|将)滤杯.{0,12}(?:放回|架回))'
+    ),
     'grounds': re.compile(r'咖啡粉.{0,12}(?:倒好|加好|已(?:经)?.{0,4}(?:倒|加))'),
 }
 
@@ -1305,11 +2075,19 @@ def bean_ids_in(text):
     if not isinstance(text, str):
         return []
     text = bean_language(text)
-    found = []
-    for bean, aliases in zip(BEANS, bean_dialogue.ALIASES):
-        if any(alias and alias in text for alias in aliases):
-            found.append(bean['id'])
-    return found
+    folded = text.casefold()
+    found = {
+        bean['id'] for bean, aliases in iter_bean_aliases()
+        if any(alias and alias.casefold() in folded for alias in aliases)
+    }
+    # Both Bensa coffees have the same country and variety.  A bare shared
+    # reference is deliberately two candidates; a process/name/station alias
+    # above is the required disambiguation.
+    if (_AMBIGUOUS_ETHIOPIA_74158.search(text)
+            and not found.intersection(_ETHIOPIA_74158_IDS)):
+        found.update(identifier for identifier in _ETHIOPIA_74158_IDS
+                     if any(bean['id'] == identifier for bean in BEANS))
+    return [bean['id'] for bean in BEANS if bean['id'] in found]
 
 
 def _names_different_bean(text, current):
@@ -1421,7 +2199,7 @@ def restart_command(text):
 
 
 def _restart_names_new_bean(value, identifier):
-    aliases = next(names for bean, names in zip(BEANS, bean_dialogue.ALIASES) if bean['id'] == identifier)
+    aliases = next(names for bean, names in iter_bean_aliases() if bean['id'] == identifier)
     alias = '|'.join(re.escape(name) for name in sorted(aliases, key=len, reverse=True))
     pattern = re.compile(
         r'(?:换成|改成|改喝|换喝|换|改|想喝|要喝|喝|选|来一杯|来杯|冲|重开一杯|重新来一杯)[^，,。！!？?\n]{0,16}(?:' + alias + r')')
@@ -1624,6 +2402,23 @@ def claims_failed_replacement(live, text):
     return False
 
 
+_WAIT_THEN_NEXT = re.compile(
+    r'(?:等|待).{0,18}秒.{0,16}(?:然后|再|之后|到点|到时间)|'
+    r'(?:闷蒸|焖蒸).{0,32}(?:到时间|到点|完|结束|后|之后|塌陷|一下[，,]?\s*(?:然后|再))|'
+    r'(?:滴滤|滴完|流完|落完).{0,8}(?:结束)?(?:后|之后)'
+)
+_POUR_THEN_BLOOM = re.compile(r'(?:注完|倒完|停水(?:后|之后)).{0,8}(?:闷|焖)蒸')
+_UTENSIL_INTRO_CLAUSE = re.compile(
+    r'(?:认识|介绍|看看)(?:一下)?.{0,10}器具|'
+    r'这是.{0,14}(?:手冲壶|细口壶|水壶|分享壶|玻璃壶|下壶|滤杯|陶瓷滤杯|滤纸|低速滤纸|粉杯|品尝杯)|'
+    r'(?:手冲壶|细口壶|分享壶|滤杯|滤纸)(?:用来|用于|负责|可以过滤|过滤细粉)'
+)
+_ACTIVE_SKIP_COMMAND = re.compile(
+    r'(?:现在|接下来|下一步|请|你把|先把).{0,10}'
+    r'(?:把滤纸|滤纸撑开|放入滤纸|放进滤纸|倒入.{0,6}咖啡粉|加入.{0,6}咖啡粉|开始.{0,4}注水)'
+)
+
+
 def _native_step_mismatch(live, text, demo_phase=None):
     phase = demo_phase or _coach_phase_name(live)
     current_stage = _PHASE_DEMONSTRATION.get(phase)
@@ -1636,11 +2431,17 @@ def _native_step_mismatch(live, text, demo_phase=None):
         question = bool(re.search(r'[?？吗]$', clause))
         if _STEP_NOT_DIRECT.search(clause) or question and not _QUESTION_DIRECTIVE.search(clause):
             continue
+        if phase in ('acquire', 'dripper') and _UTENSIL_INTRO_CLAUSE.search(clause) and not _ACTIVE_SKIP_COMMAND.search(clause):
+            continue
+        if phase in ('wait', 'intermediate_wait', 'drawdown') and _WAIT_THEN_NEXT.search(clause):
+            continue
         if completion and not question and completion.search(clause):
             return True
         if not _STEP_DIRECTIVE.search(clause):
             continue
         for stage, pattern in _STAGE_ACTIONS:
+            if stage == 'bloom' and phase in ('first_pour', 'pouring') and _POUR_THEN_BLOOM.search(clause):
+                continue
             out_of_order = (_STAGE_ORDER[stage] > _STAGE_ORDER[current_stage]
                             or phase in ('wait', 'intermediate_wait') and stage == 'pour'
                             or demo_phase is not None and stage != current_stage)
@@ -1649,12 +2450,27 @@ def _native_step_mismatch(live, text, demo_phase=None):
     return False
 
 
-_SPOKEN_DOSE = re.compile(r'(\d+(?:\.\d+)?|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(?:克|[gG]\b)')
+_SPOKEN_DOSE = re.compile(
+    r'(\d+(?:\.\d+)?|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(?:克|[gG]\b)(?!\s*(?:热)?水)'
+)
 
 
-def _is_recipe_dose(value):
-    return (value in ('二十', '两十') if not value.isascii()
-            else float(value) == COFFEE_DOSE_GRAMS)
+def _spoken_number(value):
+    if value.isascii():
+        return float(value)
+    digits = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+    if value == '十':
+        return 10
+    if '十' in value:
+        left, right = value.split('十', 1)
+        return digits.get(left, 1) * 10 + digits.get(right, 0)
+    return digits.get(value)
+
+
+def _is_recipe_dose(live, value):
+    number = _spoken_number(value)
+    dose = recipe_values(live)['dose_grams']
+    return number is not None and isinstance(dose, (int, float)) and float(number) == float(dose)
 
 
 def _stage_question(text):
@@ -1672,7 +2488,7 @@ def _stage_question(text):
 def _native_question_reply(live, text, kind, *, display=False):
     instruction = brew_instruction(live)
     if kind == 'dose':
-        return f'本杯配方用{COFFEE_DOSE_GRAMS}克咖啡粉。'
+        return f'本杯配方用{_format_recipe_number(recipe_values(live)["dose_grams"])}克咖啡粉。'
     if kind == 'evidence':
         topic = focused_question.topic(text)
         fact = _FOCUSED_VISUAL_FACT.get(topic) if topic else _CURRENT_PHASE_FACT.get(_coach_phase_name(live))
@@ -1712,7 +2528,7 @@ def unverified_skip(live, text, *, demo_phase=None, dose_reply=False):
         return False
     if getattr(live, 'omni_stage', False):
         dose_context = dose_reply or ('咖啡粉' in text or '粉量' in text) and _STEP_DIRECTIVE.search(text)
-        if dose_context and any(not _is_recipe_dose(value) for value in _SPOKEN_DOSE.findall(text)):
+        if dose_context and any(not _is_recipe_dose(live, value) for value in _SPOKEN_DOSE.findall(text)):
             return True
         if _native_step_mismatch(live, text, demo_phase):
             return True
@@ -1722,9 +2538,13 @@ def unverified_skip(live, text, *, demo_phase=None, dose_reply=False):
         return False
     coach = getattr(live, 'coach', None)
     phase = getattr(getattr(coach, 'phase', None), 'value', None)
+    if phase in ('wait', 'intermediate_wait', 'drawdown') and _WAIT_THEN_NEXT.search(text):
+        return False
     instruction = brew_instruction(live)
     if instruction and (instruction in text or text.strip('。！! ') in instruction):
         return False
+    if phase == 'next_pour' and getattr(coach, 'pour_count', 1) >= 2:
+        return bool(re.search(r'第四轮|最后一滴', text))
     pattern = _LATER_STEP.get(phase)
     return bool(pattern and pattern.search(text))
 
@@ -1747,6 +2567,26 @@ async def choose_from_tool(live, event, *, connection=None):
         return result
 
 
+_ASR_WAKE_FILLER = re.compile(
+    r'^[，,。！!？?\s]*'
+    r'(?:(?:你好|您好|嗨|哈喽|喂|诶|哎|嗯|好|好的|那个)[，,。！!\s]*)*'
+    r'(?:小熊|麦麦|咖啡师|咖啡大师小熊)?[，,。！!\s]*'
+    r'(?:(?:你好|您好|嗨|在吗|嗯|好|好的)[，,。！!\s]*)*'
+    r'[，,。！!？?\s]*$'
+)
+
+
+def _is_asr_wake_filler(text):
+    """True when parallel ASR hallucinated only a bare wake/greeting filler with no bean or refusal."""
+    if not isinstance(text, str) or len(text.strip()) > 16 or not verbatim_text(text):
+        return False
+    if bean_ids_in(bean_language(text)):
+        return False
+    if re.search(r'不|别|没|未|算了|换|哪|什么|怎么|为什么|[?？]', text):
+        return False
+    return bool(_ASR_WAKE_FILLER.fullmatch(text))
+
+
 async def _choose_from_tool(live, event, connection):
     proposal = event.get('arguments')
     current = getattr(live, '_omni_latest_input', None)
@@ -1766,13 +2606,29 @@ async def _choose_from_tool(live, event, connection):
             and isinstance(supplied, str)
             and isinstance(evidence, str) and verbatim_text(bean_language(supplied)) == verbatim_text(bean_language(raw))):
         raw, supplied, evidence = map(bean_language, (raw, supplied, evidence))
-    if verbatim_text(supplied) != verbatim_text(raw):
-        return {'accepted': False, 'reason': 'transcript_mismatch'}
+    if not isinstance(supplied, str):
+        return {'accepted': False, 'reason': 'invalid_proposal'}
     cached = getattr(live, '_omni_selection_result', None)
     if cached and cached['key'] == key and cached['bean_id'] != identifier:
         return {'accepted': False, 'reason': 'conflicting_replay'}
-    evidence_ok = (isinstance(evidence, str) and bool(verbatim_text(evidence))
-                   and verbatim_text(evidence) in verbatim_text(raw))
+    heard = (current.get('heard_offer') or {}).get('bean_id')
+    proposed = heard or (getattr(live, 'bean_proposal', None)
+                         if getattr(live, '_omni_played_candidate', None) is None else None)
+    asr_wake_override = (
+        live.choosing_bean
+        and proposal.get('basis', 'named_order') == 'named_order'
+        and _is_asr_wake_filler(raw)
+        and isinstance(supplied, str)
+        and isinstance(evidence, str)
+        and bool(verbatim_text(evidence))
+        and verbatim_text(evidence) in verbatim_text(supplied)
+        and semantic_choice_allowed(supplied, evidence, identifier, proposed=proposed)
+    )
+    effective_raw = supplied if asr_wake_override else raw
+    evidence_ok = asr_wake_override or (
+        isinstance(evidence, str) and bool(verbatim_text(evidence))
+        and verbatim_text(evidence) in verbatim_text(raw)
+    )
     if (cached and cached['key'] == key and cached.get('arguments') == proposal
             and cached['result'] is current.get('last_operation')):
         return cached['result']
@@ -1785,16 +2641,12 @@ async def _choose_from_tool(live, event, connection):
                     and isinstance(existing.get('bean'), dict) and existing['bean'].get('id') == identifier):
                 return existing
             instruction = brew_instruction(live)
-            reply = change_acknowledgement(selected) if reason == 'replaced' else (
-                '不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction)
+            reply = change_acknowledgement(selected) if reason == 'replaced' else _select_bean_reply_instruction(live, instruction)
             result = operation_receipt(
                 live, accepted=True, reason=reason,
                 operation='replace_bean' if reason == 'replaced' else 'select_bean',
                 bean=selected, terminal=True, next_instruction=instruction, reply_instruction=reply)
             return remember_operation(live, current, result)
-    heard = (current.get('heard_offer') or {}).get('bean_id')
-    proposed = heard or (getattr(live, 'bean_proposal', None)
-                         if getattr(live, '_omni_played_candidate', None) is None else None)
     # Omni supplies the conversational intent. The relay binds that interpretation
     # to the recommendation actually heard immediately before this input.
     trial_reply = re.fullmatch(r'(?:(?:好|可以|行)[的啊呀嘞]?[，,\s]*)?(?:那就?|我们|咱们)*试一?试(?:吧|呀|啊)?[。！!]*', raw)
@@ -1817,7 +2669,7 @@ async def _choose_from_tool(live, event, connection):
     semantic_replace = (not live.choosing_bean
                         and semantic_replacement_allowed(raw, evidence, identifier))
     if detail or (not contextual and not valid_replacement and not semantic_replace
-                  and not semantic_choice_allowed(raw, evidence, identifier, proposed=proposed)):
+                  and not semantic_choice_allowed(effective_raw, evidence, identifier, proposed=proposed)):
         detail = detail or ('evidence_not_in_transcript' if not evidence_ok else 'no_supported_order')
         return {'accepted': False, 'reason': 'unsupported_evidence', 'detail': detail}
     if cached and cached['key'] == key:
@@ -1832,8 +2684,7 @@ async def _choose_from_tool(live, event, connection):
                     and isinstance(existing.get('bean'), dict) and existing['bean'].get('id') == identifier):
                 return existing
             instruction = brew_instruction(live)
-            reply = change_acknowledgement(selected) if reason == 'replaced' else (
-                '不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction)
+            reply = change_acknowledgement(selected) if reason == 'replaced' else _select_bean_reply_instruction(live, instruction)
             result = operation_receipt(
                 live, accepted=True, reason=reason,
                 operation='replace_bean' if reason == 'replaced' else 'select_bean',
@@ -1864,14 +2715,15 @@ async def _choose_from_tool(live, event, connection):
         operation='select_bean', bean=live.selected_bean if accepted else None)
     if accepted:
         result.update(terminal=True, next_instruction=instruction,
-                      reply_instruction='不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：' + instruction)
+                      reply_instruction=_select_bean_reply_instruction(live, instruction))
     remember_operation(live, current, result)
     live._omni_selection_result = {'key': key, 'bean_id': identifier, 'result': result,
                                    'arguments': dict(proposal)}
     live.log_voice_session('omni_selection', source='native_tool', accepted=bool(accepted),
                            reason=result['reason'], bean_id=identifier, evidence=evidence,
                            basis='accept_recommendation' if contextual else 'named_order',
-                           heard_bean_id=heard)
+                           heard_bean_id=heard,
+                           **({'asr_wake_override': True} if asr_wake_override else {}))
     return result
 
 
@@ -2008,9 +2860,11 @@ async def _confirm_from_tool(live, event, connection):
     proposal = event.get('arguments')
     current = getattr(live, '_omni_latest_input', None)
     key = source_key(event)
+    dup_keys = getattr(live, '_omni_duplicate_keys', None) or {}
+    effective_key = dup_keys.get(key, key)
     if (not getattr(live, 'active', False) or not current or key is None
             or current.get('connection') is not connection or current.get('epoch') != live.epoch
-            or key != current.get('key')):
+            or effective_key != current.get('key')):
         return {'accepted': False, 'reason': 'stale_input'}
     invalid = _confirm_argument_error(proposal)
     if invalid:
@@ -2031,7 +2885,9 @@ async def _confirm_from_tool(live, event, connection):
         result = operation_receipt(
             live, accepted=True, reason='confirmed', operation='confirm_step',
             bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
-            confirmed_action=action, reply_instruction='步骤已更新。只说当前动作：' + instruction)
+            confirmed_action=action, confirmation_source='user',
+            reply_instruction=('这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
+                               '不要复述已完成的动作，只说当前下一步：' + instruction))
         return remember_operation(live, current, result)
     step_scope = current.get('step_scope')
     if step_scope and not omni_preparation.same_scope(step_scope, omni_preparation.scope(live, connection)):
@@ -2041,7 +2897,8 @@ async def _confirm_from_tool(live, event, connection):
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
     instruction = brew_instruction(live)
     out_of_order = (getattr(live, 'stage_live', False) and action != STAGE_REPORT_ACTION.get(phase)
-                    and not (phase == 'discard_rinse' and action == 'rinse_prepared'))
+                    and not (phase == 'discard_rinse' and action == 'rinse_prepared')
+                    and not (phase in ('first_pour', 'next_pour') and action == 'pour_ended'))
     if out_of_order or phase not in CONFIRM_PHASES.get(action, ()):
         result = operation_receipt(
             live, accepted=False, reason='step_not_applicable', operation='confirm_step',
@@ -2069,7 +2926,8 @@ async def _confirm_from_tool(live, event, connection):
         live, accepted=True, reason='confirmed', operation='confirm_step',
         bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
         confirmed_action=action, confirmation_source='user',
-        reply_instruction='这是用户确认的完成动作。如果用户问是否看到了，说明按用户报告记录。接着说当前动作：' + instruction)
+        reply_instruction=('这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
+                           '不要复述已完成的动作，只说当前下一步：' + instruction))
     remember_operation(live, current, result)
     publish = getattr(live, 'publish', None)
     if callable(publish):
@@ -2226,7 +3084,7 @@ class VideoInput:
         self.last_capture = 0
         self.last_arrival = None
 
-    def allow(self, value, *, updated, ready, now):
+    def allow(self, value, *, updated, ready, now, wmp2=False):
         if value['type'] != 'input_video_frame.append':
             if not ready:
                 raise ValueError('Omni media is not ready')
@@ -2235,12 +3093,23 @@ class VideoInput:
             raise ValueError('Camera input is not enabled')
         stamp = value['capture_us']
         if not ready:
-            if self.bootstrap_sent or stamp != 0:
+            if not self.bootstrap_sent:
+                if (not wmp2 and stamp != 0) or stamp < 0:
+                    raise ValueError('Only one bootstrap frame is allowed')
+                self.bootstrap_sent = True
+                self.last_arrival = now
+                self.last_capture = stamp
+                return True
+            if not wmp2:
                 raise ValueError('Only one bootstrap frame is allowed')
-            self.bootstrap_sent = True
-            self.last_arrival = now
+            if self.last_arrival is not None and (stamp <= self.last_capture or now - self.last_arrival < .15):
+                return False
+            self.last_arrival, self.last_capture = now, stamp
             return True
-        if stamp <= self.last_capture:
+        # WMP2 starts its media timeline when the encoder is attached, so the
+        # first live H.264 frame can legitimately have timestamp zero.  Keep
+        # rejecting zero/duplicate timestamps once a live frame was accepted.
+        if self.last_arrival is not None and stamp <= self.last_capture:
             return False
         # A 1 Hz sender can arrive just before the wall-clock boundary because
         # encoding and transport delay change between frames. Keep a bounded
@@ -2269,6 +3138,8 @@ class GuidanceGate:
         self.tools = {}
         self.terminal = {}
         self.terminal_reads = {}
+        self.done_responses = set()
+        self.soft_suppressed = set()
         self.recovery_required = False
 
     def response_key(self, event):
@@ -2330,9 +3201,7 @@ class GuidanceGate:
             mentioned = bool(self.bean_mentions.get(self.response_key(event)))
             return self._remember(live, event, {**result, 'terminal': True, 'choosing_bean': live.choosing_bean,
                     'next_instruction': instruction,
-                    'reply_instruction': ('不要继续调用工具。本轮已说过豆名，不要再确认豆名或重复已选好，只说这一步：'
-                                          if mentioned else '不要继续调用工具。自然确认已提交豆名一次，然后只给出这一步：')
-                    + instruction})
+                    'reply_instruction': _select_bean_reply_instruction(live, instruction, mentioned=mentioned)})
         if result.get('accepted') is not False:
             return result
         if result.get('reason') == 'grounds_already_added' or (
@@ -2378,8 +3247,8 @@ class GuidanceGate:
         if (result.get('reason') != 'stale_input' and current
                 and current.get('key') == source_key(event) and current.get('epoch') == live.epoch):
             text = bean_language(current.get('text', ''))
-            candidates = [bean for bean, aliases in zip(BEANS, bean_dialogue.ALIASES)
-                          if any(alias in text for alias in aliases)]
+            candidate_ids = bean_ids_in(text)
+            candidates = [bean for bean in BEANS if bean['id'] in candidate_ids]
             if (len(candidates) == 1
                     and getattr(live, 'bean_proposal', None) == candidates[0]['id']
                     and semantic_choice_allowed(current['text'], current['text'], candidates[0]['id'])):
@@ -2447,6 +3316,8 @@ class GuidanceGate:
                                   '屏幕正在演示收到请求时的当前步骤。只说“我来演示这一步”，然后照读：'
                                   if resolved else '本轮未开始演示。只说明当前步骤：') + instruction)
                 self.terminal[key] = result
+            if resolved:
+                self.note_tool(live, event)
         elif name == TOOL_NAME and event.get('arguments') == {}:
             result = state(live)
             self.note_tool(live, event)
@@ -2534,6 +3405,11 @@ class GuidanceGate:
             self.inputs.pop(old, None)
             self.checked.pop(old, None)
         self.inputs[key] = (required, self.phase(live))
+        if current_input.get('key') == key and current_input.get('demo_stage'):
+            # committed() has already started the authoritative, phase-locked
+            # browser demonstration for this exact native input.  Treat that
+            # server receipt like the matching demonstrate_brew_step result.
+            self.checked[key] = self.phase(live)
         if current_input.get('key') == key and (current_input.get('confirmed_action') or (
                 receipt and receipt.get('operation') == 'rollback_step' and receipt.get('accepted'))):
             # The fast path already advanced this step from the user's own report.
@@ -2561,6 +3437,10 @@ class GuidanceGate:
             self.responses[identifier] = key
             if len(self.responses) > 128:
                 self.responses.pop(next(iter(self.responses)))
+        if event.get('type') == 'response.done' and isinstance(identifier, str):
+            if len(self.done_responses) >= 128:
+                self.done_responses.clear()
+            self.done_responses.add(identifier)
         if event.get('type') != 'response.utterance':
             return True
         key = key or self.responses.get(identifier)
@@ -2589,21 +3469,28 @@ class GuidanceGate:
                         continue
                     switch = re.search(r'(?:换成|换回|换了|改成|改为|换好了|换|改)', sentence)
                     target_text = sentence[switch.end():] if switch else ''
-                    targets = [bean['id'] for bean, aliases in zip(BEANS, bean_dialogue.ALIASES)
-                               if any(alias in target_text for alias in aliases)]
+                    targets = bean_ids_in(target_text)
                     if switch and targets and targets != [selected['id']]:
                         wrong_change = True
             failed_claim = claims_failed_replacement(live, text)
             grounded_answer = (question == 'evidence' and isinstance(request_text, str) and
                                text.strip() == _native_question_reply(live, request_text, question, display=True))
-            skipped = (not grounded_answer and (native_stage or not workflow_guidance)
+            skipped = (not grounded_answer and not workflow_guidance
                        and unverified_skip(live, text, demo_phase=demo_phase, dose_reply=question == 'dose'))
-            if preamble or false_setup or wrong_change or failed_claim or skipped or any(clause in seen for clause in clauses):
+            policy_violation = preamble or false_setup or wrong_change or failed_claim or skipped
+            duplicate_clause = any(clause in seen for clause in clauses)
+            if policy_violation or duplicate_clause:
                 if isinstance(identifier, str):
-                    self.blocked.add(identifier)
+                    if not policy_violation and (
+                            identifier in self.done_responses or (event.get('utterance_id') and bool(seen))):
+                        if len(self.soft_suppressed) >= 128:
+                            self.soft_suppressed.clear()
+                        self.soft_suppressed.add(identifier)
+                    else:
+                        self.blocked.add(identifier)
                 return False
             seen.update(clauses)
-            if any(alias in text for aliases in bean_dialogue.ALIASES for alias in aliases):
+            if bean_ids_in(text):
                 self.bean_mentions[identifier] = True
             if len(self.sentences) > 128:
                 old = next(iter(self.sentences))
@@ -2647,6 +3534,7 @@ class PlaybackInterruption:
         self.onset_sample = 0
         self.verified = False
         self.retired = set()
+        self.done_responses = set()
 
     def _retire(self, event):
         """Remember response ids whose playback the upstream has cleared."""
@@ -2664,6 +3552,11 @@ class PlaybackInterruption:
         if value.get('type') == 'input_audio_buffer.append':
             self.capture_end = value['start_sample'] + len(base64.b64decode(value['audio'])) // 2
 
+    def capture_wmp2(self, packet):
+        """Track the paired Opus timeline in the same 16 kHz sample clock."""
+        end_ms = packet['media_timestamp_ms'] + packet['duration_ms']
+        self.capture_end = max(self.capture_end, int(round(end_ms * 16)))
+
     def observe(self, event):
         kind, epoch = event.get('type'), event.get('epoch')
         # Viseme frames never own playback. Retired ids are dropped in from_service.
@@ -2671,21 +3564,31 @@ class PlaybackInterruption:
             return
         response, utterance = event.get('response_id'), event.get('utterance_id')
         if kind in ('session.created', 'session.ready') and type(epoch) is int:
+            if kind == 'session.created' or (self.epoch is not None and epoch != self.epoch):
+                self.done_responses.clear()
             self.epoch = epoch
         if kind in ('playback.clear', 'error'):
             if kind == 'playback.clear':
                 self._retire(event)
+                if type(epoch) is int and self.epoch is not None and epoch != self.epoch:
+                    self.done_responses.clear()
             self.active = self.published = self.current = None
             self.verified = False
         if kind == 'response.created' and epoch == self.epoch:
             self.current = response
+        elif kind == 'response.done' and isinstance(response, str) and response:
+            self.done_responses.add(response)
+            while len(self.done_responses) > 256:
+                self.done_responses.pop()
         elif kind == 'response.utterance' and epoch == self.epoch:
             self.published = response
         elif kind == 'playback.started' and epoch == self.epoch:
             self.active = (epoch, response, utterance)
             self.onset_sample = self.capture_end
             self.verified = False
-        elif kind == 'input_audio_transcription.committed' and self.active:
+        elif (kind == 'input_audio_transcription.committed'
+              or (kind == 'input_audio_transcription.finalized'
+                  and event.get('recipient_verified') is True)) and self.active:
             record = event.get('record')
             row = record.get('current') if isinstance(record, dict) else None
             identity = event.get('source_identity') or {}
@@ -2779,6 +3682,20 @@ class PlaybackInterruption:
                                              'reason': 'stale_native_response',
                                              'response_id': pending['owner'][1]})
                 return self.result(pending['owner'], False, 'stale_native_response'), True
+        if (kind == 'response.utterance' and pending and pending['owner'] == self.active
+                and event.get('epoch') == self.epoch
+                and isinstance(event.get('response_id'), str)
+                and event.get('response_id') != pending['owner'][1]):
+            owner = pending['owner']
+            self.retired.add(owner[1])
+            live.log('omni-events.jsonl', {'type': 'coffee.playback.interrupt.confirmed',
+                                         'response_id': owner[1], 'utterance_id': owner[2],
+                                         'reason': 'native_playback_superseded'})
+            self.pending = None
+            self.active = None
+            self.verified = False
+            self.observe(event)
+            return self.result(owner, True, 'native_playback_superseded'), False
         if (kind == 'playback.completed' and pending
                 and pending['owner'] == (event.get('epoch'), event.get('response_id'), event.get('utterance_id'))):
             self.pending = None
@@ -2790,6 +3707,20 @@ class PlaybackInterruption:
             self.pending = None
             return self.result(owner, False, 'native_clear_timeout'), False
         await self.cancel_verified(live, greeting, send)
+        if (self.pending and not self.pending['sent'] and self.verified
+                and self.pending['owner'] == self.active):
+            owner = self.pending['owner']
+            if (isinstance(owner[1], str) and owner[1].startswith('workflow-')
+                    and owner[1] not in greeting.responses
+                    and owner[1] in self.done_responses):
+                self.retired.add(owner[1])
+                live.log('omni-events.jsonl', {'type': 'coffee.playback.interrupt.confirmed',
+                                             'response_id': owner[1], 'utterance_id': owner[2],
+                                             'reason': 'workflow_playback_superseded'})
+                self.pending = None
+                self.active = None
+                self.verified = False
+                return self.result(owner, True, 'workflow_playback_superseded'), False
         return None, False
 
 
@@ -2798,6 +3729,9 @@ async def serve(ws, live, check):
     marker = None
     tasks = []
     code = 1000
+    close_reason = ''
+    platform = False
+    platform_notice = None
     try:
         query = list(ws.query_params.multi_items())
         origin_ok = rtc_relay.same_origin(ws)
@@ -2806,19 +3740,87 @@ async def serve(ws, live, check):
         if (not origin_ok or len(query) != 1 or query[0][0] != 'token'
                 or not isinstance(query[0][1], str) or len(query[0][1]) > 160):
             raise ValueError('Invalid Omni origin or token')
-        marker, _ = relay.consume(query[0][1], 'https://localhost', live.epoch, 'omni')
+        pending_hint = relay.pending
+        if pending_hint is None:
+            raise ValueError('Missing Omni connection ticket')
+        marker, pending = relay.consume(
+            query[0][1], pending_hint.endpoint, live.epoch, pending_hint.provider)
+        platform = pending.provider == _PLATFORM_PROVIDER
         epoch = live.epoch
         await ws.accept()
-        async with connect(omni_endpoint(), proxy=None, compression=None,
-                           max_size=UPSTREAM_MAX_BYTES, additional_headers=omni_headers() or None,
-                           max_queue=4, open_timeout=10, close_timeout=3) as upstream:
+        upstream_connect_started = time.monotonic()
+        if platform:
+            ticket = omni_platform.EphemeralTicket(
+                session_id=pending.session_id, value=pending.secret,
+                expires_at=pending.expires_at)
+            connection = _platform_connect(ticket)
+        else:
+            connection = connect(
+                omni_endpoint(), proxy=None, compression=None,
+                max_size=UPSTREAM_MAX_BYTES, additional_headers=omni_headers() or None,
+                max_queue=4, open_timeout=10, close_timeout=3)
+        async with connection as upstream:
             started = last_seen = time.monotonic()
+            configuration_sent_at = session_updated_at = bootstrap_forwarded_at = ready_at = None
+            workflow_starts = {}
+            workflow_runs = {}
+            workflow_responses = {}
+            first_text = set()
+            first_audio = set()
+            # Public WMP2 camera startup has two readiness barriers.  The first
+            # unlocks clock sync and one audio pair.  The browser then enables
+            # video, sends one decodable H.264 keyframe while preparation is in
+            # progress, and waits for the second barrier before resuming media.
+            audio_ready = False
             ready = False
             updated = False
+            wmp2_negotiated = False
+            ready_barrier_seen = False
+            video_enable_requested = False
+            clock_sync_logged = False
+            first_audio_logged = False
+            network_feedback_logged = 0
             video = VideoInput(bool(getattr(live, 'omni_video', False)))
+            defer_video = bool(
+                platform and video.enabled and getattr(live, 'omni_stage', False)
+            )
+            video_activation_sent = False
+            bean_confirmed_at = None
+            post_bean_spoke = False
+            last_post_bean_output_at = None
+            post_bean_user_turn = False
+            output_state = 'idle'
+            # Vision initialization has one deliberate pre-ready exception:
+            # after session.updated the service needs a capture_us=0 JPEG to
+            # prepare the camera prefix.  Continuous WMP2 video, clock sync and
+            # audio remain gated on session.ready.
+            # JSON/JPEG media is a legacy-only bootstrap. Public WMP2 uses
+            # its first H.264 packet (capture_us=0) for the same barrier.
+            placeholder_bootstrap = (video.enabled and not platform
+                                     and (getattr(live, 'choosing_bean', False)
+                                          or getattr(live, 'selected_bean', None) is None))
+            placeholder_bytes = _warmup_jpeg() if placeholder_bootstrap else None
+            placeholder_jpeg = (base64.b64encode(placeholder_bytes).decode()
+                                if placeholder_bytes is not None else None)
             gate = GuidanceGate()
             interruptions = PlaybackInterruption()
             browser_write_lock = asyncio.Lock()
+
+            def elapsed(now, before):
+                return round((now - before) * 1000, 1) if before is not None else None
+
+            def milestone(kind, now=None, **values):
+                now = time.monotonic() if now is None else now
+                live.log('omni-events.jsonl', {
+                    'type': kind,
+                    'at': time.time(),
+                    'received_after_open_ms': elapsed(now, started),
+                    **{key: value for key, value in values.items() if value is not None},
+                })
+
+            milestone('coffee.upstream.opened', started,
+                      connect_ms=elapsed(started, upstream_connect_started),
+                      **({'platform_session_id': ticket.session_id} if platform else {}))
 
             async def send_browser(raw):
                 async with browser_write_lock:
@@ -2826,63 +3828,232 @@ async def serve(ws, live, check):
 
             async def send_control(event):
                 await asyncio.wait_for(upstream.send(json.dumps(event, ensure_ascii=False)), 5)
+                if event.get('type') == 'workflow.start':
+                    sent = time.monotonic()
+                    request_id = event.get('request_id')
+                    if isinstance(request_id, str):
+                        workflow_starts[request_id] = sent
+                    milestone('coffee.workflow.start.forwarded', sent,
+                              workflow_id=event.get('workflow_id'), request_id=request_id)
 
-            greeting = Greeting(live, send_control)
-            brew = (omni_brew_workflow.BrewWorkflow(live, send_control)
+            # Platform startup includes WMP2 clock synchronization.  Give the
+            # first resident greeting enough time to survive that handshake;
+            # legacy diagnostics keep their established 18 second deadline.
+            greeting = Greeting(live, send_control, expiry_seconds=45 if platform else 18)
+            brew = (omni_brew_workflow.BrewWorkflow(
+                        live, send_control, strict_registry=True,
+                        single_node=omni_single_node_workflow_enabled())
                     if getattr(live, 'omni_stage', False) else None)
             clarification = None if brew else omni_clarification.Clarification(live, marker, send_control)
-
             def valid():
                 check()
                 if not live.active or live.epoch != epoch or relay.active is not marker:
                     raise ValueError('Coffee session changed')
 
             async def from_browser():
-                nonlocal last_seen
+                nonlocal last_seen, bootstrap_forwarded_at, video_enable_requested
+                nonlocal updated, ready, audio_ready, ready_barrier_seen
+                nonlocal clock_sync_logged, first_audio_logged, defer_video
                 while True:
                     message = await ws.receive()
                     if message['type'] == 'websocket.disconnect':
+                        milestone('coffee.connection.closed',
+                                  code=message.get('code', 1000),
+                                  reason='browser_disconnect')
                         return
                     valid()
                     received = time.monotonic()
+                    raw_media = message.get('bytes')
+                    if raw_media is not None:
+                        if not platform:
+                            raise ValueError('Binary media requires the WMP2 platform')
+                        packet = wmp2_packet(raw_media)
+                        if packet['stream'] == 'audio.pair':
+                            if not audio_ready:
+                                if video_enable_requested and not ready:
+                                    continue
+                                raise ValueError('Omni audio is not ready')
+                        elif not video_enable_requested or not updated:
+                            raise ValueError('Camera input is not enabled')
+                        capture_us = int(round(packet['media_timestamp_ms'] * 1000))
+                        if packet['stream'] == 'video':
+                            value = {'type': 'input_video_frame.append', 'capture_us': capture_us}
+                            if not video.allow(value, updated=updated, ready=ready, now=received, wmp2=True):
+                                continue
+                        await asyncio.wait_for(upstream.send(raw_media), 5)
+                        last_seen = time.monotonic()
+                        if packet['stream'] == 'audio.pair':
+                            if not first_audio_logged:
+                                first_audio_logged = True
+                                milestone('coffee.audio.first_packet', last_seen,
+                                          seq=packet['sequence'],
+                                          media_ts_ms=packet['media_timestamp_ms'])
+                            interruptions.capture_wmp2(packet)
+                            if ready:
+                                await greeting.maybe_start()
+                        else:
+                            if not ready and bootstrap_forwarded_at is None:
+                                bootstrap_forwarded_at = last_seen
+                            live.log('omni-events.jsonl', {
+                                'type': 'coffee.camera.forwarded', 'capture_us': capture_us,
+                                'at': time.time(),
+                                'received_after_open_ms': round((received - started) * 1000, 1),
+                                'forward_delay_ms': round((last_seen - received) * 1000, 1),
+                                'since_session_updated_ms': elapsed(last_seen, session_updated_at),
+                                'bootstrap': not ready,
+                            })
+                        continue
                     value = client_message(message.get('text'))
+                    if platform and value['type'] == 'clock.sync':
+                        # The official SDK synchronizes the WMP2 wall clock only
+                        # after the service has declared the session ready.
+                        if not clock_sync_logged:
+                            clock_sync_logged = True
+                            milestone('coffee.clock.sync.started', received)
+                        await asyncio.wait_for(
+                            upstream.send(json.dumps(value)), 5)
+                        last_seen = time.monotonic()
+                        continue
+                    if platform and value['type'] == 'session.update':
+                        enabled = value['session']['video_enabled']
+                        if not enabled and not video_enable_requested and updated and audio_ready:
+                            defer_video = False
+                            if video.enabled:
+                                video.enabled = False
+                                ready = True
+                                last_seen = time.monotonic()
+                                milestone('coffee.video.fallback_audio_only', last_seen, reason='high_rtt')
+                                await live.send({
+                                    'type': 'notice',
+                                    'code': 'camera_latency_fallback',
+                                    'text': '当前网络到语音平台延迟较高，已自动切换为纯语音模式（将 lizilizi.com 设为直连即可开启视觉识别）。',
+                                })
+                                await greeting.maybe_start()
+                            continue
+                        if enabled and (not video.enabled or not audio_ready):
+                            raise ValueError('Camera input is not ready')
+                        if enabled:
+                            defer_video = False
+                        previous_video_requested = video_enable_requested
+                        video_enable_requested = enabled
+                        if previous_video_requested and not enabled:
+                            video.enabled = False
+                        updated = False
+                        ready = False
+                        audio_ready = False
+                        ready_barrier_seen = False
+                        await asyncio.wait_for(upstream.send(json.dumps(value)), 5)
+                        last_seen = time.monotonic()
+                        milestone('coffee.video.enable_requested', last_seen,
+                                  video_enabled=bool(enabled))
+                        if previous_video_requested and not enabled:
+                            milestone('coffee.video.fallback_audio_only', last_seen)
+                            await live.send({
+                                'type': 'notice',
+                                'code': 'camera_latency_fallback',
+                                'text': '当前网络到语音平台延迟较高，已自动切换为纯语音模式（建议将 lizilizi.com 设为直连以启用视觉识别）。',
+                            })
+                        continue
+                    if platform and value['type'] in {
+                            'input_audio_buffer.append', 'input_video_frame.append',
+                            'input_media.start', 'input_audio_buffer.discontinuity'}:
+                        raise ValueError('Legacy JSON media is disabled for WMP2')
                     if value['type'] == 'coffee.playback.interrupt':
                         result = await interruptions.request(
                             value, live=live, greeting=greeting, send=send_control)
                         await send_browser(json.dumps(result))
                         last_seen = time.monotonic()
                         continue
+                    if (placeholder_bootstrap and value['type'] == 'input_video_frame.append'
+                            and value['capture_us'] == 0):
+                        # The relay already unlocked the selecting-bean session
+                        # with a tiny valid frame.  Drop the browser's duplicate
+                        # bootstrap; its first live frame follows immediately
+                        # after session.ready with capture_us > 0.
+                        last_seen = time.monotonic()
+                        milestone('coffee.camera.browser_bootstrap_dropped', last_seen,
+                                  reason='relay_placeholder')
+                        continue
+                    if (platform and not ready
+                            and (video_enable_requested and value['type'] != 'input_video_frame.append'
+                                 or audio_ready and value['type'] == 'playback.ack')):
+                        # Drop in-flight pre-Epoch-3 control/playback receipts during
+                        # deferred camera activation instead of closing the socket.
+                        last_seen = time.monotonic()
+                        continue
                     if not video.allow(value, updated=updated, ready=ready, now=received):
                         continue
+                    if value['type'] == 'playback.ack':
+                        note_bean_output(live, value, marker)
                     await asyncio.wait_for(upstream.send(json.dumps(value)), 5)
                     if value['type'] == 'input_audio_buffer.append':
                         interruptions.capture(value)
                         await greeting.maybe_start()
                     last_seen = time.monotonic()
                     if value['type'] == 'input_video_frame.append':
+                        if value['capture_us'] == 0:
+                            bootstrap_forwarded_at = last_seen
                         live.log('omni-events.jsonl', {
                             'type': 'coffee.camera.forwarded', 'capture_us': value['capture_us'],
+                            'at': time.time(),
                             'received_after_open_ms': round((received - started) * 1000, 1),
                             'forward_delay_ms': round((last_seen - received) * 1000, 1),
+                            'since_session_updated_ms': elapsed(last_seen, session_updated_at),
                             'bootstrap': value['capture_us'] == 0,
                         })
 
             async def from_service():
-                nonlocal last_seen, ready, updated, code
+                nonlocal last_seen, audio_ready, ready, updated
+                nonlocal wmp2_negotiated, ready_barrier_seen
+                nonlocal code, configuration_sent_at, session_updated_at, ready_at
+                nonlocal bootstrap_forwarded_at, platform_notice, network_feedback_logged
+                nonlocal post_bean_spoke, last_post_bean_output_at, post_bean_user_turn, output_state
                 configured = False
                 heard_scope = None
                 input_speaking = False
                 async for raw in upstream:
                     valid()
+                    received = time.monotonic()
                     if not isinstance(raw, str) or len(raw.encode()) > UPSTREAM_MAX_BYTES:
                         raise ValueError('Unexpected Omni downlink')
                     event = json.loads(raw)
                     kind = event.get('type')
+                    notice = _platform_notice(event) if platform else None
+                    if notice is not None:
+                        # The platform sends a structured notice immediately
+                        # before the close frame. Waiting for that frame keeps
+                        # 4401 (fresh credential) distinct from 4005 (revoked)
+                        # and prevents an untrusted message/reason reaching UI.
+                        platform_notice = notice
+                        live.log('omni-events.jsonl', {
+                            'type': 'coffee.platform.notice', 'code': notice,
+                            'at': time.time(),
+                            'received_after_open_ms': elapsed(received, started),
+                        })
+                        last_seen = received
+                        continue
+                    if kind == 'heartbeat.ping':
+                        seq, stamp = event.get('seq'), event.get('ts')
+                        if (set(event) != {'type', 'seq', 'ts'}
+                                or type(seq) is not int or not 0 <= seq <= 2**53 - 1
+                                or type(stamp) is not int or not 0 <= stamp <= 2**53 - 1):
+                            raise ValueError('Invalid Omni heartbeat')
+                        await send_control({'type': 'heartbeat.pong', 'seq': seq, 'ts': stamp})
+                        last_seen = time.monotonic()
+                        continue
                     if gate.handle_cancel_error(event):
                         live.log('omni-events.jsonl', {'type': 'coffee.guidance.reconnect',
                                                      'reason': 'stale_targeted_cancel'})
                         code = 1012
                         return
+                    if kind == 'chat.state' and isinstance(event.get('output'), str):
+                        output_state = event['output']
+                        if not live.choosing_bean and live.selected_bean is not None and output_state in ('speaking', 'queued', 'preparing'):
+                            post_bean_spoke = True
+                            last_post_bean_output_at = time.monotonic()
+                    elif kind in ('response.utterance', 'playback.started', 'playback.completed') and not live.choosing_bean and live.selected_bean is not None:
+                        post_bean_spoke = True
+                        last_post_bean_output_at = time.monotonic()
                     if brew is not None and kind == 'chat.state' and 'input' in event:
                         speaking = event['input'] == 'speaking'
                         if speaking and not input_speaking:
@@ -2897,24 +4068,156 @@ async def serve(ws, live, check):
                         await send_browser(json.dumps(interrupt_result))
                     if handled_error:
                         continue
-                    if kind in ('workflow.result', 'workflow.guidance', 'session.ready', 'session.updated', 'response.done',
-                                'response.audio.done', 'response.lip.failed', 'playback.started', 'playback.completed', 'playback.clear', 'error'):
-                        live.log('omni-events.jsonl', {key: event[key] for key in
-                            ('type', 'epoch', 'response_id', 'utterance_id', 'sampling_rate', 'samples', 'code', 'run_id', 'status', 'request_id', 'reason', 'response_ids')
-                            if key in event})
+                    if kind == 'workflow.result':
+                        result = event.get('result') or {}
+                        request_id = event.get('request_id')
+                        run_id = result.get('run_id')
+                        if isinstance(request_id, str) and isinstance(run_id, str) and request_id in workflow_starts:
+                            workflow_runs[run_id] = workflow_starts[request_id]
+                    elif kind == 'workflow.guidance':
+                        run_id, response_id = event.get('run_id'), event.get('response_id')
+                        if isinstance(run_id, str) and isinstance(response_id, str) and run_id in workflow_runs:
+                            workflow_responses[response_id] = workflow_runs[run_id]
+                    response_id = event.get('response_id')
+                    origin = workflow_responses.get(response_id)
+                    if origin is None and isinstance(response_id, str) and response_id.startswith('workflow-') and workflow_starts:
+                        origin = max(workflow_starts.values())
+                    if kind == 'response.utterance' and isinstance(response_id, str) and response_id not in first_text:
+                        first_text.add(response_id)
+                        milestone('coffee.response.first_text', received, response_id=response_id,
+                                  utterance_id=event.get('utterance_id'),
+                                  since_workflow_start_ms=elapsed(received, origin))
+                    elif kind == 'response.audio.delta' and isinstance(response_id, str) and response_id not in first_audio:
+                        first_audio.add(response_id)
+                        milestone('coffee.response.first_audio', received, response_id=response_id,
+                                  utterance_id=event.get('utterance_id'),
+                                  since_workflow_start_ms=elapsed(received, origin))
+                    if kind in ('session.created', 'workflow.result', 'workflow.guidance', 'workflow.observation', 'workflow.node', 'session.ready', 'session.updated', 'response.done',
+                                'response.audio.done', 'response.lip.failed', 'response.listen', 'response.silence', 'playback.started', 'playback.completed', 'playback.clear', 'error'):
+                        logged = sanitized_workflow_event(event) or {key: event[key] for key in
+                            ('type', 'epoch', 'ready', 'response_id', 'utterance_id', 'sampling_rate', 'samples', 'code', 'run_id', 'status', 'request_id', 'reason', 'response_ids', 'yielded', 'reconsider', 'clear_id')
+                            if key in event}
+                        logged.update({'at': time.time(), 'received_after_open_ms': elapsed(received, started)})
+                        if kind == 'session.updated':
+                            logged['since_configuration_ms'] = elapsed(received, configuration_sent_at)
+                        elif kind == 'session.ready':
+                            logged['since_bootstrap_ms'] = elapsed(received, bootstrap_forwarded_at)
+                        live.log('omni-events.jsonl', logged)
+                    elif kind == 'input_audio_transcription.finalized':
+                        row = ((event.get('record') or {}).get('current')
+                               if isinstance(event.get('record'), dict) else None)
+                        live.log('omni-events.jsonl', {
+                            'type': kind, 'epoch': event.get('epoch'),
+                            'item_id': event.get('item_id'), 'stage': event.get('stage'),
+                            'reason': event.get('reason'),
+                            'recipient_verified': event.get('recipient_verified'),
+                            'rejected': row.get('rejected') if isinstance(row, dict) else None,
+                            'text': str(row.get('text') or '')[:120] if isinstance(row, dict) else '',
+                            'at': time.time(),
+                            'received_after_open_ms': elapsed(received, started),
+                        })
+                    elif kind == 'network.feedback' and network_feedback_logged < 15:
+                        if network_feedback_logged < 3 or event.get('red_flags'):
+                            network_feedback_logged += 1
+                            live.log('omni-events.jsonl', {
+                                'type': 'network.feedback',
+                                'recommendation': event.get('recommendation'),
+                                'red_flags': event.get('red_flags'),
+                                'video': event.get('video'),
+                                'audio': event.get('audio'),
+                                'at': time.time(),
+                                'received_after_open_ms': elapsed(received, started),
+                            })
                     if kind == 'session.created':
                         if configured:
                             raise ValueError('Repeated session creation')
                         configured = True
-                        await upstream.send(json.dumps(
-                            configuration(live, capabilities=event.get('capabilities')), ensure_ascii=False))
+                        capabilities = event.get('capabilities')
+                        if platform:
+                            if not isinstance(capabilities, dict) or capabilities.get('wmp2') is not True:
+                                raise ValueError('Omni does not advertise WMP2')
+                            init = json.dumps(
+                                wmp2_session_init(video_enabled=video.enabled),
+                                ensure_ascii=False, separators=(',', ':'))
+                            await upstream.send(init)
+                            milestone('coffee.media.negotiation.sent',
+                                      config_bytes=len(init.encode()), envelope='session.init')
+                        config = configuration(
+                            live, capabilities=capabilities,
+                            brew_definitions=brew.registration_definitions() if brew is not None else None)
+                        if platform:
+                            # The documented camera cold-start begins with an
+                            # audio-only configuration even though H.264 was
+                            # negotiated in session.init.  The browser enables
+                            # video only after its first timed audio packet.
+                            config['session']['video_enabled'] = False
+                            config['session']['output_media'] = 'json'
+                        encoded = json.dumps(
+                            config, ensure_ascii=False, separators=(',', ':'))
+                        await upstream.send(encoded)
+                        configuration_sent_at = time.monotonic()
+                        workflows = config['session'].get('workflows') or []
+                        milestone('coffee.configuration.sent', configuration_sent_at,
+                                  config_bytes=len(encoded.encode()), workflow_count=len(workflows),
+                                  workflow_nodes=sum(len(item.get('flow', {}).get('nodes', {})) for item in workflows),
+                                  envelope='session.update')
                     elif kind == 'session.updated':
-                        updated = True
+                        session_updated_at = received
+                        # session.init echoes video_enabled=true before the
+                        # audio-only target configuration is acknowledged.
+                        if (not platform or video_enable_requested
+                                or _platform_target_configuration(event)):
+                            updated = True
+                        if (placeholder_bootstrap and not ready
+                                and bootstrap_forwarded_at is None):
+                            await asyncio.wait_for(upstream.send(json.dumps({
+                                'type': 'input_video_frame.append', 'capture_us': 0,
+                                'jpeg': placeholder_jpeg,
+                            })), 5)
+                            bootstrap_forwarded_at = time.monotonic()
+                            milestone('coffee.camera.placeholder_forwarded', bootstrap_forwarded_at,
+                                      jpeg_bytes=len(placeholder_bytes), bootstrap=True)
+                        if platform and event.get('ready') is True:
+                            audio_ready = True
+                            ready = (not video.enabled or video_enable_requested
+                                     or (defer_video and not video_activation_sent))
+                        elif platform and ready_barrier_seen:
+                            audio_ready = True
+                            ready = (not video.enabled or video_enable_requested
+                                     or (defer_video and not video_activation_sent))
+                        if not platform or ready:
+                            await greeting.maybe_start()
                     elif kind == 'session.ready':
-                        ready = True
+                        if platform:
+                            protocol = event.get('media_protocol')
+                            if not wmp2_negotiated and protocol != 'wmp2':
+                                raise ValueError('Omni did not confirm WMP2')
+                            if protocol not in (None, 'wmp2'):
+                                raise ValueError('Omni changed media protocol')
+                            wmp2_negotiated = True
+                            ready_barrier_seen = True
+                        ready_at = received
+                        if platform:
+                            audio_ready = updated
+                            ready = updated and (not video.enabled or video_enable_requested
+                                                 or (defer_video and not video_activation_sent))
+                        else:
+                            audio_ready = ready = True
+                        if platform and ready:
+                            await greeting.maybe_start()
                     elif kind == 'input_audio_transcription.committed':
+                        if not live.choosing_bean and live.selected_bean is not None and bean_confirmed_at is not None:
+                            post_bean_user_turn = True
                         await committed(live, event, connection=marker, heard_scope=heard_scope)
                         heard_scope = None
+                        if event.get('item_id') in getattr(live, '_omni_duplicate_items', ()):
+                            dup_key = source_key(event)
+                            if dup_key is not None:
+                                phase_now = gate.phase(live)
+                                gate.inputs[dup_key] = (False, phase_now)
+                                gate.checked[dup_key] = phase_now
+                            last_seen = time.monotonic()
+                            continue
                         gate.note_input(live, event)
                     elif kind == 'response.tool.call':
                         result = await gate.dispatch_tool(live, event, connection=marker)
@@ -2932,7 +4235,80 @@ async def serve(ws, live, check):
                     if kind == 'input_audio_transcription.committed' and turn == 'omni:' + str(event.get('item_id')):
                         await send_browser(json.dumps({'type': 'coffee.reply.pending', 'turn': turn,
                                                        'text': stage_reply_fallback(live, current['text'])}, ensure_ascii=False))
-                    if not gate.allow(live, event):
+                    allowed = gate.allow(live, event)
+                    if (not allowed and kind == 'response.utterance'
+                            and response_id not in gate.soft_suppressed
+                            and live.choosing_bean
+                            and current.get('text') and not current.get('committed_bean_id')
+                            and gate.response_key(event) not in gate.cancelled):
+                        target_bean = _rescuable_bean_choice(live, current, event.get('text'))
+                        if target_bean:
+                            rescue_turn = turn or current.get('turn') or ('omni:' + str(response_id or 'rescue'))
+                            if await live.choose_bean(target_bean, epoch=live.epoch, turn=rescue_turn,
+                                                      version=current.get('version')):
+                                current['committed_bean_id'] = target_bean
+                                selected = getattr(live, 'selected_bean', None) or next(
+                                    (b for b in BEANS if b['id'] == target_bean), None)
+                                instruction = brew_instruction(live)
+                                remember_operation(live, current, operation_receipt(
+                                    live, accepted=True, reason='committed', operation='select_bean',
+                                    bean=selected, terminal=True, next_instruction=instruction,
+                                    reply_instruction=_select_bean_reply_instruction(live, instruction)))
+                                if callable(getattr(live, 'log_voice_session', None)):
+                                    live.log_voice_session('omni_selection', source='gate_rescue',
+                                                           accepted=True, bean_id=target_bean,
+                                                           transcript=current.get('text'))
+                                await greeting.tick()
+                                if brew is not None:
+                                    await brew.observe(event)
+                                gate.blocked.discard(gate.response_key(event))
+                                gate.recovery_required = False
+                                if isinstance(response_id, str):
+                                    gate.sentences.pop(response_id, None)
+                                if source:
+                                    phase_now = gate.phase(live)
+                                    gate.inputs[source] = (False, phase_now)
+                                    gate.checked[source] = phase_now
+                                allowed = gate.allow(live, event)
+                    if (not allowed and kind == 'response.utterance'
+                            and response_id not in gate.soft_suppressed
+                            and brew is not None and not live.choosing_bean
+                            and not live.resume_needs_confirmation
+                            and current.get('text') and not current.get('confirmed_action')
+                            and gate.response_key(event) not in gate.cancelled):
+                        parsed = spoken_confirmation.report(current.get('text'), live.coach.phase.value)
+                        if parsed:
+                            action, number = parsed
+                            rescue_turn = turn or ('omni:' + str(response_id or 'rescue'))
+                            if (action == 'brew_finished'
+                                    and live.coach.phase.value in ('next_pour', 'pouring', 'intermediate_wait')
+                                    and getattr(live.coach, 'pour_count', 0) >= 1):
+                                accept_step_report(live, 'all_pours_ended', turn_id=rescue_turn + ':pours',
+                                                   round_number=None, model_confirmed=True)
+                            if accept_step_report(live, action, turn_id=rescue_turn,
+                                                  round_number=number, model_confirmed=True):
+                                current['confirmed_action'] = action
+                                live.log_voice_session('omni_confirmation', action=action,
+                                                       source='gate_rescue', transcript=current.get('text'))
+                                publish = getattr(live, 'publish', None)
+                                if callable(publish):
+                                    await publish()
+                                elif callable(getattr(live, 'send', None)):
+                                    snap = live.snapshot() if callable(getattr(live, 'snapshot', None)) else live.coach.snapshot()
+                                    stats = getattr(live, 'stats', {'previews': 0, 'details': 0, 'bytes': 0})
+                                    await live.send({'type': 'state', 'state': snap, 'stats': stats})
+                                gate.blocked.discard(gate.response_key(event))
+                                gate.recovery_required = False
+                                if isinstance(response_id, str):
+                                    gate.sentences.pop(response_id, None)
+                                if source:
+                                    phase_now = gate.phase(live)
+                                    gate.inputs[source] = (False, phase_now)
+                                    gate.checked[source] = phase_now
+                                allowed = gate.allow(live, event)
+                    if not allowed:
+                        if kind == 'response.utterance' and response_id in gate.soft_suppressed and response_id not in gate.blocked:
+                            continue
                         if kind == 'response.utterance' and gate.response_key(event) not in gate.cancelled:
                             response_id = event.get('response_id')
                             await gate.cancel_blocked(event, send_control)
@@ -2969,20 +4345,48 @@ async def serve(ws, live, check):
                     lip_retired = (kind in ('response.lip.delta', 'response.lip.failed')
                                    and event.get('response_id') in interruptions.retired)
                     if not lip_retired and (
-                            kind in {'session.created', 'session.updated', 'session.ready', 'chat.state', 'error'}
+                            kind in {'session.created', 'session.updated', 'session.ready',
+                                     'clock.sync.ack', 'chat.state', 'network.feedback', 'error'}
                             or isinstance(kind, str) and kind.startswith(('response.', 'playback.', 'input_audio_transcription.'))):
                         if kind == 'response.utterance' and turn:
                             raw = json.dumps({**event, 'coffee_turn': turn}, ensure_ascii=False)
                         await send_browser(raw)
                     last_seen = time.monotonic()
+                if platform:
+                    # websockets treats 1000/1001 as normal iteration end, so
+                    # 1001 must be read from the socket instead of an exception.
+                    code = _platform_close_code(
+                        getattr(upstream, 'close_code', 1006), platform_notice)
 
             async def watchdog():
+                nonlocal video_activation_sent, bean_confirmed_at
                 while True:
                     await asyncio.sleep(1)
                     valid()
                     await greeting.tick()
+                    if (defer_video and not video_activation_sent
+                            and not live.choosing_bean and live.selected_bean is not None):
+                        now_mono = time.monotonic()
+                        if bean_confirmed_at is None:
+                            bean_confirmed_at = now_mono
+                        waited = now_mono - bean_confirmed_at
+                        browser_playback_idle = (
+                            interruptions.active is None
+                            and (last_post_bean_output_at is None or (now_mono - last_post_bean_output_at) >= 1.2)
+                        )
+                        if ((post_bean_spoke and output_state == 'idle' and browser_playback_idle)
+                                or (not post_bean_spoke and waited >= 3.5 and output_state == 'idle' and interruptions.active is None)
+                                or post_bean_user_turn
+                                or waited >= 26.0):
+                            video_activation_sent = True
+                            milestone('coffee.video.activation_requested', now_mono, waited_s=round(waited, 2))
+                            await send_browser(json.dumps({'type': 'coffee.video.activate'}))
                     if brew is not None:
-                        await brew.tick(greeting_done=greeting.foreground_clear, camera_t=video.last_capture / 1_000_000)
+                        visual_ready = (not video.enabled
+                                        or (not platform and ready)
+                                        or (video_enable_requested and ready))
+                        await brew.tick(greeting_done=(greeting.foreground_clear and visual_ready),
+                                        camera_t=video.last_capture / 1_000_000)
                     else:
                         await clarification.tick()
                     if time.monotonic() - last_seen > 60 or time.monotonic() - started > 1800:
@@ -2994,10 +4398,43 @@ async def serve(ws, live, check):
                 task.result()
     except asyncio.CancelledError:
         code = 1001
-    except (ValueError, HTTPException):
+        live.log('omni-events.jsonl', {'type': 'coffee.connection.closed', 'at': time.time(),
+                                      'code': code, 'reason': 'cancelled'})
+    except omni_brew_workflow.WorkflowRegistryRefresh as error:
+        code = 1012
+        close_reason = 'workflow_registry_refresh'
+        live.log('omni-events.jsonl', {
+            'type': 'coffee.workflow.registry_refresh', 'at': time.time(),
+            'code': code, 'workflow_id': error.workflow_id,
+        })
+    except (ValueError, HTTPException) as error:
         code = 1008
-    except Exception:
+        live.log('omni-events.jsonl', {'type': 'coffee.connection.closed', 'at': time.time(),
+                                      'code': code, 'error_type': type(error).__name__,
+                                      'message': _safe_error_message(error)})
+    except InvalidStatus as error:
+        # A documented pre-exchange 503 may safely reuse the ticket once in
+        # _PlatformConnect. If that bounded retry also fails, ask the browser
+        # to start a new attempt, which always mints a fresh credential.
+        code = 1013 if platform and _retryable_platform_handshake(error) else 1011
+        live.log('omni-events.jsonl', {'type': 'coffee.connection.closed', 'at': time.time(),
+                                      'code': code, 'error_type': type(error).__name__,
+                                      'upstream_status': _platform_handshake_status(error),
+                                      'message': 'platform_handshake_failed' if platform
+                                      else _safe_error_message(error)})
+    except ConnectionClosed as error:
+        upstream_code = getattr(error, 'code', None)
+        code = (_platform_close_code(upstream_code, platform_notice) if platform
+                else 1013 if upstream_code == 1013 else 1011)
+        live.log('omni-events.jsonl', {'type': 'coffee.connection.closed', 'at': time.time(),
+                                      'code': code, 'error_type': type(error).__name__,
+                                      'message': ('platform_connection_closed' if platform
+                                                  else _safe_error_message(error))})
+    except Exception as error:
         code = 1011
+        live.log('omni-events.jsonl', {'type': 'coffee.connection.closed', 'at': time.time(),
+                                      'code': code, 'error_type': type(error).__name__,
+                                      'message': _safe_error_message(error)})
     finally:
         for task in tasks:
             task.cancel()
@@ -3005,4 +4442,7 @@ async def serve(ws, live, check):
         if marker is not None:
             relay.release(marker)
         with contextlib.suppress(Exception):
-            await ws.close(code=code)
+            if close_reason:
+                await ws.close(code=code, reason=close_reason)
+            else:
+                await ws.close(code=code)

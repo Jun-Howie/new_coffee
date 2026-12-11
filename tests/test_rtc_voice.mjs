@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {RTCVoice, monitorMicrophone, RTC_PROTOCOL} from '../src/coffee_helper/static/rtc-voice.js';
 
 const deferred = () => {let resolve, reject; const promise = new Promise((a, b) => {resolve = a; reject = b;}); return {promise, resolve, reject};};
@@ -7,7 +7,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const config = {enabled: true, endpoint: 'https://rtc.example.test', protocolId: RTC_PROTOCOL, provider: 'omni', transport: 'websocket'};
 const sessionConfig = {videoEnabled: false};
 
-function rig({media, loader, connecting, request, recordInput, recordOutput, origin = () => 'https://coffee.example.test', timeoutMs = 100, onLipFrame = () => {}, onCaption = () => {}, onPlayback = () => {}, onRecovery = () => {}, onVoiceStatus = () => {}, monotonic} = {}) {
+function rig({media, loader, connecting, request, recordInput, recordOutput, origin = () => 'https://coffee.example.test', timeoutMs = 100, onLipFrame = () => {}, onCaption = () => {}, onPlayback = () => {}, onReplyEvent = () => {}, onRecovery = () => {}, onVoiceStatus = () => {}, monotonic} = {}) {
   let track, stream;
   const fresh = () => {
     track = {readyState: 'live', enabled: true, stopped: 0, stop() {this.stopped++; this.readyState = 'ended';}};
@@ -16,13 +16,15 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
   };
   fresh();
   const calls = [], views = [], events = new Map();
-  let options, connectOptions, disconnected = 0, mediaCalls = 0, issued = 0;
+  let options, connectOptions, disconnected = 0, mediaCalls = 0, loadCalls = 0, issued = 0, connectCalls = 0;
   const client = {
     on(name, fn) {events.set(name, fn); return () => events.delete(name);},
     async connect(value) {
       connectOptions = value;
       await options.tokenProvider({signal: new AbortController().signal});
-      return connecting ? connecting.promise : {protocolId: RTC_PROTOCOL};
+      connectCalls++;
+      return typeof connecting === 'function' ? connecting(connectCalls)
+        : connecting ? connecting.promise : {protocolId: RTC_PROTOCOL};
     },
     async disconnect() {disconnected++;},
     setInputMuted(value) {calls.push(['inputMuted', value]);},
@@ -30,26 +32,28 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
   };
   const rtc = new RTCVoice({
     recordInput, recordOutput, origin, now: () => 100000, timeoutMs, monotonic,
-    onLipFrame, onCaption, onPlayback, onRecovery, onVoiceStatus,
+    onLipFrame, onCaption, onPlayback, onReplyEvent, onRecovery, onVoiceStatus,
     render: value => views.push(value),
     media: {getUserMedia(value) {mediaCalls++; calls.push(['media', value]); if (media?.promise) return media.promise; issued++; return Promise.resolve(issued === 1 ? stream : fresh());}},
-    loadClient: () => loader?.promise ?? Promise.resolve({createRealtimeClient(value) {options = value; return client;}}),
+    loadClient: () => {loadCalls++; return loader?.promise ?? Promise.resolve({createRealtimeClient(value) {options = value; return client;}});},
     request: async (path, opts) => {
       calls.push(['request', path, opts]);
       if (request) return request(path, opts);
-      return {client_secret: {value: 'short-lived-test', expires_at: 200}};
+      return {client_secret: {value: 'short-lived-test', expires_at: 200}, session_id: 'platform-test'};
     },
   });
   rtc.configure(config);
-  return {rtc, track, stream, client, calls, views, events, get options() {return options;}, get connectOptions() {return connectOptions;}, get disconnected() {return disconnected;}, get mediaCalls() {return mediaCalls;}};
+  return {rtc, track, stream, client, calls, views, events, get options() {return options;}, get connectOptions() {return connectOptions;}, get disconnected() {return disconnected;}, get mediaCalls() {return mediaCalls;}, get loadCalls() {return loadCalls;}, get connectCalls() {return connectCalls;}};
 }
 
 {
   const r = rig();
   const prepared = r.rtc.prepare();
   assert.equal(r.mediaCalls, 1, 'gesture starts the microphone before the Omni client');
+  assert.equal(r.loadCalls, 1, 'gesture starts loading the Omni client alongside the microphone');
   assert.equal(r.calls.find(call => call[0] === 'media')[1].audio.autoGainControl, false);
   assert.equal(await r.rtc.start('session / id', sessionConfig, prepared), true);
+  assert.equal(r.loadCalls, 1, 'start reuses the client module loaded by prepare');
   assert.equal(r.options.endpoint, config.endpoint);
   assert.equal(r.options.protocolId, RTC_PROTOCOL);
   assert.equal(r.options.transport, 'websocket');
@@ -58,6 +62,7 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
   const call = r.calls.find(entry => entry[0] === 'request');
   assert.equal(call[1], '/api/live/session%20%2F%20id/rtc/token');
   assert.equal(call[2].json, undefined);
+  assert.equal(call[2].cache, 'no-store');
   r.events.get('audioStart')();
   assert.equal(r.rtc.status, 'speaking');
   r.events.get('status')({aiStatus: '正在倾听', input: 'speaking', output: 'idle'});
@@ -82,19 +87,33 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
 }
 
 {
+  const connecting = deferred(), r = rig({connecting});
+  const started = r.rtc.start('early-playback-clear', sessionConfig);
+  await tick();
+  assert.equal(r.rtc.status, 'connecting');
+  r.events.get('audioEnd')();
+  assert.equal(r.rtc.status, 'connecting',
+    'an audioEnd emitted by pre-ready playback.clear must not claim the session is connected');
+  connecting.resolve({protocolId: RTC_PROTOCOL});
+  assert.equal(await started, true);
+  assert.equal(r.rtc.status, 'connected');
+  r.rtc.stop();
+}
+
+{
   const lips = [], captions = [], playbacks = [];
   const r = rig({onLipFrame: event => lips.push(event), onCaption: event => captions.push(event), onPlayback: event => playbacks.push(event)});
   await r.rtc.start('captions', sessionConfig);
-  r.events.get('userCaption')({text: '我选云南'});
+  r.events.get('userCaption')({text: '我选柑橘绿茶'});
   r.events.get('chat')([{id: 'u1', role: 'assistant', content: '好，先放滤杯。'}]);
   r.events.get('playbackStarted')({playbackId: 'u1', utteranceId: 'u1', positionMs: 0});
   r.events.get('playbackEnded')({playbackId: 'u1', utteranceId: 'u1', reason: 'interrupted', positionMs: 40});
   r.events.get('lipFrame')({utteranceId: 'u1', blendshapes: [1]});
-  r.rtc.callbackCaption({session: 'captions', sequence: 1, text: '我选云南孟连'});
+  r.rtc.callbackCaption({session: 'captions', sequence: 1, text: '我选水洗埃塞俄比亚柑橘绿茶'});
   r.rtc.callbackCaption({session: 'captions', sequence: 1, text: '忽略旧字幕'});
-  assert.equal(captions.find(event => event.role === 'user').text, '我选云南');
+  assert.equal(captions.find(event => event.role === 'user').text, '我选柑橘绿茶');
   assert.equal(captions.find(event => event.role === 'assistant').text, '好，先放滤杯。');
-  assert.equal(captions.at(-1).text, '我选云南孟连');
+  assert.equal(captions.at(-1).text, '我选水洗埃塞俄比亚柑橘绿茶');
   assert.equal(playbacks.at(-1).reason, 'interrupted');
   assert.equal(playbacks.at(-1).kind, 'voice');
   assert.equal(playbacks.at(-1).text, '好，先放滤杯。');
@@ -123,6 +142,73 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
 }
 
 {
+  const recoveries = [];
+  let r;
+  r = rig({onRecovery: () => recoveries.push(r.rtc.resume())});
+  assert.equal(await r.rtc.start('credential-refresh', sessionConfig), true);
+  r.events.get('closed')({code: 4401, byUser: false});
+  await tick();
+  assert.equal(recoveries.length, 1);
+  assert.equal(await recoveries[0], true);
+  assert.equal(r.calls.filter(call => call[0] === 'request').length, 2,
+    '4401 reconnect obtains a fresh one-use credential');
+  r.events.get('closed')({code: 4005, byUser: false});
+  assert.equal(r.rtc.status, 'failed', '4005 revocation is terminal');
+}
+
+{
+  // A two-workflow session deliberately reconnects when the persisted brew
+  // phase needs a different continuation graph. These refreshes have their
+  // own bounded budget and must not consume the two transport retries.
+  const refreshes = [];
+  let r;
+  r = rig({onRecovery: () => refreshes.push(r.rtc.resume())});
+  assert.equal(await r.rtc.start('workflow-refresh', sessionConfig), true);
+  for (let index = 0; index < 3; index++) {
+    r.events.get('closed')({code: 1012, reason: 'workflow_registry_refresh', byUser: false});
+    await tick();
+    assert.equal(refreshes.length, index + 1);
+    assert.equal(await refreshes[index], true);
+  }
+  assert.equal(r.rtc.workflowRefreshes, 3);
+  assert.equal(r.rtc.recoveryAttempts, 0);
+  assert.equal(r.rtc.status, 'connected');
+  r.rtc.stop();
+}
+
+{
+  // A platform 1013 may close the relay before client.connect() resolves. Each
+  // retry must mint a fresh ticket, including when the close happens inside an
+  // existing resumePending attempt; the third close is terminal.
+  const gates = [deferred(), deferred(), deferred()];
+  const retries = [];
+  let r;
+  r = rig({
+    connecting: call => gates[call - 1].promise,
+    onRecovery: () => retries.push(r.rtc.resume()),
+  });
+  const initial = r.rtc.start('early-1013', sessionConfig);
+  await tick();
+  r.events.get('closed')({code: 1013, byUser: false});
+  await tick();
+  assert.equal(r.rtc.status, 'connecting');
+  assert.equal(retries.length, 1);
+  assert.equal(r.connectCalls, 2);
+  r.events.get('closed')({code: 1013, byUser: false});
+  await tick();
+  assert.equal(retries.length, 2, 'a 1013 inside resumePending starts a new attempt');
+  assert.equal(r.connectCalls, 3);
+  r.events.get('closed')({code: 1013, byUser: false});
+  await tick();
+  assert.equal(r.rtc.status, 'failed');
+  assert.equal(retries.length, 2, 'early platform recovery remains bounded');
+  assert.equal(r.calls.filter(call => call[0] === 'request').length, 3,
+    'every attempt obtains a fresh relay ticket');
+  assert.equal(await initial, false);
+  assert.deepEqual(await Promise.all(retries), [false, false]);
+}
+
+{
   const pending = deferred(), r = rig({media: pending});
   const started = r.rtc.start('old', sessionConfig);
   r.rtc.stop();
@@ -132,9 +218,15 @@ function rig({media, loader, connecting, request, recordInput, recordOutput, ori
 }
 
 {
-  const r = rig({request: async () => ({client_secret: {value: 'bad', expires_at: 99}})});
+  const r = rig({request: async () => ({client_secret: {value: 'bad', expires_at: 99}, session_id: 'platform-expired'})});
   assert.equal(await r.rtc.start('expired', sessionConfig), false);
   assert.ok(r.track.stopped);
+  assert.equal(r.rtc.status, 'failed');
+}
+
+{
+  const r = rig({request: async () => ({client_secret: {value: 'valid', expires_at: 200}})});
+  assert.equal(await r.rtc.start('missing-platform-session', sessionConfig), false);
   assert.equal(r.rtc.status, 'failed');
 }
 
@@ -186,6 +278,19 @@ for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
 }
 
 {
+  const replies = [];
+  const r = rig({onReplyEvent: event => replies.push(event)});
+  await r.rtc.start('reply-status', sessionConfig);
+  r.events.get('omniEvent')({type:'coffee.reply.pending', text:'后端正在生成语音'});
+  r.events.get('omniEvent')({type:'coffee.reply.blocked', text:'后端语音暂不可用'});
+  r.events.get('omniEvent')({type:'response.utterance', coffee_turn:7, text:'后端双工模型回复'});
+  r.events.get('omniEvent')({type:'response.utterance', text:'非咖啡回合'});
+  assert.deepEqual(replies.map(event => event.type),
+    ['coffee.reply.pending', 'coffee.reply.blocked', 'response.utterance']);
+  r.rtc.stop();
+}
+
+{
   const recorded = [], released = [];
   const r = rig({
     recordInput: track => {recorded.push(['mic', track]); return () => released.push('mic');},
@@ -202,12 +307,55 @@ for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
 {
   const source = readFileSync(new URL('../src/coffee_helper/static/app.js', import.meta.url), 'utf8');
   const voice = readFileSync(new URL('../src/coffee_helper/static/rtc-voice.js', import.meta.url), 'utf8');
+  const page = readFileSync(new URL('../src/coffee_helper/static/index.html', import.meta.url), 'utf8');
+  const guide = JSON.parse(readFileSync(new URL('../src/coffee_helper/static/brew-guide.json', import.meta.url), 'utf8'));
+  const beans = JSON.parse(readFileSync(new URL('../src/coffee_helper/static/beans.json', import.meta.url), 'utf8'));
   assert.equal(source.includes('VoiceQA'), false);
   assert.equal(source.includes('guidePreview'), false);
   assert.equal(source.includes('/api/speech/catalog'), false);
   assert.equal(source.includes('/voice\''), false);
   assert.equal(source.includes('coffee-avatar.js'), false);
   assert.equal(source.includes('startup-audio.js'), false);
+  assert.equal(source.includes('speechSynthesis'), false);
+  assert.equal(source.includes('SpeechSynthesisUtterance'), false);
+  assert.equal(existsSync(new URL('../src/coffee_helper/static/stage-reply.js', import.meta.url)), false);
+  assert.ok(source.includes('bean.productName'));
+  assert.ok(source.includes('bean.productNameEn'));
+  assert.ok(source.includes('bean.originEn'));
+  assert.ok(source.includes('bean.processEn'));
+  assert.ok(source.includes('bean.producerLabel'));
+  assert.ok(source.includes('bean.producer'));
+  assert.ok(source.includes('bean.variety'));
+  assert.ok(source.includes('bean.altitude'));
+  assert.ok(source.includes('bean.roastLevel'));
+  assert.ok(source.includes('bean.roastLevelEn'));
+  assert.ok(source.includes('bean.description'));
+  assert.ok(source.includes("description.className='bean-card-description'"));
+  assert.equal(source.includes("title.textContent='品名｜'+bean.name"), false);
+  assert.deepEqual(beans.map(bean => bean.id), [
+    'ethiopia_bensa_washed_74158',
+    'ethiopia_bensa_natural_74158',
+    'brazil_daterra_honey_yellow_catuai',
+  ]);
+  assert.deepEqual(beans.map(bean => [bean.roastLevel, bean.roastLevelEn]), [
+    ['浅烘焙', 'Light roasted'],
+    ['浅烘焙', 'Light roasted'],
+    ['浅烘焙', 'Medium roasted'],
+  ]);
+  assert.match(page, /id="pours" type="hidden" value="3"/);
+  assert.doesNotMatch(page, /<select id="pours">/);
+  assert.deepEqual(guide.recipe, {grams:15, waterTemperatureC:90, totalWaterGrams:240,
+    bloomSeconds:20, pours:3, maxBrewSeconds:150});
+  for (const value of ['15g', '90°C', '240g', '三段注水', '20 秒', '2:30']) assert.ok(page.includes(value));
+  assert.match(page, /V60陶瓷滤杯/);
+  assert.match(page, /Mola低速滤纸/);
+  const firstPour = guide.steps.find(step => step.id === 'first_pour');
+  assert.match(firstPour.instruction, /90°C/);
+  assert.match(firstPour.instruction, /大水流快速、均匀注水/);
+  assert.match(firstPour.instruction, /累计到 50g 后停水/);
+  const nextPour = guide.steps.find(step => step.id === 'next_pour');
+  assert.match(nextPour.instruction, /第二段用大水流注入 120g，累计 170g/);
+  assert.match(nextPour.instruction, /第三段水流更大、更快，注入 70g，累计 240g 后停水/);
   assert.ok(source.includes("voice_transport:'rtc'"));
   assert.ok(source.includes('createLiveTransport()'));
   assert.ok(source.includes('new HttpTransport'));

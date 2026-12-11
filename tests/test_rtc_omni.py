@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from coffee_helper import rtc_omni
+from coffee_helper.domain import Coach, Recipe
 
 
 def test_camera_bootstrap_and_live_rate_are_bounded():
@@ -55,11 +56,37 @@ def test_video_message_validates_actual_jpeg_and_preserves_camera_boundary():
     assert view['visual_available'] is False and view['observation'] is None
 
 
+def test_workflow_diagnostics_keep_decisions_and_strip_untrusted_payloads():
+    observation = rtc_omni.sanitized_workflow_event({
+        'type': 'workflow.observation', 'seq': 7, 'workflow_id': 'coffee-live-guide',
+        'run_id': 'run', 'facts': {'dripper_seated': 'unknown', 'bad': 'maybe'},
+        'confidence': {'dripper_seated': .895, 'bad': 4},
+        'evidence': 'visual criteria ' * 200,
+        'source': {'frame_capture_us': [1_000_000, 2_000_000], 'jpeg': 'secret-image'},
+        'jpeg': 'secret-image', 'frames': ['secret-image'],
+    })
+    assert observation['facts'] == {'dripper_seated': 'unknown'}
+    assert observation['confidence'] == {'dripper_seated': .895}
+    assert observation['source'] == {'frame_capture_us': [1_000_000, 2_000_000]}
+    assert len(observation['evidence']) == 1024
+    assert 'jpeg' not in json.dumps(observation)
+
+    node = rtc_omni.sanitized_workflow_event({
+        'type': 'workflow.node', 'seq': 8, 'workflow_id': 'coffee-live-guide',
+        'run_id': 'run', 'node': 'setup', 'status': 'completed', 'time_ms': 2200,
+        'proof': {'jpeg': 'secret-image'},
+    })
+    assert node == {'type': 'workflow.node', 'seq': 8, 'workflow_id': 'coffee-live-guide',
+                    'run_id': 'run', 'node': 'setup', 'status': 'completed', 'time_ms': 2200}
+    assert rtc_omni.sanitized_workflow_event({'type': 'response.utterance'}) is None
+
+
 def test_assistant_persona_is_first_person_xiaoxiong():
     live = SimpleNamespace(choosing_bean=True, selected_bean=None, epoch=1, omni_video=False)
     config = rtc_omni.configuration(live)['session']
-    assert config['assistant_name'] == '小熊'
-    assert config['assistant_aliases'] == ['咖啡大师小熊', '咖啡师']
+    assert config['assistant_name'] == ''
+    assert config['assistant_aliases'] == []
+    assert '小熊' in config['custom_words']
     prompt = config['system_prompt']
     assert '你是小熊（咖啡大师小熊）' in prompt
     assert '咖啡大师小熊' in prompt
@@ -70,27 +97,27 @@ def test_assistant_persona_is_first_person_xiaoxiong():
     assert '你自己在屏幕上演示该手冲动作' in description
     assert '我这就给你演示一下' in description
     assert '麦麦' not in description and '奶油团子' not in description
-    assert rtc_omni.addressed_main_clause('咖啡大师小熊，我想喝云南这支。').startswith('我想喝云南')
-    assert rtc_omni.addressed_main_clause('麦麦，我想喝云南这支。').startswith('我想喝云南')
+    assert rtc_omni.addressed_main_clause('咖啡大师小熊，我想喝杏子红茶这支。').startswith('我想喝杏子红茶')
+    assert rtc_omni.addressed_main_clause('麦麦，我想喝杏子红茶这支。').startswith('我想喝杏子红茶')
 
 
 @pytest.mark.parametrize('text', [
-    '我想选择这个云南的梦莲卡蒂姆，买买。',
-    '我想选择这个云南的孟连卡蒂姆，麦麦。',
-    '咖啡大师小熊，我想选择这个云南的孟连卡蒂姆。',
-    '我选择云南孟连卡蒂姆。',
+    '我想选择这个杏子红茶，买买。',
+    '我想选择这个杏子红茶，麦麦。',
+    '咖啡大师小熊，我想选择这个杏子红茶。',
+    '我选择杏子红茶。',
 ])
 def test_noisy_explicit_order_retains_two_catalog_anchors(text):
     command = rtc_omni.selection_command(text)
-    assert rtc_omni.bean_dialogue.interpret(command)[0] == 'yunnan_catimor'
+    assert rtc_omni.bean_dialogue.interpret(command)[0] == 'ethiopia_bensa_natural_74158'
 
 
 @pytest.mark.parametrize('text', [
-    '我不想选择这个云南的梦莲卡蒂姆，买买。',
-    '他说我想选择这个云南的梦莲卡蒂姆，买买。',
-    '我想选择这个云南的梦莲卡蒂姆会不会苦？',
-    '我想选择云南和哥伦比亚。',
-    '如果我想选择云南的梦莲卡蒂姆呢？',
+    '我不想选择这个杏子红茶，买买。',
+    '他说我想选择这个杏子红茶，买买。',
+    '我想选择这个杏子红茶会不会苦？',
+    '我想选择杏子红茶和平衡坚果。',
+    '如果我想选择杏子红茶呢？',
 ])
 def test_noisy_name_does_not_override_question_negation_or_quote(text):
     assert rtc_omni.bean_dialogue.interpret(rtc_omni.selection_command(text))[0] is None
@@ -124,7 +151,11 @@ def test_audio_is_paired_bounded_and_cannot_change_configuration():
                   {'playback_reference': ''}, {'endpoint': 'ws://elsewhere'}):
         with pytest.raises(ValueError):
             rtc_omni.client_message(json.dumps({**row, **delta}))
+    assert rtc_omni.client_message(json.dumps({
+        'type': 'session.update', 'session': {'video_enabled': True},
+    })) == {'type': 'session.update', 'session': {'video_enabled': True}}
     for message in ({'type': 'session.update', 'session': {}},
+                    {'type': 'session.update', 'session': {'video_enabled': True, 'tools': []}},
                     {'type': 'tool.result', 'result': {}},
                     {'type': 'workflow.start', 'workflow_id': 'coffee-guide'}):
         with pytest.raises(ValueError):
@@ -132,7 +163,8 @@ def test_audio_is_paired_bounded_and_cannot_change_configuration():
 
 
 def test_state_is_explicitly_without_visual_evidence():
-    live = SimpleNamespace(choosing_bean=False, selected_bean={'id': 'yunnan'}, epoch=3,
+    live = SimpleNamespace(choosing_bean=False,
+                           selected_bean={'id': 'ethiopia_bensa_washed_74158'}, epoch=3,
                            coach=SimpleNamespace(phase=SimpleNamespace(value='grounds'), pending_actions=set()),
                            rtc_observation=SimpleNamespace(read=lambda live: {'workflow': {'pours': 0, 'next_action': {'key': 'check_view', 'instruction': '请开镜头'}}}))
     result = rtc_omni.state(live)
@@ -150,14 +182,14 @@ def test_committed_selection_is_idempotent_and_only_explicit():
         return True
     live = SimpleNamespace(active=True, choosing_bean=True, bean_proposal=None, epoch=1,
                            choose_bean=choose, log_voice_session=lambda *a, **k: None)
-    event = {'item_id': 'a', 'record': {'current': {'text': '麦麦，我想喝云南这支。', 'rejected': False}}}
+    event = {'item_id': 'a', 'record': {'current': {'text': '麦麦，我想喝杏子红茶这支。', 'rejected': False}}}
     async def run():
         await rtc_omni.committed(live, event)
         await rtc_omni.committed(live, event)
-        await rtc_omni.committed(live, {'item_id': 'b', 'record': {'current': {'text': '不要云南', 'rejected': False}}})
-        await rtc_omni.committed(live, {'item_id': 'c', 'record': {'current': {'text': '我选云南', 'rejected': True}}})
+        await rtc_omni.committed(live, {'item_id': 'b', 'record': {'current': {'text': '不要杏子红茶', 'rejected': False}}})
+        await rtc_omni.committed(live, {'item_id': 'c', 'record': {'current': {'text': '我选杏子红茶', 'rejected': True}}})
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 def test_committed_user_report_uses_existing_coach_with_empty_visual_evidence():
@@ -226,16 +258,16 @@ def test_initial_selection_and_other_response_are_not_blocked():
     live = gate_live()
     live.choosing_bean = True
     gate = rtc_omni.GuidanceGate()
-    gate.note_input(live, gate_event('input_audio_transcription.committed', '麦麦，我想喝云南这支。'))
+    gate.note_input(live, gate_event('input_audio_transcription.committed', '麦麦，我想喝杏子红茶这支。'))
     assert gate.allow(live, gate_event('response.utterance'))
 
 
 @pytest.mark.parametrize('text', [
-    '我喝这个云南的豆子可以吗？',
-    '麦麦，我喝这个云南的豆子可以吗？',
-    '我想喝这支云南咖啡豆，可以吗？',
-    '小熊，我选云南行吗？',
-    '我就要云南好吗？',
+    '我喝这个杏子红茶的豆子可以吗？',
+    '麦麦，我喝这个杏子红茶的豆子可以吗？',
+    '我想喝这支杏子红茶咖啡豆，可以吗？',
+    '小熊，我选杏子红茶行吗？',
+    '我就要杏子红茶好吗？',
 ])
 def test_polite_explicit_order_commits_and_retries_are_idempotent(text):
     chosen = []
@@ -250,18 +282,18 @@ def test_polite_explicit_order_commits_and_retries_are_idempotent(text):
         await rtc_omni.committed(live, event)
         await rtc_omni.committed(live, event)
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
     assert next(kw['transcript'] for args, kw in logs if args[0] == 'omni_user_commit') == text
 
 
 @pytest.mark.parametrize('text', [
-    '云南怎么样？',
-    '这支云南可以吗？',
-    '我不喝云南',
-    '我喝云南会不会苦？',
-    '我喝云南还是哥伦比亚可以吗？',
-    '他说我喝云南可以吗？',
-    '“我喝云南可以吗？”',
+    '杏子红茶怎么样？',
+    '这支杏子红茶可以吗？',
+    '我不喝杏子红茶',
+    '我喝杏子红茶会不会苦？',
+    '我喝杏子红茶还是平衡坚果可以吗？',
+    '他说我喝杏子红茶可以吗？',
+    '“我喝杏子红茶可以吗？”',
 ])
 def test_polite_order_does_not_select_preferences_negatives_or_multiple_beans(text):
     chosen = []
@@ -291,18 +323,18 @@ async def say_to_selection(live, text, item):
         'item_id': item, 'record': {'current': {'text': text, 'rejected': False}}})
 
 
-def play_offer(live, *, complete=True, text='还没提交豆款呢，确认一下，就选云南孟连卡蒂姆，对吧？'):
+def play_offer(live, *, complete=True, text='还没提交豆款呢，确认一下，就选杏子红茶，对吧？'):
     rtc_omni.note_bean_output(live, {'type': 'response.utterance', 'text': text,
         'utterance_id': 'offer', 'response_id': 'proposal'})
     if complete:
         rtc_omni.note_bean_output(live, {'type': 'playback.completed', 'utterance_id': 'offer'})
 
 
-@pytest.mark.parametrize('text', ['嗯，我选择云南。', '好的，我就选择云南。', '那我选择云南。', '麦麦，嗯，我选择云南。'])
+@pytest.mark.parametrize('text', ['嗯，我选择杏子红茶。', '好的，我就选择杏子红茶。', '那我选择杏子红茶。', '麦麦，嗯，我选择杏子红茶。'])
 def test_colloquial_explicit_selection_commits(text):
     live, chosen = selection_live()
     asyncio.run(say_to_selection(live, text, 'explicit'))
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('reply', ['对。', '是的。', '好。', '好的', '就这支', '可以'])
@@ -314,25 +346,25 @@ def test_short_confirmation_consumes_completed_offer_once(reply):
         await say_to_selection(live, reply, 'yes')
         await say_to_selection(live, reply, 'yes')
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('condition', ['missing', 'incomplete', 'interrupted', 'topic', 'negative', 'old_epoch', 'multiple'])
 def test_unheard_old_or_ambiguous_offer_cannot_authorize_short_confirmation(condition):
     live, chosen = selection_live()
-    live.bean_proposal = 'yunnan_catimor'
+    live.bean_proposal = 'ethiopia_bensa_natural_74158'
     async def run():
         await say_to_selection(live, '那我选好了吗？', 'question')
         if condition != 'missing':
-            text = ('选云南还是哥伦比亚，确认吗？' if condition == 'multiple'
-                    else '就选云南孟连卡蒂姆，对吧？')
+            text = ('选杏子红茶还是平衡坚果，确认吗？' if condition == 'multiple'
+                    else '就选杏子红茶，对吧？')
             play_offer(live, complete=condition not in ('incomplete', 'interrupted'), text=text)
         if condition == 'interrupted':
             rtc_omni.note_bean_output(live, {'type': 'playback.clear', 'response_ids': ['proposal']})
         if condition == 'topic':
             await say_to_selection(live, '今天天气怎样？', 'weather')
         if condition == 'negative':
-            await say_to_selection(live, '我不喝云南。', 'no')
+            await say_to_selection(live, '我不喝杏子红茶。', 'no')
         if condition == 'old_epoch':
             live.epoch += 1
         await say_to_selection(live, '对。', 'yes')
@@ -343,21 +375,21 @@ def test_unheard_old_or_ambiguous_offer_cannot_authorize_short_confirmation(cond
 
 def test_selection_status_question_keeps_candidate_but_requires_completed_new_offer():
     live, chosen = selection_live()
-    live.bean_proposal = 'yunnan_catimor'
+    live.bean_proposal = 'ethiopia_bensa_natural_74158'
     async def run():
         await say_to_selection(live, '那我选好了吗？', 'status')
-        assert live.bean_proposal == 'yunnan_catimor'
+        assert live.bean_proposal == 'ethiopia_bensa_natural_74158'
         play_offer(live)
         await say_to_selection(live, '对。', 'confirmed')
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 def test_negative_assistant_question_cannot_authorize_yes():
     live, chosen = selection_live()
     async def run():
-        await say_to_selection(live, '云南怎么样？', 'question')
-        play_offer(live, text='不要选云南孟连卡蒂姆，好吗？')
+        await say_to_selection(live, '杏子红茶怎么样？', 'question')
+        play_offer(live, text='不要选杏子红茶，好吗？')
         await say_to_selection(live, '对。', 'agree')
     asyncio.run(run())
     assert not chosen
@@ -367,7 +399,7 @@ def test_old_response_identity_cannot_create_fresh_offer():
     live, chosen = selection_live()
     live._omni_latest_input_key = (1, 1, 9)
     rtc_omni.note_bean_output(live, {
-        'type': 'response.utterance', 'text': '就选云南孟连卡蒂姆，对吧？',
+        'type': 'response.utterance', 'text': '就选杏子红茶，对吧？',
         'utterance_id': 'old', 'response_id': 'old-response',
         'epoch': 1, 'configuration_revision': 1, 'input_revision': 8})
     rtc_omni.note_bean_output(live, {'type': 'playback.completed', 'utterance_id': 'old'})
@@ -376,15 +408,15 @@ def test_old_response_identity_cannot_create_fresh_offer():
 
 
 @pytest.mark.parametrize('text', [
-    '我确认了解云南豆的风味，你喝过吗？',
-    '确认一下云南孟连卡蒂姆的味道，你喝过吗？',
-    '云南孟连卡蒂姆有花香，确认对吗？',
-    '就选云南孟连卡蒂姆，味道会酸吗？',
+    '我确认了解杏子红茶豆的风味，你喝过吗？',
+    '确认一下杏子红茶的味道，你喝过吗？',
+    '杏子红茶有花香，确认对吗？',
+    '就选杏子红茶，味道会酸吗？',
 ])
 def test_bean_mention_and_unrelated_question_do_not_authorize_yes(text):
     live, chosen = selection_live()
     async def run():
-        await say_to_selection(live, '云南怎么样？', 'question')
+        await say_to_selection(live, '杏子红茶怎么样？', 'question')
         play_offer(live, text=text)
         await say_to_selection(live, '对。', 'agree')
     asyncio.run(run())
@@ -392,16 +424,16 @@ def test_bean_mention_and_unrelated_question_do_not_authorize_yes(text):
 
 
 @pytest.mark.parametrize('text', [
-    '我想选择这个云南的梦莲卡蒂姆的豆子，可以吗？',
-    '麦麦，我想选择这个云南的梦莲卡蒂姆的豆子，可以吗？',
-    '嗯，我想选择这个云南的孟连卡蒂姆的豆子，行吗？',
-    '我想喝这款云南的梦莲卡蒂姆的咖啡豆好吗？',
-    '我就要云南孟连卡蒂姆的豆子。',
+    '我想选择这个杏子红茶的豆子，可以吗？',
+    '麦麦，我想选择这个杏子红茶的豆子，可以吗？',
+    '嗯，我想选择这个杏子红茶的豆子，行吗？',
+    '我想喝这款杏子红茶的咖啡豆好吗？',
+    '我就要杏子红茶的豆子。',
 ])
 def test_combined_order_skeleton_keeps_regional_name_recovery(text):
     live, chosen = selection_live()
     asyncio.run(say_to_selection(live, text, 'combination'))
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('condition', ['complete', 'candidate_missing', 'question_missing',
@@ -409,9 +441,9 @@ def test_combined_order_skeleton_keeps_regional_name_recovery(text):
 def test_split_confirmation_requires_both_units_from_same_response(condition):
     live, chosen = selection_live()
     async def run():
-        await say_to_selection(live, '云南的风味怎么样？', 'q')
+        await say_to_selection(live, '杏子红茶的风味怎么样？', 'q')
         first = {'type': 'response.utterance', 'utterance_id': 'named',
-                 'response_id': 'same', 'text': '这款云南孟连卡蒂姆有白兰花风味。'}
+                 'response_id': 'same', 'text': '这款杏子红茶有白兰花风味。'}
         second = {'type': 'response.utterance', 'utterance_id': 'ask',
                   'response_id': 'same', 'text': '确认选这款吗？'}
         if condition == 'different_response':
@@ -419,7 +451,7 @@ def test_split_confirmation_requires_both_units_from_same_response(condition):
         if condition == 'different_identity':
             second.update(epoch=1, configuration_revision=1, input_revision=3)
         if condition == 'multiple':
-            first['text'] += '哥伦比亚也有果香。'
+            first['text'] += '平衡坚果也有果香。'
         rtc_omni.note_bean_output(live, first)
         rtc_omni.note_bean_output(live, second)
         if condition != 'candidate_missing':
@@ -429,19 +461,19 @@ def test_split_confirmation_requires_both_units_from_same_response(condition):
         if condition == 'interrupted':
             rtc_omni.note_bean_output(live, {'type': 'playback.clear', 'response_ids': ['same']})
         if condition in ('topic', 'negative'):
-            await say_to_selection(live, '今天天气如何？' if condition == 'topic' else '我不选云南。', 'divert')
+            await say_to_selection(live, '今天天气如何？' if condition == 'topic' else '我不选杏子红茶。', 'divert')
         await say_to_selection(live, '确认。', 'yes')
         await say_to_selection(live, '确认。', 'yes')
     asyncio.run(run())
-    assert chosen == (['yunnan_catimor'] if condition == 'complete' else [])
+    assert chosen == (['ethiopia_bensa_natural_74158'] if condition == 'complete' else [])
 
 
 @pytest.mark.parametrize('text,blocked', [
-    ('好的，已经帮你选定云南孟连卡蒂姆。', True),
-    ('我已经提交这款云南豆了。', True),
-    ('还没提交豆款呢，确认一下，就选云南孟连卡蒂姆，对吧？', False),
-    ('我没有选定这支云南豆。', False),
-    ('云南孟连卡蒂姆有白兰花风味。', False),
+    ('好的，已经帮你选定杏子红茶。', True),
+    ('我已经提交这款杏子红茶豆了。', True),
+    ('还没提交豆款呢，确认一下，就选杏子红茶，对吧？', False),
+    ('我没有选定这支杏子红茶豆。', False),
+    ('杏子红茶有白兰花风味。', False),
 ])
 def test_selection_claim_is_blocked_before_backend_commit(text, blocked):
     live = gate_live()
@@ -455,7 +487,7 @@ def test_selection_claim_is_blocked_before_backend_commit(text, blocked):
 def test_wrong_response_playback_receipt_cannot_authorize_confirmation():
     live, chosen = selection_live()
     async def run():
-        await say_to_selection(live, '云南怎么样？', 'question')
+        await say_to_selection(live, '杏子红茶怎么样？', 'question')
         play_offer(live, complete=False)
         rtc_omni.note_bean_output(live, {'type': 'playback.completed',
             'utterance_id': 'offer', 'response_id': 'another-response'})
@@ -464,7 +496,7 @@ def test_wrong_response_playback_receipt_cannot_authorize_confirmation():
     assert not chosen
 
 
-@pytest.mark.parametrize('text', ['我选云南？', '嗯，我选择云南？', '我想喝云南?', '我选择这个云南的梦莲卡蒂姆的豆子？'])
+@pytest.mark.parametrize('text', ['我选杏子红茶？', '嗯，我选择杏子红茶？', '我想喝杏子红茶?', '我选择这个杏子红茶的豆子？'])
 def test_plain_question_mark_does_not_become_order(text):
     live, chosen = selection_live()
     asyncio.run(say_to_selection(live, text, 'question'))
@@ -472,13 +504,13 @@ def test_plain_question_mark_does_not_become_order(text):
 
 
 @pytest.mark.parametrize('text,blocked', [
-    ('好嘞，云南孟连卡蒂姆，这就给你安排上。', True),
-    ('好嘞，云南孟连卡蒂姆，确认了。', True),
-    ('云南这款豆，这就给你安排上。', True),
-    ('好嘞，云南孟连卡蒂姆，这就给你安排上，可以吗？', False),
-    ('云南孟连卡蒂姆，确认了吗？', False),
-    ('云南孟连卡蒂姆，还没给你安排上。', False),
-    ('云南孟连卡蒂姆，没有确认了。', False),
+    ('好嘞，杏子红茶，这就给你安排上。', True),
+    ('好嘞，杏子红茶，确认了。', True),
+    ('杏子红茶这款豆，这就给你安排上。', True),
+    ('好嘞，杏子红茶，这就给你安排上，可以吗？', False),
+    ('杏子红茶，确认了吗？', False),
+    ('杏子红茶，还没给你安排上。', False),
+    ('杏子红茶，没有确认了。', False),
     ('你的座位，这就给你安排上。', False),
     ('刚才的时间，确认了。', False),
 ])
@@ -491,18 +523,18 @@ def test_named_arrangement_claims_require_selection_commit(text, blocked):
 
 
 @pytest.mark.parametrize('text', [
-    '我想喝云南这只豆子。',
-    '麦麦，我想喝云南这只豆子。',
-    '我想选择这只云南的梦莲卡蒂姆的豆子，可以吗？',
-    '我想喝一只云南的豆子。',
-    '我想喝这个云南这款咖啡豆。',
-    '我想选择云南这支豆子，可以吗？',
-    '我想选择云南这只豆子，可以吗？',
+    '我想喝杏子红茶这只豆子。',
+    '麦麦，我想喝杏子红茶这只豆子。',
+    '我想选择这只杏子红茶的豆子，可以吗？',
+    '我想喝一只杏子红茶的豆子。',
+    '我想喝这个杏子红茶这款咖啡豆。',
+    '我想选择杏子红茶这支豆子，可以吗？',
+    '我想选择杏子红茶这只豆子，可以吗？',
 ])
 def test_catalog_classifier_normalization_combines_with_existing_orders(text):
     live, chosen = selection_live()
     asyncio.run(say_to_selection(live, text, 'classifier'))
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('answer', ['确确认。', '确认。', '确确定。', '确定。'])
@@ -514,14 +546,14 @@ def test_single_utterance_named_candidate_and_classifier_question_accept_short_y
             'type': 'input_audio_transcription.committed',
             'item_id': 'question', 'turn_id': 'question-turn',
             'source_identity': source,
-            'record': {'current': {'text': '云南的风味怎么样？', 'rejected': False,
+            'record': {'current': {'text': '杏子红茶的风味怎么样？', 'rejected': False,
                                    'start_sample': 32000, 'end_sample': 64000}},
         })
         assert live._omni_latest_input_key == (1, 1, 15)
         rtc_omni.note_bean_output(live, {
             'type': 'response.utterance', **source,
             'response_id': 'confirmation-response', 'utterance_id': 'confirmation-unit',
-            'text': '云南孟连卡蒂姆，厌氧水洗的，风味有白兰花、山胡椒、枫糖、木姜子和绿茶。确认选这只吗？',
+            'text': '杏子红茶，厌氧水洗的，风味有白兰花、山胡椒、枫糖、木姜子和绿茶。确认选这只吗？',
         })
         rtc_omni.note_bean_output(live, {
             'type': 'playback.completed', **source,
@@ -539,17 +571,17 @@ def test_single_utterance_named_candidate_and_classifier_question_accept_short_y
         await rtc_omni.committed(live, confirmation)
         await rtc_omni.committed(live, confirmation)
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('text', [
-    '我不喝云南这只豆子。',
-    '我想喝云南这只豆子？',
-    '这只云南的豆子可以吗？',
-    '我想喝一只云南和哥伦比亚的豆子。',
-    '如果我想喝云南这只豆子可以吗？',
-    '他说我想喝云南这只豆子。',
-    '确确认云南和哥伦比亚。',
+    '我不喝杏子红茶这只豆子。',
+    '我想喝杏子红茶这只豆子？',
+    '这只杏子红茶的豆子可以吗？',
+    '我想喝一只杏子红茶和平衡坚果的豆子。',
+    '如果我想喝杏子红茶这只豆子可以吗？',
+    '他说我想喝杏子红茶这只豆子。',
+    '确确认杏子红茶和平衡坚果。',
 ])
 def test_classifier_and_repeated_syllables_do_not_weaken_authorization(text):
     live, chosen = selection_live()
@@ -558,11 +590,11 @@ def test_classifier_and_repeated_syllables_do_not_weaken_authorization(text):
 
 
 @pytest.mark.parametrize('text,blocked', [
-    ('云南孟连卡蒂姆，已经确认啦。', True),
-    ('云南孟连卡蒂姆，已经确认好了。', True),
-    ('云南孟连卡蒂姆，已经确认了吗？', False),
-    ('云南孟连卡蒂姆，还没有确认好。', False),
-    ('云南孟连卡蒂姆，已经确认了它的产地。', False),
+    ('杏子红茶，已经确认啦。', True),
+    ('杏子红茶，已经确认好了。', True),
+    ('杏子红茶，已经确认了吗？', False),
+    ('杏子红茶，还没有确认好。', False),
+    ('杏子红茶，已经确认了它的产地。', False),
     ('会议时间已经确认啦。', False),
 ])
 def test_named_confirmation_variants_block_only_premature_selection_claims(text, blocked):
@@ -574,19 +606,19 @@ def test_named_confirmation_variants_block_only_premature_selection_claims(text,
 
 @pytest.mark.parametrize('prefix', ['对的，', '对，', '是的，', '嗯，', '好的，', '那，', '行，', '可以，', '麦麦，对的，'])
 @pytest.mark.parametrize('verb', ['选择', '选', '想选择', '想喝'])
-@pytest.mark.parametrize('bean_phrase', ['这个云南的豆子', '云南这个豆子', '这支云南的梦莲卡蒂姆的豆子'])
+@pytest.mark.parametrize('bean_phrase', ['这个杏子红茶的豆子', '杏子红茶这个豆子', '这支杏子红茶的豆子'])
 def test_affirmative_marker_order_combinations(prefix, verb, bean_phrase):
     live, chosen = selection_live()
     original = prefix + '我' + verb + bean_phrase + '。'
     asyncio.run(say_to_selection(live, original, 'combination'))
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('text', [
-    '对的，我想选择云南这个豆子。',
-    '我想喝云南这只豆子。',
-    '我想选择这个云南的梦莲卡蒂姆的豆子，可以吗？',
-    '嗯，我选择云南。',
+    '对的，我想选择杏子红茶这个豆子。',
+    '我想喝杏子红茶这只豆子。',
+    '我想选择这个杏子红茶的豆子，可以吗？',
+    '嗯，我选择杏子红茶。',
 ])
 def test_four_actual_order_regressions_preserve_original_transcript(text):
     accepted = []
@@ -597,23 +629,23 @@ def test_four_actual_order_regressions_preserve_original_transcript(text):
     live = SimpleNamespace(active=True, choosing_bean=True, bean_proposal=None, epoch=1,
                            choose_bean=choose, log_voice_session=lambda event, **kw: captured.append((event, kw)))
     asyncio.run(say_to_selection(live, text, 'real-order'))
-    assert accepted == ['yunnan_catimor']
+    assert accepted == ['ethiopia_bensa_natural_74158']
     assert next(fields['transcript'] for event, fields in captured if event == 'omni_user_commit') == text
 
 
 @pytest.mark.parametrize('text', [
-    '对的，我不想选择云南这个豆子。',
-    '是的，如果我选择云南这个豆子，可以吗？',
-    '好的，他说我想选择云南这个豆子。',
-    '行，我想选择云南这个豆子？',
-    '可以，我想喝云南这个豆子会不会苦？',
-    '对的，我想选择云南和哥伦比亚。',
+    '对的，我不想选择杏子红茶这个豆子。',
+    '是的，如果我选择杏子红茶这个豆子，可以吗？',
+    '好的，他说我想选择杏子红茶这个豆子。',
+    '行，我想选择杏子红茶这个豆子？',
+    '可以，我想喝杏子红茶这个豆子会不会苦？',
+    '对的，我想选择杏子红茶和平衡坚果。',
     '对的',
     '可以',
 ])
 def test_affirmative_prefix_without_complete_order_needs_no_commit(text):
     live, chosen = selection_live()
-    live.bean_proposal = 'yunnan_catimor'
+    live.bean_proposal = 'ethiopia_bensa_natural_74158'
     asyncio.run(say_to_selection(live, text, 'ambiguous'))
     assert not chosen
 
@@ -666,12 +698,12 @@ def test_greeting_cancel_follows_owned_result_after_early_input(before_result):
         await greeting.maybe_start()
         if before_result:
             await greeting.observe({'type': 'input_audio_transcription.committed',
-                                    'record': {'current': {'text': '麦麦，我想选云南。', 'rejected': False}}})
+                                    'record': {'current': {'text': '麦麦，我想选杏子红茶。', 'rejected': False}}})
         await greeting.observe({'type': 'workflow.result', 'request_id': greeting.request_id,
                                 'result': {'run_id': 'owned'}})
         if not before_result:
             await greeting.observe({'type': 'input_audio_transcription.committed',
-                                    'record': {'current': {'text': '麦麦，我想选云南。', 'rejected': False}}})
+                                    'record': {'current': {'text': '麦麦，我想选杏子红茶。', 'rejected': False}}})
         await greeting.retire()
     asyncio.run(run())
     assert [event['type'] for event in sent] == ['workflow.start', 'workflow.cancel']
@@ -705,12 +737,12 @@ def test_page_selection_before_start_skips_greeting_and_during_start_retires_own
     live = greeting_live()
     async def run():
         greeting = rtc_omni.Greeting(live, send)
-        live.selected_bean = {'id': 'yunnan'}
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
         await greeting.maybe_start()
         assert not sent
         live.selected_bean = None
         await greeting.maybe_start()
-        live.selected_bean = {'id': 'yunnan'}
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
         await greeting.observe({'type': 'workflow.result', 'request_id': greeting.request_id,
                                 'result': {'run_id': 'owned'}})
     asyncio.run(run())
@@ -795,23 +827,23 @@ def test_greeting_cannot_complete_from_camera_observations():
     '我想{time}喝{bean}。',
     '{time}，我选择{bean}。',
 ])
-@pytest.mark.parametrize('bean', ['云南的豆子', '云南豆子', '这个云南的豆子'])
+@pytest.mark.parametrize('bean', ['杏子红茶的豆子', '杏子红茶豆子', '这个杏子红茶的豆子'])
 def test_temporal_qualifier_stays_inside_complete_unique_order(qualifier, skeleton, bean):
     live, chosen = selection_live()
     text = skeleton.format(time=qualifier, bean=bean)
     asyncio.run(say_to_selection(live, text, 'qualified-order'))
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('text', [
-    '我今天不想喝云南的豆子。',
-    '我今天想喝云南的豆子？',
-    '如果我今天想喝云南的豆子可以吗？',
-    '我今天想喝云南还是哥伦比亚的豆子。',
-    '我今天想喝云南的豆子会不会苦？',
-    '今天云南的豆子怎么样？',
-    '他说我今天想喝云南的豆子。',
-    '我想喝明天的云南豆子。',
+    '我今天不想喝杏子红茶的豆子。',
+    '我今天想喝杏子红茶的豆子？',
+    '如果我今天想喝杏子红茶的豆子可以吗？',
+    '我今天想喝杏子红茶还是平衡坚果的豆子。',
+    '我今天想喝杏子红茶的豆子会不会苦？',
+    '今天杏子红茶的豆子怎么样？',
+    '他说我今天想喝杏子红茶的豆子。',
+    '我想喝明天的杏子红茶豆子。',
 ])
 def test_temporal_order_keeps_negative_comparison_and_question_boundaries(text):
     live, chosen = selection_live()
@@ -823,21 +855,21 @@ def test_temporal_order_keeps_negative_comparison_and_question_boundaries(text):
 def test_confirmation_can_accept_only_completed_candidate(heard):
     live, chosen = selection_live()
     async def run():
-        await say_to_selection(live, '云南风味如何？', 'ask')
+        await say_to_selection(live, '杏子红茶风味如何？', 'ask')
         play_offer(live, complete=heard)
         await say_to_selection(live, '确认可以。', 'yes')
         await say_to_selection(live, '确认可以。', 'yes')
     asyncio.run(run())
-    assert chosen == (['yunnan_catimor'] if heard else [])
+    assert chosen == (['ethiopia_bensa_natural_74158'] if heard else [])
 
 
 @pytest.mark.parametrize('text,blocked', [
-    ('好嘞，云南孟连卡蒂姆，先把分享壶和滤杯摆好。', True),
-    ('云南孟连卡蒂姆，接下来把分享壶和滤杯摆好。', True),
-    ('云南孟连卡蒂姆，选好后先把分享壶和滤杯摆好。', False),
-    ('一般建议云南孟连卡蒂姆用分享壶和滤杯，先摆好。', False),
-    ('云南孟连卡蒂姆，先不要把分享壶和滤杯摆好。', False),
-    ('云南孟连卡蒂姆，需要先把分享壶和滤杯摆好吗？', False),
+    ('好嘞，杏子红茶，先把分享壶和滤杯摆好。', True),
+    ('杏子红茶，接下来把分享壶和滤杯摆好。', True),
+    ('杏子红茶，选好后先把分享壶和滤杯摆好。', False),
+    ('一般建议杏子红茶用分享壶和滤杯，先摆好。', False),
+    ('杏子红茶，先不要把分享壶和滤杯摆好。', False),
+    ('杏子红茶，需要先把分享壶和滤杯摆好吗？', False),
 ])
 def test_named_immediate_brew_setup_needs_committed_bean(text, blocked):
     live = gate_live()
@@ -1088,11 +1120,11 @@ async def accepted_semantic_input(live, text, revision=12):
 def native_selection_tool(text, revision=12, **args):
     return {'type': 'response.tool.call', 'call_id': 'native-call', 'name': 'choose_coffee_bean',
         'epoch': 1, 'configuration_revision': 2, 'input_revision': revision,
-        'arguments': {'bean_id': 'yunnan_catimor', 'transcript': text, 'evidence': text, **args}}
+        'arguments': {'bean_id': 'ethiopia_bensa_natural_74158', 'transcript': text, 'evidence': text, **args}}
 
 
 def test_native_semantic_fallback_commits_unseen_order_once_with_flat_identity():
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
@@ -1101,14 +1133,14 @@ def test_native_semantic_fallback_commits_unseen_order_once_with_flat_identity()
         first, second = await asyncio.gather(rtc_omni.choose_from_tool(live, event), rtc_omni.choose_from_tool(live, event))
         assert first['accepted'] and second == first
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('text', [
-    '给我介绍云南产的那款，好不好？', '不要给我冲杯云南产的那款。',
-    '如果给我冲杯云南产的那款，好不好？', '他说给我冲杯云南产的那款。',
-    '“给我冲杯云南产的那款，好不好？”', '给我冲杯云南或者哥伦比亚的。',
-    '我选云南？', '给我冲杯云南产的会不会苦？', '确认可以。', '就这支。',
+    '给我介绍杏子红茶产的那款，好不好？', '不要给我冲杯杏子红茶产的那款。',
+    '如果给我冲杯杏子红茶产的那款，好不好？', '他说给我冲杯杏子红茶产的那款。',
+    '“给我冲杯杏子红茶产的那款，好不好？”', '给我冲杯杏子红茶或者平衡坚果的。',
+    '我选杏子红茶？', '给我冲杯杏子红茶产的会不会苦？', '确认可以。', '就这支。',
 ])
 def test_semantic_tool_cannot_turn_questions_or_unbound_yes_into_orders(text):
     live, chosen = semantic_live()
@@ -1120,9 +1152,9 @@ def test_semantic_tool_cannot_turn_questions_or_unbound_yes_into_orders(text):
     assert not chosen
 
 
-@pytest.mark.parametrize('variant', ['old_input', 'wrong_epoch', 'no_identity', 'fake_transcript', 'wrong_bean', 'fake_evidence', 'extra_turn'])
+@pytest.mark.parametrize('variant', ['old_input', 'wrong_epoch', 'no_identity', 'wrong_bean', 'fake_evidence', 'extra_turn'])
 def test_semantic_tool_requires_native_current_identity_and_real_evidence(variant):
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
@@ -1130,9 +1162,8 @@ def test_semantic_tool_requires_native_current_identity_and_real_evidence(varian
         if variant == 'old_input': event['input_revision'] = 11
         if variant == 'wrong_epoch': event['epoch'] = 2
         if variant == 'no_identity': del event['configuration_revision']
-        if variant == 'fake_transcript': event['arguments']['transcript'] = '我想喝云南'
-        if variant == 'wrong_bean': event['arguments']['bean_id'] = 'colombia_caturra'
-        if variant == 'fake_evidence': event['arguments']['evidence'] = '我选择云南'
+        if variant == 'wrong_bean': event['arguments']['bean_id'] = 'brazil_daterra_honey_yellow_catuai'
+        if variant == 'fake_evidence': event['arguments']['evidence'] = '我选择杏子红茶'
         if variant == 'extra_turn': event['arguments']['turn_id'] = 'fake'
         result = await rtc_omni.choose_from_tool(live, event)
         assert not result['accepted']
@@ -1140,8 +1171,57 @@ def test_semantic_tool_requires_native_current_identity_and_real_evidence(varian
     assert not chosen
 
 
+def test_semantic_tool_uses_committed_asr_instead_of_rejecting_model_paraphrase():
+    text = '给我冲杯杏子红茶产的那款，好不好？'
+    live, chosen = semantic_live()
+
+    async def run():
+        await accepted_semantic_input(live, text)
+        event = native_selection_tool(text)
+        event['arguments']['transcript'] = '我想喝杏子红茶那款'
+        result = await rtc_omni.choose_from_tool(live, event)
+        assert result['accepted'] and result['reason'] == 'committed'
+
+    asyncio.run(run())
+    assert chosen == ['ethiopia_bensa_natural_74158']
+
+
+def test_near_identical_asr_commits_are_deduplicated_before_state_progress(monkeypatch):
+    from coffee_helper.domain import Coach, Phase
+
+    monkeypatch.setattr(rtc_omni.rtc_relay, 'audit_voice_utterance', lambda *_args: None)
+    coach = Coach()
+    coach.phase = Phase.DISCARD
+    published, logs = [], []
+
+    async def publish():
+        published.append(True)
+
+    live = SimpleNamespace(
+        active=True, choosing_bean=False, epoch=1, coach=coach,
+        resume_needs_confirmation=False, publish=publish,
+        log_voice_session=lambda event, **fields: logs.append((event, fields)),
+    )
+
+    async def run():
+        await rtc_omni.committed(live, {
+            'item_id': 'discard-a',
+            'record': {'current': {'text': '好，我已经倒掉润纸水了，然后呢？', 'rejected': False}},
+        })
+        await rtc_omni.committed(live, {
+            'item_id': 'discard-b',
+            'record': {'current': {'text': '好，我已经倒了润纸水了，然后呢？', 'rejected': False}},
+        })
+
+    asyncio.run(run())
+    assert live._omni_user_sequence == 1
+    assert len(published) == 1
+    assert any(event == 'omni_user_duplicate' and row['reason'] == 'duplicate_asr_commit'
+               for event, row in logs)
+
+
 def test_semantic_tool_old_response_after_new_committed_input_is_rejected():
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
@@ -1163,7 +1243,7 @@ def test_semantic_tool_declared_only_while_choosing():
 
 @pytest.mark.parametrize('change', ['new_input', 'closed', 'epoch'])
 def test_semantic_tool_waiting_for_selection_lock_cannot_commit_after_change(change):
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1191,34 +1271,34 @@ def test_semantic_tool_waiting_for_selection_lock_cannot_commit_after_change(cha
 
 
 def test_semantic_tool_different_bean_replay_does_not_replace_commit():
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
         accepted = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
         assert accepted['accepted']
-        conflict = await rtc_omni.choose_from_tool(live, native_selection_tool(text, bean_id='colombia_caturra'))
+        conflict = await rtc_omni.choose_from_tool(live, native_selection_tool(text, bean_id='brazil_daterra_honey_yellow_catuai'))
         assert not conflict['accepted'] and conflict['reason'] == 'conflicting_replay'
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 def test_semantic_tool_accepts_only_verbatim_punctuation_normalization():
-    text = '麻烦给我冲一杯云南产的那款，好不好？'
+    text = '麻烦给我冲一杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
         event = native_selection_tool(text)
-        event['arguments']['transcript'] = '麻烦给我冲一杯云南产的那款,好不好'
+        event['arguments']['transcript'] = '麻烦给我冲一杯杏子红茶产的那款,好不好'
         event['arguments']['evidence'] = event['arguments']['transcript']
         result = await rtc_omni.choose_from_tool(live, event)
         assert result['accepted']
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 def test_semantic_fallback_cannot_reuse_native_tuple_from_previous_socket():
-    text = '麻烦给我冲一杯云南产的那款，好不好？'
+    text = '麻烦给我冲一杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     previous, current = object(), object()
     async def run():
@@ -1232,24 +1312,24 @@ def test_semantic_fallback_cannot_reuse_native_tuple_from_previous_socket():
         result = await rtc_omni.choose_from_tool(live, native_selection_tool(text), connection=previous)
         assert result['accepted']
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('text', [
-    '请朗读给我冲杯云南这句话',
-    '把给我冲杯云南这几个字写下来',
-    '举例：给我冲杯云南',
-    '昨天我想喝云南，今天想聊聊天',
-    '我以前想喝云南的豆子',
-    '复述：麻烦给我冲一杯云南产的那款，好不好？',
-    '他昨天说给我冲一杯云南',
+    '请朗读给我冲杯杏子红茶这句话',
+    '把给我冲杯杏子红茶这几个字写下来',
+    '举例：给我冲杯杏子红茶',
+    '昨天我想喝杏子红茶，今天想聊聊天',
+    '我以前想喝杏子红茶的豆子',
+    '复述：麻烦给我冲一杯杏子红茶产的那款，好不好？',
+    '他昨天说给我冲一杯杏子红茶',
 ])
 def test_semantic_tool_full_transcript_rejects_meta_and_historical_orders(text):
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
         event = native_selection_tool(text)
-        event['arguments']['evidence'] = '给我冲杯云南' if '给我冲杯云南' in text else text
+        event['arguments']['evidence'] = '给我冲杯杏子红茶' if '给我冲杯杏子红茶' in text else text
         result = await rtc_omni.choose_from_tool(live, event)
         assert not result['accepted']
     asyncio.run(run())
@@ -1258,14 +1338,14 @@ def test_semantic_tool_full_transcript_rejects_meta_and_historical_orders(text):
 
 @pytest.mark.parametrize('prefix', ['麻烦', '能麻烦你', '请', '今天', '嗯，麻烦', '麦麦，请'])
 def test_semantic_order_allows_bounded_polite_main_utterance_prefix(prefix):
-    text = prefix + '给我冲一杯云南产的那款，好不好？'
+    text = prefix + '给我冲一杯杏子红茶产的那款，好不好？'
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
         result = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
         assert result['accepted']
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 class _ScriptedSocket:
@@ -1298,15 +1378,17 @@ class _ScriptedConnect:
         return False
 
 
-@pytest.mark.parametrize('last', ['session.ready', 'error'])
-def test_warm_prefix_sends_the_camera_configuration_and_bootstrap_jpeg(monkeypatch, last):
+@pytest.mark.parametrize(('last', 'expected'), [('response.audio.delta', True), ('error', False)])
+def test_warm_prefix_sends_the_real_stage_configuration_and_warms_greeting(monkeypatch, last, expected):
     import io
     from PIL import Image
     validate_jpeg = rtc_omni.validate_jpeg
     socket = _ScriptedSocket([
         json.dumps({'type': 'session.created', 'epoch': 1}),
         json.dumps({'type': 'session.updated'}),
-        json.dumps({'type': last, 'epoch': 1, 'message': 'warmup'}),
+        json.dumps({'type': 'session.ready', 'epoch': 1}),
+        json.dumps({'type': last, 'epoch': 1, 'message': 'warmup',
+                    'response_id': 'workflow-warmup', 'audio': 'AA=='}),
     ])
     seen = {}
 
@@ -1316,16 +1398,19 @@ def test_warm_prefix_sends_the_camera_configuration_and_bootstrap_jpeg(monkeypat
         return _ScriptedConnect(socket)
 
     monkeypatch.setattr(rtc_omni, 'connect', connect)
-    assert asyncio.run(rtc_omni.warm_prefix('ws://omni.test/v1/realtime')) is True
-    live = SimpleNamespace(omni_video=True, choosing_bean=True, epoch=1)
+    assert asyncio.run(rtc_omni.warm_prefix('ws://omni.test/v1/realtime')) is expected
+    live = SimpleNamespace(omni_video=True, omni_stage=True, choosing_bean=True,
+                           selected_bean=None, epoch=1, coach=Coach(Recipe()))
     assert seen['endpoint'] == 'ws://omni.test/v1/realtime'
     assert seen['kwargs'] == {
-        'proxy': None, 'compression': None, 'max_size': 2 * 1024 * 1024,
+        'proxy': None, 'compression': None, 'max_size': 3 * 1024 * 1024,
         'additional_headers': rtc_omni.omni_headers() or None,
         'open_timeout': 5, 'close_timeout': 2,
     }
     assert socket.sent[0] == rtc_omni.configuration(live)
     assert socket.sent[0]['session']['video_enabled'] is True
+    assert len(socket.sent[0]['session']['workflows']) == 2
+    assert 'coffee-paper-clarify' not in {item['id'] for item in socket.sent[0]['session']['workflows']}
     assert [tool['function']['name'] for tool in socket.sent[0]['session']['tools']] == [
         'coffee_state', 'choose_coffee_bean', 'restart_brew', 'confirm_brew_step', 'demonstrate_brew_step']
     frame = socket.sent[1]
@@ -1335,7 +1420,55 @@ def test_warm_prefix_sends_the_camera_configuration_and_bootstrap_jpeg(monkeypat
     with Image.open(io.BytesIO(image)) as picture:
         assert picture.format == 'JPEG' and picture.size == (64, 36)
     assert rtc_omni.client_message(json.dumps(frame)) == frame
+    warm_audio = socket.sent[2]
+    assert warm_audio['type'] == 'input_audio_buffer.append' and warm_audio['start_sample'] == 0
+    assert base64.b64decode(warm_audio['audio']) == bytes(640)
+    assert warm_audio['playback_reference'] == warm_audio['audio']
+    assert socket.sent[3] == {'type': 'workflow.start', 'workflow_id': 'coffee-greeting',
+                              'request_id': 'coffee-stage-warmup'}
     assert socket.closed is True
+
+
+def test_platform_warm_prefix_uses_json_without_legacy_media(monkeypatch):
+    socket = _ScriptedSocket([
+        json.dumps({'type': 'session.created', 'epoch': 0,
+                    'capabilities': {'wmp2': True, 'output_media': ['json']}}),
+        json.dumps({'type': 'session.updated', 'epoch': 1, 'ready': False}),
+        json.dumps({'type': 'session.ready', 'epoch': 1, 'media_protocol': 'wmp2'}),
+        *[json.dumps({'type': 'clock.sync.ack', 'client_send_wall_ms': 1234567 + index,
+                      'server_recv_wall_ms': 1234568 + index,
+                      'server_send_wall_ms': 1234569 + index}) for index in range(5)],
+        json.dumps({'type': 'response.audio.delta', 'epoch': 2,
+                    'response_id': 'workflow-warmup', 'audio': 'AA=='}),
+    ])
+    ticket = object()
+
+    async def fetch_client_secret():
+        return ticket
+
+    monkeypatch.setattr(rtc_omni.omni_platform, 'fetch_client_secret', fetch_client_secret)
+    monkeypatch.setattr(rtc_omni.time, 'time', lambda: 1234.567)
+    monkeypatch.setattr(
+        rtc_omni, '_platform_connect',
+        lambda value: _ScriptedConnect(socket) if value is ticket else None,
+    )
+
+    assert asyncio.run(rtc_omni.warm_prefix()) is True
+    assert socket.sent[0] == rtc_omni.wmp2_session_init(video_enabled=False)
+    assert socket.sent[1]['type'] == 'session.update'
+    assert socket.sent[1]['session']['video_enabled'] is False
+    assert socket.sent[1]['session']['output_media'] == 'json'
+    bootstraps = [event for event in socket.sent
+                  if event['type'] == 'input_video_frame.append']
+    assert bootstraps == []
+    assert socket.sent[2:7] == [
+        {'type': 'clock.sync', 'client_send_wall_ms': 1234567 + index}
+        for index in range(5)
+    ]
+    assert socket.sent[-1] == {
+        'type': 'workflow.start', 'workflow_id': 'coffee-greeting',
+        'request_id': 'coffee-stage-warmup',
+    }
 
 
 def test_warm_prefix_returns_false_on_connection_failure_and_timeout(monkeypatch):
@@ -1343,7 +1476,8 @@ def test_warm_prefix_returns_false_on_connection_failure_and_timeout(monkeypatch
         raise ConnectionError('refused')
 
     monkeypatch.setattr(rtc_omni, 'connect', refuse)
-    assert asyncio.run(rtc_omni.warm_prefix(timeout=0.2)) is False
+    endpoint = 'ws://omni.test/v1/realtime'
+    assert asyncio.run(rtc_omni.warm_prefix(endpoint, timeout=0.2)) is False
 
     class Hang:
         async def __aenter__(self):
@@ -1354,10 +1488,10 @@ def test_warm_prefix_returns_false_on_connection_failure_and_timeout(monkeypatch
             return False
 
     monkeypatch.setattr(rtc_omni, 'connect', lambda *args, **kwargs: Hang())
-    assert asyncio.run(rtc_omni.warm_prefix(timeout=0.05)) is False
+    assert asyncio.run(rtc_omni.warm_prefix(endpoint, timeout=0.05)) is False
 
     async def cancelled():
-        task = asyncio.create_task(rtc_omni.warm_prefix())
+        task = asyncio.create_task(rtc_omni.warm_prefix(endpoint))
         await asyncio.sleep(0)
         task.cancel()
         return await task
@@ -1367,14 +1501,14 @@ def test_warm_prefix_returns_false_on_connection_failure_and_timeout(monkeypatch
 
 @pytest.mark.parametrize('ending', ['', '。', '！', '，好不好？'])
 def test_semantic_directive_terminal_punctuation_preserves_request(ending):
-    text = '麻烦给我冲一杯云南产的那款' + ending
+    text = '麻烦给我冲一杯杏子红茶产的那款' + ending
     live, chosen = semantic_live()
     async def run():
         await accepted_semantic_input(live, text)
         result = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
         assert result['accepted']
     asyncio.run(run())
-    assert chosen == ['yunnan_catimor']
+    assert chosen == ['ethiopia_bensa_natural_74158']
 
 
 @pytest.mark.parametrize('value,age,accepted', [
@@ -1396,3 +1530,79 @@ def test_native_stage_uses_explicit_prep_report_when_visual_proof_is_unavailable
     assert live.omni_preparation_override == ('rinse' if accepted else None)
     if accepted:
         assert coach.observed_steps['paper'] == 'user_confirmed'
+
+
+def test_barge_in_after_heard_bean_name_arms_offer_for_short_confirmation():
+    live, chosen = selection_live()
+    conn = object()
+
+    async def run():
+        src = {'epoch': 1, 'configuration_revision': 1, 'input_revision': 3}
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed',
+            'item_id': 'ask', 'turn_id': 'ask-turn',
+            'source_identity': src,
+            'record': {'current': {'text': '我不想听，快一点帮我选一个吧。', 'rejected': False}},
+        }, connection=conn)
+        rtc_omni.note_bean_output(live, {
+            'type': 'response.utterance', 'utterance_id': 'rec-0', 'response_id': 'rec-resp',
+            'source_identity': src,
+            'text': '那我帮你推荐一款，想要清爽明亮口感的话，试试柑橘绿茶怎么样？',
+        }, conn)
+        # Early barge-in before bean name is spoken must NOT arm the offer.
+        rtc_omni.note_bean_output(live, {
+            'type': 'playback.ack', 'utterance_id': 'rec-0', 'played_samples': 12000,
+        }, conn)
+        rtc_omni.note_bean_output(live, {
+            'type': 'playback.clear', 'response_ids': ['rec-resp'], 'reason': 'direct_media_interrupt',
+        }, conn)
+        assert live._omni_bean_offer is None
+
+        # Replay recommendation and barge in AFTER bean name has played (~5.6s = 135000 samples).
+        rtc_omni.note_bean_output(live, {
+            'type': 'response.utterance', 'utterance_id': 'rec-1', 'response_id': 'rec-resp-2',
+            'source_identity': src,
+            'text': '那我帮你推荐一款，想要清爽明亮口感的话，试试柑橘绿茶怎么样？',
+        }, conn)
+        rtc_omni.note_bean_output(live, {
+            'type': 'playback.ack', 'utterance_id': 'rec-1', 'played_samples': 135000,
+        }, conn)
+        rtc_omni.note_bean_output(live, {
+            'type': 'playback.clear', 'response_ids': ['rec-resp-2'], 'reason': 'direct_media_interrupt',
+        }, conn)
+        assert live._omni_bean_offer is not None
+        assert live._omni_bean_offer['bean_id'] == 'ethiopia_bensa_washed_74158'
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed',
+            'item_id': 'yes-barge', 'turn_id': 'yes-barge-turn',
+            'source_identity': {'epoch': 1, 'configuration_revision': 1, 'input_revision': 4},
+            'record': {'current': {'text': '好，就这个。', 'rejected': False}},
+        }, connection=conn)
+
+    asyncio.run(run())
+    assert chosen == ['ethiopia_bensa_washed_74158']
+
+
+def test_workflow_discard_rinse_guidance_is_not_blocked_by_guidance_gate():
+    from coffee_helper.domain import Coach, Phase
+
+    coach = Coach()
+    coach.phase = Phase.DISCARD
+    live = SimpleNamespace(
+        coach=coach, choosing_bean=False, omni_stage=True, epoch=1,
+        selected_bean={'id': 'ethiopia_bensa_washed_74158', 'name': '柑橘绿茶'},
+        _omni_latest_input={},
+    )
+    gate = rtc_omni.GuidanceGate()
+    wf_ev = {
+        'type': 'response.utterance', 'epoch': 1,
+        'response_id': 'workflow-discard-1', 'utterance_id': 'workflow-discard-1-0',
+        'text': '润纸水倒掉了，把滤杯重新架回分享壶上就好。',
+    }
+    assert gate.allow(live, wf_ev) is True
+    assert 'workflow-discard-1' not in gate.blocked
+    assert gate.recovery_required is False
+    # Even non-workflow conversational phrasing with return-dripper imperative is allowed,
+    # whereas an unverified full completion claim stays blocked.
+    assert rtc_omni.unverified_skip(live, '润纸水倒掉了，把滤杯重新架回分享壶上就好。') is False
+    assert rtc_omni.unverified_skip(live, '润纸水倒好了，滤杯也放回去了。') is True

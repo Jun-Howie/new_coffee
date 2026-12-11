@@ -11,10 +11,18 @@ from pathlib import Path
 import math
 import time
 
-from .domain import SAY
+from .domain import Recipe, SAY
 
 WORKFLOW_ID = 'coffee-live-guide'
 GENERIC_WAIT = 'Pending required input; review on new conversation or task evidence.'
+
+
+class WorkflowRegistryRefresh(RuntimeError):
+    """The next phase needs a different one-workflow registry."""
+
+    def __init__(self, workflow_id):
+        super().__init__('workflow_registry_refresh')
+        self.workflow_id = workflow_id
 PREPARATION_NODES = {
     # dripper re-enters the full setup graph. workflow_definitions() does not
     # register a second copy of WORKFLOW_ID for that entry.
@@ -30,20 +38,90 @@ PREPARATION_STEPS = {
 _WORKFLOW = json.loads((Path(__file__).parent / 'static' / 'workflow.json').read_text(encoding='utf-8'))
 
 
-def workflow_definition(rounds=3, bloom_seconds=30):
-    """Load the resident graph and adapt the optional third pour and recipe timer."""
-    if type(rounds) is not int or rounds not in (2, 3):
+def _amount(value):
+    value = float(value)
+    return str(int(value)) if value.is_integer() else ('%.2f' % value).rstrip('0').rstrip('.')
+
+
+def _duration(seconds):
+    value = float(seconds)
+    if value.is_integer() and value >= 60:
+        minutes, remainder = divmod(int(value), 60)
+        return f'{minutes}分{remainder}秒' if remainder else f'{minutes}分钟'
+    return f'{_amount(value)}秒'
+
+
+def _recipe(rounds, bloom_seconds, recipe):
+    """Resolve the authoritative Recipe while preserving the old two-argument API."""
+    if recipe is not None:
+        if rounds is not None or bloom_seconds is not None:
+            raise ValueError('Pass either recipe or legacy rounds/bloom_seconds, not both')
+        if not isinstance(recipe, Recipe):
+            raise TypeError('recipe must be a Recipe')
+    else:
+        if rounds is not None and (type(rounds) is not int or rounds not in (2, 3)):
+            raise ValueError('Coffee workflow supports two or three pours')
+        if bloom_seconds is not None and (isinstance(bloom_seconds, bool)
+                or not isinstance(bloom_seconds, (int, float))
+                or not math.isfinite(bloom_seconds) or not 0 < bloom_seconds <= 120):
+            raise ValueError('Invalid bloom duration')
+        options = {}
+        if rounds is not None:
+            options['pours'] = rounds
+        if bloom_seconds is not None:
+            options['bloom_seconds'] = bloom_seconds
+        recipe = Recipe(**options)
+    if type(recipe.pours) is not int or recipe.pours not in (2, 3):
         raise ValueError('Coffee workflow supports two or three pours')
-    if isinstance(bloom_seconds, bool) or not isinstance(bloom_seconds, (int, float)) or not math.isfinite(bloom_seconds) or not 0 < bloom_seconds <= 120:
+    if (isinstance(recipe.bloom_seconds, bool)
+            or not isinstance(recipe.bloom_seconds, (int, float))
+            or not math.isfinite(recipe.bloom_seconds) or not 0 < recipe.bloom_seconds <= 120):
         raise ValueError('Invalid bloom duration')
+    return recipe
+
+
+def workflow_definition(rounds=None, bloom_seconds=None, *, recipe=None):
+    """Render the resident graph from Recipe; old rounds/bloom calls still work."""
+    recipe = _recipe(rounds, bloom_seconds, recipe)
+    rounds = recipe.pours
     graph = deepcopy(_WORKFLOW)
     nodes, bindings = graph['flow']['nodes'], graph['bindings']
+    pours = tuple(recipe.pour_water_grams)
+    targets = tuple(sum(pours[:index + 1]) for index in range(rounds))
+    dose = _amount(recipe.dose_grams)
+    temperature = _amount(recipe.water_temperature_c)
+    flow = recipe.water_flow.strip()
+    grind = recipe.grind.strip()
+    nodes['setup']['task_messages'][0]['content'] = (
+        f'准备{temperature}℃热水，整个冲煮控制在{_duration(recipe.total_duration_seconds)}内；'
+        '先把分享壶放稳，再把滤杯稳稳架在壶口。')
+    nodes['grounds']['task_messages'][0]['content'] = (
+        f'倒入称好的{dose}克咖啡粉（{grind}），轻晃滤杯整理平整。')
+    first_target = _amount(targets[0])
+    nodes['start_pour_1']['task_messages'][0]['content'] = (
+        f'开始第一段注水，用{flow}快速注水，让水快速接触并均匀润湿粉床，'
+        f'电子秤累计到{first_target}克时停水。')
+    nodes['pour_1']['task_messages'][0]['content'] = (
+        f'保持{flow}快速均匀注水，电子秤累计到{first_target}克时停水。')
     timer = bindings['bloom']['complete']['elapsed']
-    message = nodes['bloom']['task_messages'][0]
-    message['content'] = message['content'].replace(f"{timer['seconds']:g}秒", f'{bloom_seconds:g}秒')
-    timer['seconds'] = bloom_seconds
+    nodes['bloom']['task_messages'][0]['content'] = (
+        f'先放下水壶，闷蒸{_amount(recipe.bloom_seconds)}秒，到点继续。计时从观察到停水开始。')
+    timer['seconds'] = recipe.bloom_seconds
+    second_amount, second_target = _amount(pours[1]), _amount(targets[1])
+    nodes['start_pour_2']['task_messages'][0]['content'] = (
+        f'开始第二段注水，用{flow}均匀注入{second_amount}克水，'
+        f'电子秤累计到{second_target}克时停水。')
+    nodes['pour_2']['task_messages'][0]['content'] = (
+        f'保持{flow}均匀注水，电子秤累计到{second_target}克时停水。')
+    if rounds == 3:
+        third_amount, third_target = _amount(pours[2]), _amount(targets[2])
+        nodes['start_pour_3']['task_messages'][0]['content'] = (
+            '第二段停水后直接开始第三段注水，用比第二段更大、更快的水流'
+            f'注入{third_amount}克水，以减少苦涩。')
+        nodes['pour_3']['task_messages'][0]['content'] = (
+            f'继续用更大、更快的水流注水，电子秤累计到{third_target}克时停水。')
     if rounds == 2:
-        for name in ('low_3', 'start_pour_3', 'pour_3'):
+        for name in ('start_pour_3', 'pour_3'):
             del nodes[name], bindings[name]
         nodes['pour_2']['functions'][0]['transition_to'] = 'finish'
         bindings['finish']['ready'] = {'done': 'pour_2'}
@@ -67,45 +145,72 @@ def next_visual_action(coach):
     elif phase == 'next_pour':
         node = f'start_pour_{coach.pour_count + 1}'
     elif phase == 'intermediate_wait':
-        node = f'low_{coach.pour_count + 1}'
+        node = f'start_pour_{coach.pour_count + 1}'
     elif phase == 'drawdown':
         node = 'finish'
-    entry = _WORKFLOW['flow']['nodes'].get(node)
+    entry = workflow_definition(recipe=coach.recipe)['flow']['nodes'].get(node)
     if not entry:
         return None
     instruction = entry['task_messages'][0]['content']
-    if node == 'bloom':
-        default = _WORKFLOW['bindings']['bloom']['complete']['elapsed']['seconds']
-        instruction = instruction.replace(f'{default:g}秒', f'{coach.recipe.bloom_seconds:g}秒')
     if node == 'discard' and coach.disposal_confirmed:
         instruction = '把滤杯放回分享壶口。'
     return {'key': node, 'instruction': instruction}
 
 
-def workflow_definitions(rounds=3, bloom_seconds=30):
+def _referenced_observations(value, found):
+    if isinstance(value, dict):
+        seen = value.get('seen')
+        if isinstance(seen, str):
+            found.add(seen)
+        for child in value.values():
+            _referenced_observations(child, found)
+    elif isinstance(value, list):
+        for child in value:
+            _referenced_observations(child, found)
+
+
+def _prune_observations(definition):
+    """Keep only observations referenced by this definition's bindings/finish_when."""
+    used = set()
+    _referenced_observations(definition.get('bindings'), used)
+    _referenced_observations(definition.get('finish_when'), used)
+    observations = definition.get('observations') or {}
+    definition['observations'] = {name: value for name, value in observations.items() if name in used}
+
+
+def _trim_expression(expression, completed, *, uncompleted=()):
+    key, value = next(iter(expression.items()))
+    if key == 'done':
+        if value in completed:
+            return True
+        if value in uncompleted:
+            return False
+        return deepcopy(expression)
+    if key in ('all', 'any'):
+        children = [_trim_expression(child, completed, uncompleted=uncompleted) for child in value]
+        if key == 'any' and True in children:
+            return True
+        if key == 'all' and False in children:
+            return False
+        children = [child for child in children if child is not (True if key == 'all' else False)]
+        if not children:
+            return key == 'all'
+        return children[0] if len(children) == 1 else {key: children}
+    if key == 'not':
+        child = _trim_expression(value, completed, uncompleted=uncompleted)
+        if child is True:
+            raise ValueError('A continuation cannot require an uncompleted prior step')
+        if child is False:
+            return True
+        return {'not': child}
+    return deepcopy(expression)
+
+
+def workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
     """Register resumable preparation entry points without invented evidence."""
-    full = workflow_definition(rounds, bloom_seconds)
+    full = workflow_definition(rounds, bloom_seconds, recipe=recipe)
     definitions = [full]
     order = list(full['flow']['nodes'])
-
-    def trim(expression, removed):
-        key, value = next(iter(expression.items()))
-        if key == 'done' and value in removed:
-            return True
-        if key in ('all', 'any'):
-            children = [trim(child, removed) for child in value]
-            if key == 'any' and True in children:
-                return True
-            children = [child for child in children if child is not True]
-            if not children:
-                return True
-            return children[0] if len(children) == 1 else {key: children}
-        if key == 'not':
-            child = trim(value, removed)
-            if child is True:
-                raise ValueError('A continuation cannot require an uncompleted prior step')
-            return {'not': child}
-        return deepcopy(expression)
 
     for initial in order:
         if initial in ('setup', 'bloom'):
@@ -114,9 +219,9 @@ def workflow_definitions(rounds=3, bloom_seconds=30):
         removed = set(order[:order.index(initial)])
         definition['id'] = WORKFLOW_ID + '-' + initial
         definition['flow']['initial_node'] = initial
-        # After a spoken first stop, the server waits out the original timer
-        # before starting the second-pour graph. Its first prompt is due then.
-        definition['flow']['nodes'][initial]['respond_immediately'] = initial == 'start_pour_2'
+        # A resumed pour-start graph must issue its target immediately. The first
+        # start still waits for the preparation graph to reach the grounds node.
+        definition['flow']['nodes'][initial]['respond_immediately'] = initial.startswith('start_pour_')
         if initial.startswith('pour_'):
             # The start was already confirmed. Observe the stop even if the
             # first frame on this connection already shows the kettle away.
@@ -127,20 +232,208 @@ def workflow_definitions(rounds=3, bloom_seconds=30):
             for field in ('ready', 'enter', 'complete', 'fail'):
                 if field not in binding:
                     continue
-                expression = trim(binding[field], removed)
+                expression = _trim_expression(binding[field], removed)
                 if expression is True:
                     del binding[field]
                 else:
                     binding[field] = expression
-        definition['finish_when'] = trim(definition['finish_when'], removed)
+        definition['finish_when'] = _trim_expression(definition['finish_when'], removed)
+        _prune_observations(definition)
+        definitions.append(definition)
+    return definitions
+
+
+SINGLE_NODE_MIN_CONFIDENCE = {
+    'dripper_seated': 0.76,
+    'paper_seated': 0.74,
+    'rinsing': 0.50,
+    'paper_wet': 0.50,
+    'rinse_discarded': 0.56,
+    'grounds_present': 0.80,
+    'coffee_visible': 0.58,
+    'vessel_open': 0.58,
+}
+
+SINGLE_NODE_OBSERVATION_HINTS = {
+    'paper_seated': {
+        'yes': (
+            'A white, cream, or tan conical paper filter is seated inside the dripper, '
+            'lining its inner cone walls or showing a paper rim/edge inside or above the dripper.'
+        ),
+        'no': (
+            'An empty clear, translucent, or ceramic dripper showing bare spiral ribs, '
+            'glossy inner walls, or the open bottom hole without an opaque conical paper liner.'
+        ),
+    },
+    'rinsing': {
+        'yes': (
+            'A water stream or kettle spout is actively pouring onto the EMPTY paper filter '
+            'with no grounds, or clear rinse water is visibly dripping into the server below.'
+        ),
+    },
+    'paper_wet': {
+        'yes': (
+            'The empty paper filter looks visibly darkened, wet, or clinging smoothly to the '
+            'dripper wall with NO coffee grounds, or clear rinse water is visible in the server.'
+        ),
+    },
+    'rinse_discarded': {
+        'question': (
+            'Has the rinse water been discarded, or is the user actively lifting/tilting '
+            'the server to empty rinse water?'
+        ),
+        'yes': (
+            'Rinse water is poured OUT of the tilted receiving server, OR the user is '
+            'actively lifting and tilting the open glass server (with the dripper removed) '
+            'to dump rinse water.'
+        ),
+        'no': (
+            'Standing rinse water is still clearly visible pooling at the bottom of the server, '
+            'or water is actively being poured from a kettle into the dripper.'
+        ),
+        'unknown': (
+            'The receiving server is obscured or stationary so it is unclear from this clip '
+            'alone whether rinse water was already emptied.'
+        ),
+    },
+    'vessel_open': {
+        'yes': (
+            'The coffee dripper has been lifted off the receiving server so the jug opening '
+            'is now uncovered and open.'
+        ),
+        'no': (
+            'The coffee dripper or paper filter is still sitting on top of the receiving server.'
+        ),
+    },
+}
+
+
+SINGLE_NODE_TITLES = {
+    'setup': '把滤杯稳稳架在分享壶上',
+    'paper': '放入滤纸',
+    'rinse': '润湿滤纸',
+    'discard': '倒掉润纸水',
+    'grounds': '加入咖啡粉',
+    'start_pour_1': '开始第一段注水',
+    'pour_1': '第一段注水',
+    'start_pour_2': '开始第二段注水',
+    'pour_2': '第二段注水',
+    'start_pour_3': '开始第三段注水',
+    'pour_3': '第三段注水',
+    'finish': '等待滴滤完成出杯',
+}
+
+
+def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
+    """Build calibrated single-node visual workflows bound 1:1 to the local state machine."""
+    full = workflow_definition(rounds, bloom_seconds, recipe=recipe)
+    order = list(full['flow']['nodes'])
+    definitions = []
+    for index, name in enumerate(order):
+        if name == 'bloom':
+            continue
+        definition = deepcopy(full)
+        completed = set(order[:index])
+        uncompleted = set(order[index + 1:])
+        definition['id'] = WORKFLOW_ID if name == 'setup' else f'{WORKFLOW_ID}-{name}'
+        definition['title'] = SINGLE_NODE_TITLES.get(name, definition.get('title', '冲煮步骤'))
+        definition['flow']['initial_node'] = name
+        node = deepcopy(full['flow']['nodes'][name])
+        node.pop('functions', None)
+        definition['flow']['nodes'] = {name: node}
+        definition['finish_when'] = {'done': name}
+        binding = deepcopy(full['bindings'][name])
+        binding.pop('ready', None)
+        if name.startswith('pour_'):
+            binding.pop('enter', None)
+        for field in ('enter', 'complete', 'fail'):
+            if field not in binding:
+                continue
+            expression = _trim_expression(binding[field], completed, uncompleted=uncompleted)
+            if expression is True:
+                del binding[field]
+            else:
+                binding[field] = expression
+        if name == 'rinse':
+            # Historical replay showed paper_wet contrast on white paper is often
+            # unreadable; once rinsing/wetness enters running, lifting the kettle
+            # (not seen rinsing) or visible paper_wet completes rinse cleanly.
+            # Also bind grounds_present (100% historical recall) so if rinse and
+            # off-camera discard were missed, adding grounds never stalls the cup.
+            binding['enter'] = {'any': [{'seen': 'rinsing'}, {'seen': 'paper_wet'}, {'seen': 'grounds_present'}]}
+            binding['complete'] = {'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}, {'seen': 'grounds_present'}]}
+        elif name == 'discard':
+            # Track both direct pouring-out AND the standard 2-phase off-ROI/off-camera
+            # discard sequence (lift dripper/server off -> place server & dripper back),
+            # plus forward grounds catch-up.
+            binding['enter'] = {'any': [
+                {'seen': 'rinse_discarded'},
+                {'seen': 'vessel_open'},
+                {'seen': 'grounds_present'},
+            ]}
+            binding['complete'] = {'any': [
+                {'seen': 'rinse_discarded'},
+                {'all': [{'seen': 'dripper_seated'}, {'not': {'seen': 'vessel_open'}}]},
+                {'seen': 'grounds_present'},
+            ]}
+        elif name.startswith('pour_'):
+            # Require 2 consecutive seconds of pouring=no to avoid single-frame
+            # hand/kettle occlusion cutting a pour short into bloom.
+            definition['confirm_ms'] = 2000
+        elif name == 'finish':
+            # Avoid dual-all deadlock when overhead angle hides either liquid or rim;
+            # pair relaxed any-binding with 2-second confirmation debounce.
+            binding['enter'] = {'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}]}
+            binding['complete'] = {'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}]}
+            definition['confirm_ms'] = 2000
+        definition['bindings'] = {name: binding}
+        _prune_observations(definition)
+        for obs_name, obs_spec in (definition.get('observations') or {}).items():
+            if obs_name in SINGLE_NODE_MIN_CONFIDENCE:
+                obs_spec['min_confidence'] = SINGLE_NODE_MIN_CONFIDENCE[obs_name]
+            hints = SINGLE_NODE_OBSERVATION_HINTS.get(obs_name)
+            if hints:
+                obs_spec.update(hints)
+        if name == 'discard':
+            obs = definition.get('observations') or {}
+            if 'vessel_open' in obs:
+                obs['vessel_open'].update({
+                    'question': (
+                        'Has the dripper been lifted off the receiving server, or has the server '
+                        'been lifted off its table spot to discard rinse water?'
+                    ),
+                    'yes': (
+                        'The V60 dripper has been lifted off the glass server (leaving the bare '
+                        'server opening uncovered or the dripper resting aside on the table), OR '
+                        'the glass server itself has been lifted away from its resting spot on '
+                        'the table to dump water.'
+                    ),
+                    'no': (
+                        'The glass server is sitting on its table spot with the coffee dripper '
+                        'resting on top of its opening.'
+                    ),
+                    'unknown': 'Too blurry or occluded to tell whether the dripper is on the server.',
+                    'min_confidence': 0.58,
+                })
+            if 'dripper_seated' in obs:
+                obs['dripper_seated'].update({
+                    'no': (
+                        'The server opening is bare with the dripper lifted off or placed aside '
+                        'on the table, OR the server itself has been lifted away from its resting '
+                        'spot on the table.'
+                    ),
+                    'min_confidence': 0.72,
+                })
         definitions.append(definition)
     return definitions
 
 
 class BrewWorkflow:
     """One native visual run, scoped to one selected cup and one connection."""
-    def __init__(self, live, send, *, clock=time.monotonic):
+    def __init__(self, live, send, *, clock=time.monotonic, strict_registry=False, single_node=False):
         self.live, self.send, self.clock = live, send, clock
+        self.strict_registry = strict_registry
+        self.single_node = bool(single_node)
         self.cup = live.coach
         self.run_id = self.request_id = None
         self.cancel_request = None
@@ -153,6 +446,11 @@ class BrewWorkflow:
         self.retired_requests = set()
         phase = getattr(getattr(live.coach, 'phase', None), 'value', None)
         self._choose_definition(getattr(live, 'omni_preparation_override', None) or phase)
+        self.registered_definition_id = self.definition['id']
+        self.registered_definition_ids = (
+            {item['id'] for item in self.registration_definitions()}
+            if self.single_node else {self.registered_definition_id}
+        )
         self.proof = None
         self.bloom_at = None
         self.last_projection = None
@@ -160,9 +458,25 @@ class BrewWorkflow:
         self.ready_input = None
         self.guidance_status = {}
         self.resumed_nodes = set()
+        self.guidance_resume_attempts = {}
+        self.guidance_fallbacks = set()
+        self.deferred_quiet_nodes = set()
+        self.input_speaking = False
+        self.last_voice_busy_at = 0.0
         self.first_camera_t = None
+        self.last_camera_t = None
+        self._min_source_t = None
         self.recovered_phase = None
         self.native_paused = False
+        self._rinsing_seen = False
+        self._discard_unseated_seen = False
+        self._finish_yes_streak = 0
+
+    def registration_definitions(self):
+        recipe = self.cup.recipe
+        if self.single_node:
+            return single_node_workflow_definitions(recipe=recipe)
+        return [self.definition]
 
     def _choose_definition(self, phase):
         initial = PREPARATION_NODES.get(phase)
@@ -173,7 +487,7 @@ class BrewWorkflow:
         elif phase == 'next_pour' and 1 <= count < rounds:
             initial = f'start_pour_{count + 1}'
         elif phase == 'intermediate_wait' and count == 2 and rounds == 3:
-            initial = 'low_3'
+            initial = 'start_pour_3'
         elif phase == 'drawdown' and count == rounds:
             initial = 'finish'
         self.hold = phase in ('wait', 'done')
@@ -186,33 +500,48 @@ class BrewWorkflow:
         # duplicate that graph in workflow_definitions().
         identifier = WORKFLOW_ID if initial in (None, 'setup') else WORKFLOW_ID + '-' + initial
         recipe = self.cup.recipe
-        self.definition = next(definition for definition in workflow_definitions(recipe.pours, recipe.bloom_seconds)
+        catalog = (single_node_workflow_definitions(recipe=recipe)
+                   if self.single_node else workflow_definitions(recipe=recipe))
+        self.definition = next(definition for definition in catalog
                                if definition['id'] == identifier)
 
-    async def _switch(self, phase):
+    async def _switch(self, phase, *, cancel_remote=True, keep_bloom=False):
         if self.request_id:
             self.retired_requests.add(self.request_id)
         retired_run = self.run_id
+        preserved_bloom = self.bloom_at if keep_bloom else None
         self.run_id = self.request_id = None
         self.nodes = {}
-        self.proof = self.bloom_at = self.last_projection = None
+        self.proof = self.last_projection = None
+        self.bloom_at = preserved_bloom
         self.ready_node = self.ready_input = None
         self.guidance_status.clear()
         self.resumed_nodes.clear()
+        self.guidance_resume_attempts.clear()
+        self.guidance_fallbacks.clear()
+        self.deferred_quiet_nodes.clear()
         self.last_source_t = -1.
         self.last_seq = -1
         self.first_camera_t = None
+        self._min_source_t = self.last_camera_t if self.single_node else None
         self.native_paused = False
+        self._rinsing_seen = False
+        self._discard_unseated_seen = False
+        self._finish_yes_streak = 0
         self._choose_definition(phase)
-        if retired_run:
+        if (self.strict_registry
+                and not self.hold
+                and self.definition['id'] not in self.registered_definition_ids):
+            raise WorkflowRegistryRefresh(self.definition['id'])
+        if retired_run and cancel_remote:
             self.cancel_request = self._request('cancel')
             await self.send({'type': 'workflow.cancel', 'run_id': retired_run, 'request_id': self.cancel_request})
 
     def _preparation_override_restarts(self, override):
-        """Restart when a rollback targets a preparation entry, including the one this run opened on."""
+        """Restart when a rollback or pour-round advance targets a stage entry."""
         if override not in (*PREPARATION_NODES, 'pouring', 'wait', 'next_pour', 'intermediate_wait', 'drawdown', 'done'):
             return False
-        if override != self.initial_phase:
+        if override != self.initial_phase or getattr(self.cup, 'pour_count', 0) != self.initial_pours:
             return True
         if self.nodes:
             return True
@@ -227,19 +556,40 @@ class BrewWorkflow:
     async def tick(self, *, greeting_done=False, camera_t=None):
         if self.closed or not self.live.active:
             return
+        if isinstance(camera_t, (int, float)) and math.isfinite(camera_t) and camera_t > 0:
+            self.last_camera_t = max(self.last_camera_t or 0.0, float(camera_t))
         override = getattr(self.live, 'omni_preparation_override', None)
         if override is not None:
             self.live.omni_preparation_override = None
         if self.live.coach is not self.cup:
             self.cup = self.live.coach
             self.recovered_phase = None
+            self.guidance_resume_attempts.clear()
+            self.guidance_fallbacks.clear()
             phase = override or getattr(getattr(self.cup, 'phase', None), 'value', None)
             await self._switch(phase)
         elif self._preparation_override_restarts(override):
             await self._switch(override)
         if self.hold:
-            if self.initial_phase == 'wait' and self.cup.phase.value == 'next_pour':
-                await self._switch('next_pour')
+            if self.initial_phase == 'wait':
+                if self.bloom_at is not None:
+                    remaining = max(0, math.ceil(self.cup.recipe.bloom_seconds - (self.clock() - self.bloom_at)))
+                    if remaining <= 0:
+                        await self._switch('next_pour', cancel_remote=False)
+                        if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
+                            return
+                        self.request_id = self._request('start')
+                        await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
+                        return
+                if self.cup.phase.value == 'next_pour':
+                    await self._switch('next_pour', cancel_remote=False)
+                    if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
+                        return
+                    self.request_id = self._request('start')
+                    await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
+                    return
+                else:
+                    return
             else:
                 return
         if self.paused:
@@ -264,6 +614,20 @@ class BrewWorkflow:
                                   'run_id': self.run_id, 'camera_t': camera_t, 'last_evidence_t': latest})
                     await self._switch(phase)
                     return
+            if self.ready_node and self.ready_node in self.deferred_quiet_nodes:
+                node = self.ready_node
+                if (self.guidance_status.get(node) != 'ready'
+                        or self.nodes.get(node, {}).get('status', 'pending') not in ('pending', 'running')
+                        or not self._predecessor_completed(node)):
+                    self.deferred_quiet_nodes.discard(node)
+                elif not self.input_speaking and (time.monotonic() - self.last_voice_busy_at) >= 1.3:
+                    self.deferred_quiet_nodes.discard(node)
+                    log = getattr(self.live, 'log', None)
+                    if callable(log):
+                        log('omni-events.jsonl', {'type': 'coffee.workflow.guidance.quiet_resume',
+                            'run_id': self.run_id, 'node': node})
+                    await self.send({'type': 'workflow.resume', 'run_id': self.run_id,
+                                     'request_id': self._request('quiet-resume-' + node)})
             await self._publish()
             return
         if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
@@ -275,6 +639,13 @@ class BrewWorkflow:
         if self.closed or self.live.coach is not self.cup:
             return
         kind = event.get('type')
+        if kind == 'chat.state' and 'input' in event:
+            self.input_speaking = event['input'] == 'speaking'
+            self.last_voice_busy_at = time.monotonic()
+            return
+        if kind in ('response.silence', 'input_audio_transcription.finalized'):
+            self.last_voice_busy_at = time.monotonic()
+            return
         if kind == 'session.ready':
             self.ready = True
         if kind == 'workflow.result' and event.get('request_id') in self.retired_requests:
@@ -295,6 +666,10 @@ class BrewWorkflow:
                 self.run_id = result['run_id']
                 self.request_id = None
                 await self._publish()
+            return
+        if (kind == 'response.done' and isinstance(event.get('response_id'), str)
+                and event['response_id'].startswith('workflow-')):
+            await self._recover_empty_guidance()
             return
         override = getattr(self.live, 'omni_preparation_override', None)
         if self._preparation_override_restarts(override):
@@ -344,16 +719,22 @@ class BrewWorkflow:
                 if status == 'ready':
                     self.ready_node = name
                     self.ready_input = getattr(self.live, '_omni_user_sequence', 0)
+                elif status in ('published', 'delivered'):
+                    self.deferred_quiet_nodes.discard(name)
         elif kind == 'workflow.observation':
             source = event.get('source') or {}
             stamps = source.get('frame_capture_us') or []
             if stamps and all(type(stamp) is int and stamp >= 0 for stamp in stamps):
-                if self.proof and max(stamps) / 1_000_000 <= self.proof['source_t']:
+                source_t = max(stamps) / 1_000_000
+                if self.single_node and self._min_source_t is not None and source_t < self._min_source_t:
                     return
-                self.proof = {'source_t': max(stamps) / 1_000_000, 'facts': dict(event.get('facts') or {}),
+                if self.proof and source_t <= self.proof['source_t']:
+                    return
+                self.proof = {'source_t': source_t, 'facts': dict(event.get('facts') or {}),
                     'confidence': dict(event.get('confidence') or {}), 'evidence': str(event.get('evidence') or '')[:1024]}
                 if self.first_camera_t is not None and self.proof['source_t'] >= self.first_camera_t:
                     self.recovered_phase = None
+                self._apply_single_node_local_binding(self.proof)
                 await self._publish()
         elif kind == 'workflow.node':
             node, status, stamp = event.get('node'), event.get('status'), event.get('time_ms')
@@ -382,8 +763,43 @@ class BrewWorkflow:
                 or getattr(self.live, '_omni_user_sequence', 0) != self.ready_input):
             return
         self.resumed_nodes.add(node)
+        self.guidance_resume_attempts[node] = self.guidance_resume_attempts.get(node, 0) + 1
         await self.send({'type': 'workflow.resume', 'run_id': self.run_id,
                          'request_id': self._request('resume-' + node)})
+
+    async def _recover_empty_guidance(self):
+        """Retry one workflow prompt, then speak the authoritative instruction locally."""
+        node = self.ready_node
+        if (not node or node not in self.resumed_nodes or self.guidance_status.get(node) != 'ready'
+                or node in self.guidance_fallbacks
+                or getattr(self.live, '_omni_user_sequence', 0) != self.ready_input
+                or not self.run_id or not self._predecessor_completed(node)):
+            return
+        attempts = self.guidance_resume_attempts.get(node, 0)
+        if attempts < 2:
+            self.guidance_resume_attempts[node] = attempts + 1
+            log = getattr(self.live, 'log', None)
+            if callable(log):
+                log('omni-events.jsonl', {'type': 'coffee.workflow.guidance.retry',
+                    'run_id': self.run_id, 'node': node, 'attempt': attempts + 1})
+            await self.send({'type': 'workflow.resume', 'run_id': self.run_id,
+                             'request_id': self._request('retry-' + node)})
+            return
+        action = next_visual_action(self.cup)
+        if not action or not isinstance(action.get('instruction'), str):
+            return
+        self.guidance_fallbacks.add(node)
+        if self.guidance_status.get(node) == 'ready':
+            self.deferred_quiet_nodes.add(node)
+            self.last_voice_busy_at = max(self.last_voice_busy_at, time.monotonic())
+        notify = getattr(self.live, 'send', None)
+        if callable(notify):
+            await notify({'type': 'workflow_voice_fallback',
+                          'id': f'{self.live.epoch}:{node}', 'text': action['instruction']})
+        log = getattr(self.live, 'log', None)
+        if callable(log):
+            log('omni-events.jsonl', {'type': 'coffee.workflow.guidance.fallback',
+                'run_id': self.run_id, 'node': node, 'attempts': attempts})
 
     def _predecessor_completed(self, name):
         nodes = list(self.definition['flow']['nodes'])
@@ -409,6 +825,54 @@ class BrewWorkflow:
             if type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0:
                 self.nodes[name]['source_t'] = stamp
 
+    def _apply_single_node_local_binding(self, proof):
+        """Local state-machine safeguard for single-node visual transitions."""
+        if not self.single_node or not isinstance(proof, dict):
+            return
+        active = self.definition['flow']['initial_node']
+        if self.nodes.get(active, {}).get('status') == 'completed':
+            return
+        facts = proof.get('facts') or {}
+        confs = proof.get('confidence') or {}
+        stamp = proof.get('source_t')
+        if active == 'rinse':
+            grounds_conf = confs.get('grounds_present')
+            if facts.get('grounds_present') == 'yes' and (
+                grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
+            ):
+                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+            elif facts.get('rinsing') == 'yes':
+                self._rinsing_seen = True
+                if self.nodes.get('rinse', {}).get('status') != 'running':
+                    self.nodes['rinse'] = {'status': 'running', 'source_t': stamp}
+            elif (self._rinsing_seen and facts.get('rinsing') == 'no') or facts.get('paper_wet') == 'yes':
+                self.nodes['rinse'] = {'status': 'completed', 'source_t': stamp}
+        elif active == 'discard':
+            grounds_conf = confs.get('grounds_present')
+            if facts.get('grounds_present') == 'yes' and (
+                grounds_conf is None or (isinstance(grounds_conf, (int, float)) and grounds_conf >= 0.80)
+            ):
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp, 'grounds_catchup': True}
+            elif facts.get('rinse_discarded') == 'yes':
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp}
+            elif facts.get('vessel_open') == 'yes' or facts.get('dripper_seated') == 'no':
+                self._discard_unseated_seen = True
+                if self.nodes.get('discard', {}).get('status') != 'running':
+                    self.nodes['discard'] = {'status': 'running', 'source_t': stamp}
+            elif (self._discard_unseated_seen
+                  and facts.get('dripper_seated') == 'yes'
+                  and facts.get('vessel_open') != 'yes'):
+                self.nodes['discard'] = {'status': 'completed', 'source_t': stamp}
+        elif active == 'finish':
+            if facts.get('vessel_open') == 'yes' or facts.get('coffee_visible') == 'yes':
+                self._finish_yes_streak += 1
+                if self._finish_yes_streak >= 2:
+                    self.nodes['finish'] = {'status': 'completed', 'source_t': stamp}
+                elif self.nodes.get('finish', {}).get('status') != 'running':
+                    self.nodes['finish'] = {'status': 'running', 'source_t': stamp}
+            else:
+                self._finish_yes_streak = 0
+
     def _projection(self):
         recipe = self.cup.recipe
         rounds = recipe.pours
@@ -425,8 +889,25 @@ class BrewWorkflow:
             node, status = name, state
             if name == 'setup': phase = 'paper' if state == 'completed' else 'dripper'
             elif name == 'paper': phase = 'rinse' if state == 'completed' else 'paper'
-            elif name == 'rinse': phase = 'discard_rinse' if state == 'completed' else 'rinse'
-            elif name == 'discard': phase = 'grounds' if state == 'completed' else 'discard_rinse'
+            elif name == 'rinse':
+                if state == 'completed' and (
+                    value.get('grounds_catchup')
+                    or (self.single_node and self.proof and (self.proof.get('facts') or {}).get('grounds_present') == 'yes')
+                ):
+                    phase = 'first_pour'
+                    observed_steps['rinse_discarded'] = 'observed'
+                    observed_steps['grounds'] = 'observed'
+                else:
+                    phase = 'discard_rinse' if state == 'completed' else 'rinse'
+            elif name == 'discard':
+                if state == 'completed' and (
+                    value.get('grounds_catchup')
+                    or (self.single_node and self.proof and (self.proof.get('facts') or {}).get('grounds_present') == 'yes')
+                ):
+                    phase = 'first_pour'
+                    observed_steps['grounds'] = 'observed'
+                else:
+                    phase = 'grounds' if state == 'completed' else 'discard_rinse'
             elif name == 'grounds': phase = 'first_pour' if state == 'completed' else 'grounds'
             elif name == 'bloom': phase = 'next_pour' if state == 'completed' else 'wait'; pours = 1
             elif name.startswith('low_'): phase = 'next_pour' if state == 'completed' else 'intermediate_wait'; pours = int(name.rsplit('_', 1)[1]) - 1
@@ -435,7 +916,7 @@ class BrewWorkflow:
                 phase = 'pouring' if state == 'completed' else ('first_pour' if current_round == 1 else 'next_pour')
             elif name.startswith('pour_'):
                 current_round = int(name.rsplit('_', 1)[1]); pours = current_round if state == 'completed' else current_round - 1
-                phase = 'pouring' if state == 'running' else ('wait' if current_round == 1 else 'drawdown' if current_round == rounds else 'intermediate_wait')
+                phase = 'pouring' if state == 'running' else ('wait' if current_round == 1 else 'drawdown' if current_round == rounds else 'next_pour')
             elif name == 'finish': phase = 'done' if state == 'completed' else 'drawdown'; pours = rounds
             if state == 'running':
                 break
@@ -453,6 +934,21 @@ class BrewWorkflow:
             projection['remaining'] = max(0, math.ceil(recipe.bloom_seconds - (self.clock() - self.bloom_at)))
         return projection
 
+    async def _advance_if_single_node_completed(self, projection):
+        if not self.single_node or not self.run_id:
+            return False
+        active_node = self.definition['flow']['initial_node']
+        if self.nodes.get(active_node, {}).get('status') != 'completed':
+            return False
+        next_phase = projection['phase']
+        await self._switch(next_phase, cancel_remote=False, keep_bloom=(next_phase == 'wait'))
+        if (not self.hold and not self.paused and self.ready
+                and not self.cancel_request and not self.request_id
+                and not self.live.choosing_bean and self.live.selected_bean):
+            self.request_id = self._request('start')
+            await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
+        return True
+
     async def _publish(self):
         override = getattr(self.live, 'omni_preparation_override', None)
         if self.live.coach is not self.cup or self._preparation_override_restarts(override):
@@ -462,6 +958,7 @@ class BrewWorkflow:
             return
         self.last_projection = projection
         await self.live.apply_omni_visual_state(projection)
+        await self._advance_if_single_node_completed(projection)
 
     async def close(self):
         self.closed = True

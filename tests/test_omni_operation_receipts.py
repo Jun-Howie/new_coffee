@@ -14,9 +14,9 @@ from test_rtc_omni import (
 )
 
 
-ETHIOPIA = BEANS[0]['id']
-YUNNAN = BEANS[1]['id']
-COLOMBIA = BEANS[2]['id']
+WASHED = BEANS[0]['id']
+NATURAL = BEANS[1]['id']
+BRAZIL = BEANS[2]['id']
 
 
 def tool_names(live):
@@ -51,11 +51,11 @@ def utterance(text, revision=7, response='r1'):
 
 
 @pytest.mark.parametrize('text,evidence,target', [
-    ('先别冲云南了，给我换埃塞这支吧', '给我换埃塞这支', ETHIOPIA),
-    ('别用云南了，给我换埃塞这支', '给我换埃塞这支', ETHIOPIA),
-    ('算了改喝哥伦比亚那款', '改喝哥伦比亚那款', COLOMBIA),
-    ('我还是换成埃塞耶加雪啡吧', '换成埃塞耶加雪啡', ETHIOPIA),
-    ('别用云南了，给我换埃塞这支', '别用云南了，给我换埃塞这支', ETHIOPIA),
+    ('先别冲杏子红茶了，给我换柑橘绿茶这支吧', '给我换柑橘绿茶这支', WASHED),
+    ('别用杏子红茶了，给我换柑橘绿茶这支', '给我换柑橘绿茶这支', WASHED),
+    ('算了改喝平衡坚果那款', '改喝平衡坚果那款', BRAZIL),
+    ('我还是换成柑橘绿茶吧', '换成柑橘绿茶', WASHED),
+    ('别用杏子红茶了，给我换柑橘绿茶这支', '别用杏子红茶了，给我换柑橘绿茶这支', WASHED),
 ])
 def test_semantic_replacement_accepts_one_target_after_the_old_bean(text, evidence, target):
     assert rtc_omni.replacement_command(text) is None or target == rtc_omni.replacement_command(text)
@@ -63,26 +63,26 @@ def test_semantic_replacement_accepts_one_target_after_the_old_bean(text, eviden
 
 
 @pytest.mark.parametrize('text,evidence,target', [
-    ('换云南还是埃塞', '换云南还是埃塞', ETHIOPIA),
-    ('换云南还是埃塞', '换云南还是埃塞', YUNNAN),
-    ('给我换埃塞和云南', '给我换埃塞和云南', ETHIOPIA),
-    ('别换了，还是云南', '别换了', YUNNAN),
-    ('我不换埃塞', '不换埃塞', ETHIOPIA),
-    ('换成埃塞吗', '换成埃塞吗', ETHIOPIA),
-    ('换成埃塞好不好', '换成埃塞好不好', ETHIOPIA),
-    ('如果换成埃塞', '如果换成埃塞', ETHIOPIA),
-    ('假如明天换成埃塞', '换成埃塞', ETHIOPIA),
-    ('他说给我换埃塞这支', '给我换埃塞这支', ETHIOPIA),
-    ('“给我换埃塞这支”', '给我换埃塞这支', ETHIOPIA),
-    ('别用云南了，给我换埃塞这支', '埃塞这支', ETHIOPIA),
-    ('别用云南了，给我换埃塞这支', '给我换云南这支', ETHIOPIA),
+    ('换杏子红茶还是柑橘绿茶', '换杏子红茶还是柑橘绿茶', WASHED),
+    ('换杏子红茶还是柑橘绿茶', '换杏子红茶还是柑橘绿茶', NATURAL),
+    ('给我换柑橘绿茶和杏子红茶', '给我换柑橘绿茶和杏子红茶', WASHED),
+    ('别换了，还是杏子红茶', '别换了', NATURAL),
+    ('我不换柑橘绿茶', '不换柑橘绿茶', WASHED),
+    ('换成柑橘绿茶吗', '换成柑橘绿茶吗', WASHED),
+    ('换成柑橘绿茶好不好', '换成柑橘绿茶好不好', WASHED),
+    ('如果换成柑橘绿茶', '如果换成柑橘绿茶', WASHED),
+    ('假如明天换成柑橘绿茶', '换成柑橘绿茶', WASHED),
+    ('他说给我换柑橘绿茶这支', '给我换柑橘绿茶这支', WASHED),
+    ('“给我换柑橘绿茶这支”', '给我换柑橘绿茶这支', WASHED),
+    ('别用杏子红茶了，给我换柑橘绿茶这支', '柑橘绿茶这支', WASHED),
+    ('别用杏子红茶了，给我换柑橘绿茶这支', '给我换杏子红茶这支', WASHED),
 ])
 def test_semantic_replacement_rejects_negation_question_hypothesis_and_ambiguity(text, evidence, target):
     assert not rtc_omni.semantic_replacement_allowed(text, evidence, target)
 
 
 def test_initial_selection_receipt_is_what_state_reads_back():
-    text = '给我冲杯云南产的那款，好不好？'
+    text = '给我冲杯杏子红茶，好不好？'
     live, chosen = semantic_live()
     live.coach = Coach(Recipe())
     live.bean_selection_revision = 0
@@ -93,19 +93,19 @@ def test_initial_selection_receipt_is_what_state_reads_back():
         assert live.choosing_bean and not chosen
         result = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
         repeat = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
-        assert result == repeat
+        assert repeat == result
         assert result['accepted'] is True and result['reason'] == 'committed'
         assert result['operation'] == 'select_bean'
-        assert result['bean']['id'] == YUNNAN
+        assert result['bean']['id'] == NATURAL
         assert result['bean_selection_revision'] == 0
         assert result['phase'] == 'acquire'
         assert result['step_version'] == (1, 'acquire', 0.0)
         assert result['terminal'] is True and result['next_instruction']
         view = rtc_omni.state(live)
         assert view['last_operation'] == result
-        assert view['bean']['id'] == YUNNAN and view['choosing_bean'] is False
+        assert view['bean']['id'] == NATURAL and view['choosing_bean'] is False
     asyncio.run(run())
-    assert chosen == [YUNNAN]
+    assert chosen == [NATURAL]
 
 
 def test_choose_and_confirm_stay_available_for_the_same_connection():
@@ -135,25 +135,25 @@ def prepare(monkeypatch, *, phase=Phase.PAPER, since=4.0):
 
 def test_natural_replacement_before_grounds_commits_one_receipt(monkeypatch):
     live = prepare(monkeypatch)
-    text, evidence = '别用云南了，给我换埃塞这支', '给我换埃塞这支'
+    text, evidence = '别用杏子红茶了，给我换柑橘绿茶这支', '给我换柑橘绿茶这支'
     assert rtc_omni.replacement_command(text) is None
 
     async def run():
         await rtc_omni.committed(live, user(text), connection=None)
-        assert live.selected_bean['id'] == YUNNAN and getattr(live, 'bean_selection_revision', 0) == 0
-        result = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, ETHIOPIA))
-        repeat = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, ETHIOPIA))
+        assert live.selected_bean['id'] == NATURAL and getattr(live, 'bean_selection_revision', 0) == 0
+        result = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, WASHED))
+        repeat = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, WASHED))
         assert result == repeat
         assert result['accepted'] is True and result['reason'] == 'replaced'
         assert result['operation'] == 'replace_bean'
-        assert result['bean']['id'] == ETHIOPIA
+        assert result['bean']['id'] == WASHED
         assert result['bean_selection_revision'] == 1
         assert result['phase'] == 'paper'
         assert result['step_version'] == (1, 'paper', 4.0)
-        assert '换成' in result['reply_instruction']
+        assert '换成柑橘绿茶了' in result['reply_instruction']
         assert live.coach.phase == Phase.PAPER and live.coach.phase_since == 4.0
         assert rtc_omni.state(live)['last_operation'] == result
-        conflict = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, COLOMBIA))
+        conflict = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, BRAZIL))
         assert conflict['accepted'] is False
         assert live.bean_selection_revision == 1
     asyncio.run(run())
@@ -162,18 +162,18 @@ def test_natural_replacement_before_grounds_commits_one_receipt(monkeypatch):
 def test_reconnected_preparation_exposes_choose_and_commits_replacement(monkeypatch):
     live = prepare(monkeypatch, phase=Phase.DRIPPER, since=2.5)
     assert live.choosing_bean is False and 'choose_coffee_bean' in tool_names(live)
-    text = '我还是换成埃塞耶加雪啡吧'
-    evidence = '换成埃塞耶加雪啡'
+    text = '我还是换成柑橘绿茶吧'
+    evidence = '换成柑橘绿茶'
     assert rtc_omni.replacement_command(text) is None
 
     async def run():
         await rtc_omni.committed(live, user(text, revision=3, item='reconnect'), connection=None)
-        assert live.selected_bean['id'] == YUNNAN
+        assert live.selected_bean['id'] == NATURAL
         result = await rtc_omni.choose_from_tool(
-            live, choose_call(text, evidence, ETHIOPIA, revision=3))
+            live, choose_call(text, evidence, WASHED, revision=3))
         assert result['accepted'] is True and result['reason'] == 'replaced'
         assert result['operation'] == 'replace_bean'
-        assert result['bean']['id'] == ETHIOPIA
+        assert result['bean']['id'] == WASHED
         assert result['step_version'] == (1, 'dripper', 2.5)
         assert rtc_omni.state(live)['last_operation'] == result
         assert live.coach.phase == Phase.DRIPPER
@@ -183,21 +183,21 @@ def test_reconnected_preparation_exposes_choose_and_commits_replacement(monkeypa
 def test_grounds_block_replacement_and_successful_change_claims(monkeypatch):
     live = prepare(monkeypatch, phase=Phase.GROUNDS, since=9.0)
     live.coach.powder_added = True
-    text = '嗯，算了，我想换埃塞这只。'
-    evidence = '我想换埃塞这只'
+    text = '嗯，算了，我想换柑橘绿茶这只。'
+    evidence = '我想换柑橘绿茶这只'
 
     async def run():
         await rtc_omni.committed(live, user(text), connection=None)
-        assert live.selected_bean['id'] == YUNNAN and getattr(live, 'bean_selection_revision', 0) == 0
-        result = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, ETHIOPIA))
+        assert live.selected_bean['id'] == NATURAL and getattr(live, 'bean_selection_revision', 0) == 0
+        result = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, WASHED))
         assert result['accepted'] is False and result['reason'] == 'grounds_already_added'
         assert result['operation'] == 'replace_bean'
-        assert result['bean']['id'] == YUNNAN
+        assert result['bean']['id'] == NATURAL
         assert '不要说已经换' in result['reply_instruction']
         assert rtc_omni.state(live)['last_operation'] == result
         gate = rtc_omni.GuidanceGate()
-        assert not gate.allow(live, utterance('好，已经换成云南了。'))
-        assert not gate.allow(live, utterance('好嘞，已经换成埃塞了。', response='r2'))
+        assert not gate.allow(live, utterance('好，已经换成杏子红茶了。'))
+        assert not gate.allow(live, utterance('好嘞，已经换成柑橘绿茶了。', response='r2'))
         assert gate.allow(live, utterance(rtc_omni.GROUNDS_REJECTION, response='r3'))
     asyncio.run(run())
 
@@ -205,19 +205,19 @@ def test_grounds_block_replacement_and_successful_change_claims(monkeypatch):
 def test_direct_tool_replacement_after_grounds_does_not_claim_success(monkeypatch):
     live = prepare(monkeypatch)
     live.coach.observed_steps['grounds'] = 'spoken'
-    text = '先别冲云南了，给我换埃塞这支吧'
-    evidence = '给我换埃塞这支'
+    text = '先别冲杏子红茶了，给我换柑橘绿茶这支吧'
+    evidence = '给我换柑橘绿茶这支'
     live._omni_latest_input = {'text': text, 'key': (1, 1, 7), 'epoch': 1, 'turn': 'manual',
                                'version': None, 'connection': None}
-    event = choose_call(text, evidence, ETHIOPIA)
+    event = choose_call(text, evidence, WASHED)
 
     async def run():
         result = await rtc_omni.choose_from_tool(live, event)
         assert result['accepted'] is False and result['reason'] == 'grounds_already_added'
-        assert live.selected_bean['id'] == YUNNAN
+        assert live.selected_bean['id'] == NATURAL
         assert '不要说已经换' in result['reply_instruction']
         gate = rtc_omni.GuidanceGate()
-        assert not gate.allow(live, utterance('好，换成埃塞了。'))
+        assert not gate.allow(live, utterance('好，换成柑橘绿茶了。'))
     asyncio.run(run())
 
 
@@ -246,6 +246,7 @@ def test_confirm_advances_once_and_state_reads_the_same_receipt(monkeypatch):
         assert result['accepted'] is True and result['reason'] == 'confirmed'
         assert result['operation'] == 'confirm_step'
         assert result['confirmed_action'] == 'dripper_placed'
+        assert '禁止说“看到”' in result['reply_instruction']
         assert result['phase'] == 'paper'
         assert result['step_version'] == (1, 'paper', 0.0)
         assert '滤纸' in result['next_instruction']
@@ -325,45 +326,71 @@ def test_same_turn_repeat_confirm_is_intercepted(monkeypatch):
 def test_custom_words_leave_room_for_the_assistant_name():
     words = rtc_omni.CUSTOM_WORDS
     assert words == [
-        '滤纸', '滤杯', '分享壶', '闷蒸', '这支', '埃塞', '耶加雪啡',
-        '云南', '卡蒂姆', '哥伦比亚', '卡杜拉',
+        '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
+        '这支', '柑橘绿茶', '杏子红茶',
+        '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
+        '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
     ]
-    assert len(words) == 11
-    assert len(set(words)) == 11
+    assert len(words) == 20
+    assert len(set(words)) == 20
     assert all(isinstance(word, str) and 1 <= len(word) <= 64 for word in words)
     live = session()
     session_config = rtc_omni.configuration(live)['session']
     assert session_config['custom_words'] == list(words)
     assert session_config['decision_speech_threshold'] == 0.3
-    assert len(words) + 1 + len(session_config['assistant_aliases']) <= 50
+    assert session_config['assistant_name'] == ''
+    assert session_config['assistant_aliases'] == []
+    assert len(words) <= 50
     prompt = session_config['system_prompt']
-    assert 'candidate_bean' in prompt and '可以啊' in prompt and '埃塞吧' in prompt
+    assert 'candidate_bean' in prompt and '可以啊' in prompt and '柑橘绿茶吧' in prompt
     assert '不要改写' in prompt
+    assert '15克咖啡粉' in prompt
+    assert 'brewRecipe' not in prompt
 
 
 def test_bean_language_folds_homophones_and_classifiers():
-    assert rtc_omni.bean_language('今天我想喝埃塞之汁。') == '今天我想喝埃塞这支。'
-    assert rtc_omni.bean_language('耶加雪菲这汁') == '耶加雪啡这支'
-    assert '孟连' in rtc_omni.bean_language('梦莲卡图拉那只')
-    assert rtc_omni.bean_language('梦莲卡图拉那只').count('卡杜拉') == 1
-    assert rtc_omni.bean_ids_in('七四一一零') == [ETHIOPIA]
-    assert rtc_omni.bean_ids_in('耶加雪菲') == [ETHIOPIA]
-    assert rtc_omni.bean_ids_in('卡图拉') == [COLOMBIA]
+    assert rtc_omni.bean_language('今天我想喝柑橘绿茶之汁。') == '今天我想喝柑橘绿茶这支。'
+    assert rtc_omni.bean_language('帮比处理店这汁') == '邦比处理站这支'
+    assert rtc_omni.bean_language('吉拉卡处理店那只') == '基拉卡处理站那支'
+    assert rtc_omni.bean_language('黄卡杜埃那只') == '黄卡杜艾那支'
+    assert rtc_omni.bean_ids_in('邦比处理站') == [WASHED]
+    assert rtc_omni.bean_ids_in('帮比处理店') == [WASHED]
+    assert rtc_omni.bean_ids_in('黄卡杜埃') == [BRAZIL]
+
+
+def test_shared_ethiopia_and_variety_require_disambiguation():
+    assert rtc_omni.bean_ids_in('埃塞') == [WASHED, NATURAL]
+    assert rtc_omni.bean_ids_in('埃塞俄比亚') == [WASHED, NATURAL]
+    assert rtc_omni.bean_ids_in('74158') == [WASHED, NATURAL]
+    assert rtc_omni.bean_ids_in('七四一五八') == [WASHED, NATURAL]
+    assert not rtc_omni.semantic_choice_allowed('我选埃塞', '我选埃塞', WASHED)
+    assert not rtc_omni.semantic_choice_allowed('我选74158', '我选74158', NATURAL)
+    assert rtc_omni.bean_ids_in('水洗埃塞俄比亚') == [WASHED]
+    assert rtc_omni.bean_ids_in('日晒埃塞俄比亚') == [NATURAL]
+    assert rtc_omni.bean_ids_in('邦比处理站') == [WASHED]
+    assert rtc_omni.bean_ids_in('基拉卡处理站') == [NATURAL]
+
+
+def test_recommendation_preferences_use_the_three_current_beans():
+    assert rtc_omni.recommendation_candidate('我喜欢柑橘和绿茶') == WASHED
+    assert rtc_omni.recommendation_candidate('想要杏子红茶的甜感') == NATURAL
+    assert rtc_omni.recommendation_candidate('想喝低酸平衡的坚果风味') == BRAZIL
+    assert rtc_omni.recommendation_candidate('不想喝坚果风味') is None
 
 
 def test_session_11e8b395_first_sentence_commits_ethiopia_once():
-    text = '今天我想喝埃塞之汁。'
-    assert rtc_omni.semantic_choice_allowed(text, '今天我想喝埃塞之汁', ETHIOPIA)
-    assert rtc_omni.semantic_choice_allowed(text, '埃塞之汁', ETHIOPIA)
+    text = '今天我想喝柑橘绿茶之汁。'
+    assert rtc_omni.semantic_choice_allowed(text, '今天我想喝柑橘绿茶之汁', WASHED)
+    assert rtc_omni.semantic_choice_allowed(text, '柑橘绿茶之汁', WASHED)
     live, chosen = semantic_live()
 
     async def run():
         await accepted_semantic_input(live, text)
         result = await rtc_omni.choose_from_tool(
-            live, native_selection_tool(text, bean_id=ETHIOPIA))
+            live, native_selection_tool(text, bean_id=WASHED))
         assert result['accepted'] is True
-        assert result['bean']['id'] == ETHIOPIA
-        assert chosen == [ETHIOPIA]
+        assert result['bean']['id'] == WASHED
+        assert chosen == [WASHED]
     asyncio.run(run())
 
 
@@ -375,58 +402,58 @@ def test_played_digit_offer_accepts_bare_yes(reply):
         await say_to_selection(live, '今天喝点什么？', 'ask')
         rtc_omni.note_bean_output(live, {
             'type': 'response.utterance', 'utterance_id': 'offer', 'response_id': 'proposal',
-            'text': '就选埃塞俄比亚耶加雪啡七四一一零，可以吗？'})
+            'text': '就选水洗埃塞俄比亚邦比处理站，可以吗？'})
         rtc_omni.note_bean_output(live, {'type': 'playback.completed', 'utterance_id': 'offer'})
-        assert live._omni_bean_offer['bean_id'] == ETHIOPIA
+        assert live._omni_bean_offer['bean_id'] == WASHED
         await say_to_selection(live, reply, 'yes')
         await say_to_selection(live, reply, 'yes-again')
     asyncio.run(run())
-    assert chosen == [ETHIOPIA]
+    assert chosen == [WASHED]
 
 
 def test_proposed_candidate_yes_is_submitted_by_the_choose_tool():
     text = '可以啊。'
     live, chosen = semantic_live()
-    live.bean_proposal = ETHIOPIA
+    live.bean_proposal = WASHED
 
     async def run():
         await accepted_semantic_input(live, text)
-        assert chosen == [] and live.bean_proposal == ETHIOPIA
+        assert chosen == [] and live.bean_proposal == WASHED
         result = await rtc_omni.choose_from_tool(
-            live, native_selection_tool(text, bean_id=ETHIOPIA, evidence='可以啊'))
-        assert result['accepted'] is True and result['bean']['id'] == ETHIOPIA
+            live, native_selection_tool(text, bean_id=WASHED, evidence='可以啊'))
+        assert result['accepted'] is True and result['bean']['id'] == WASHED
     asyncio.run(run())
-    assert chosen == [ETHIOPIA]
+    assert chosen == [WASHED]
 
 
-def test_ah_i_choose_yunnan_commits_once():
-    text = '啊，我选云南。'
-    assert rtc_omni.semantic_choice_allowed(text, '我选云南', YUNNAN)
+def test_ah_i_choose_natural_ethiopia_commits_once():
+    text = '啊，我选杏子红茶。'
+    assert rtc_omni.semantic_choice_allowed(text, '我选杏子红茶', NATURAL)
     live, chosen = semantic_live()
 
     async def run():
         await accepted_semantic_input(live, text)
-        result = await rtc_omni.choose_from_tool(live, native_selection_tool(text))
-        assert result['accepted'] is True and result['bean']['id'] == YUNNAN
+        result = rtc_omni.latest_operation(live)
+        assert result['accepted'] is True and result['bean']['id'] == NATURAL
     asyncio.run(run())
-    assert chosen == [YUNNAN]
+    assert chosen == [NATURAL]
 
 
 @pytest.mark.parametrize('text,evidence,target', [
-    ('埃塞吧', '埃塞吧', ETHIOPIA),
-    ('云南。', '云南', YUNNAN),
-    ('耶加雪啡！', '耶加雪啡', ETHIOPIA),
-    ('就埃塞', '就埃塞', ETHIOPIA),
-    ('埃塞这支', '埃塞这支', ETHIOPIA),
-    ('给我整一杯哥伦比亚', '给我整一杯哥伦比亚', COLOMBIA),
-    ('给我整杯哥伦比亚尝尝', '哥伦比亚', COLOMBIA),
-    ('那就云南孟连那款', '云南孟连那款', YUNNAN),
-    ('尝尝云南那款', '尝尝云南那款', YUNNAN),
-    ('能麻烦冲杯云南吗', '冲杯云南', YUNNAN),
-    ('第一个埃塞', '埃塞', ETHIOPIA),
-    ('七四一一零', '七四一一零', ETHIOPIA),
-    ('耶加雪菲', '耶加雪菲', ETHIOPIA),
-    ('不要云南了，来埃塞吧', '来埃塞吧', ETHIOPIA),
+    ('柑橘绿茶吧', '柑橘绿茶吧', WASHED),
+    ('杏子红茶。', '杏子红茶', NATURAL),
+    ('邦比处理站！', '邦比处理站', WASHED),
+    ('就柑橘绿茶', '就柑橘绿茶', WASHED),
+    ('柑橘绿茶这支', '柑橘绿茶这支', WASHED),
+    ('给我整一杯平衡坚果', '给我整一杯平衡坚果', BRAZIL),
+    ('给我整杯平衡坚果尝尝', '平衡坚果', BRAZIL),
+    ('那就基拉卡处理站那款', '基拉卡处理站那款', NATURAL),
+    ('尝尝杏子红茶那款', '尝尝杏子红茶那款', NATURAL),
+    ('能麻烦冲杯杏子红茶吗', '冲杯杏子红茶', NATURAL),
+    ('第一个柑橘绿茶', '柑橘绿茶', WASHED),
+    ('邦比处理站', '邦比处理站', WASHED),
+    ('帮比处理店', '帮比处理店', WASHED),
+    ('不要杏子红茶了，来柑橘绿茶吧', '来柑橘绿茶吧', WASHED),
 ])
 def test_natural_orders_pass_the_anchor_check(text, evidence, target):
     assert rtc_omni.semantic_choice_allowed(text, evidence, target)
@@ -441,22 +468,22 @@ def test_natural_orders_pass_the_anchor_check(text, evidence, target):
     assert chosen == [target]
 
 
-def test_leaving_yunnan_for_ethiopia_also_counts_as_replacement():
-    text, evidence = '不要云南了，来埃塞吧', '来埃塞吧'
-    assert rtc_omni.semantic_replacement_allowed(text, evidence, ETHIOPIA)
-    assert rtc_omni.semantic_replacement_allowed('啊，算了，换埃塞之汁', '换埃塞之汁', ETHIOPIA)
-    assert rtc_omni.semantic_replacement_allowed('换耶加雪菲吧', '换耶加雪菲', ETHIOPIA)
-    assert rtc_omni.semantic_replacement_allowed('啊，我要换成七四一一零', '换成七四一一零', ETHIOPIA)
+def test_leaving_natural_for_washed_ethiopia_counts_as_replacement():
+    text, evidence = '不要杏子红茶了，来柑橘绿茶吧', '来柑橘绿茶吧'
+    assert rtc_omni.semantic_replacement_allowed(text, evidence, WASHED)
+    assert rtc_omni.semantic_replacement_allowed('啊，算了，换柑橘绿茶之汁', '换柑橘绿茶之汁', WASHED)
+    assert rtc_omni.semantic_replacement_allowed('换帮比处理店吧', '换帮比处理店', WASHED)
+    assert rtc_omni.semantic_replacement_allowed('啊，我要换成邦比处理站', '换成邦比处理站', WASHED)
 
 
 @pytest.mark.parametrize('text,evidence,target', [
-    ('云南好喝吗？', '云南', YUNNAN),
-    ('埃塞还是云南？', '埃塞', ETHIOPIA),
-    ('不要云南', '不要云南', YUNNAN),
-    ('不要云南', '云南', YUNNAN),
-    ('他说想喝埃塞', '想喝埃塞', ETHIOPIA),
-    ('确认可以。', '确认可以', YUNNAN),
-    ('就这支。', '就这支', YUNNAN),
+    ('杏子红茶好喝吗？', '杏子红茶', NATURAL),
+    ('柑橘绿茶还是杏子红茶？', '柑橘绿茶', WASHED),
+    ('不要杏子红茶', '不要杏子红茶', NATURAL),
+    ('不要杏子红茶', '杏子红茶', NATURAL),
+    ('他说想喝柑橘绿茶', '想喝柑橘绿茶', WASHED),
+    ('确认可以。', '确认可以', NATURAL),
+    ('就这支。', '就这支', NATURAL),
 ])
 def test_questions_negation_and_unbound_yes_stay_rejected(text, evidence, target):
     assert not rtc_omni.semantic_choice_allowed(text, evidence, target)
@@ -473,21 +500,21 @@ def test_questions_negation_and_unbound_yes_stay_rejected(text, evidence, target
 
 def test_unrelated_turn_keeps_the_candidate_until_a_real_refusal():
     live, chosen = selection_live()
-    live.bean_proposal = YUNNAN
+    live.bean_proposal = NATURAL
 
     async def run():
         await say_to_selection(live, '今天风有点大。', 'aside')
-        assert live.bean_proposal == YUNNAN
-        await say_to_selection(live, '不要云南', 'no')
+        assert live.bean_proposal == NATURAL
+        await say_to_selection(live, '不要杏子红茶', 'no')
         assert live.bean_proposal is None
     asyncio.run(run())
     assert chosen == []
 
 
 @pytest.mark.parametrize('text,bean', [
-    ('就选埃塞俄比亚耶加雪啡七四一一零，可以吗？', ETHIOPIA),
-    ('那咱们冲云南孟连卡蒂姆这支，好吗？', YUNNAN),
-    ('试试哥伦比亚圣洁庄园卡杜拉，行吗？', COLOMBIA),
+    ('就选水洗埃塞俄比亚邦比处理站，可以吗？', WASHED),
+    ('那咱们冲杏子红茶这支，好吗？', NATURAL),
+    ('试试蜜处理巴西达特拉庄园黄卡杜艾，行吗？', BRAZIL),
 ])
 def test_unique_bean_plus_confirmation_tail_arms_the_offer(text, bean):
     live, _chosen = selection_live()
@@ -585,11 +612,11 @@ def arm_restart(live):
 
 
 @pytest.mark.parametrize('text,evidence,target', [
-    ('算了吧，我想喝埃塞这个。', '算了吧，我想喝埃塞这个', ETHIOPIA),
-    ('算了吧，我想喝埃塞这个。', '我想喝埃塞这个', ETHIOPIA),
-    ('还是喝哥伦比亚吧', '还是喝哥伦比亚', COLOMBIA),
-    ('算了，喝埃塞吧', '喝埃塞', ETHIOPIA),
-    ('不喝云南了，我想喝埃塞', '我想喝埃塞', ETHIOPIA),
+    ('算了吧，我想喝柑橘绿茶这个。', '算了吧，我想喝柑橘绿茶这个', WASHED),
+    ('算了吧，我想喝柑橘绿茶这个。', '我想喝柑橘绿茶这个', WASHED),
+    ('还是喝平衡坚果吧', '还是喝平衡坚果', BRAZIL),
+    ('算了，喝柑橘绿茶吧', '喝柑橘绿茶', WASHED),
+    ('不喝杏子红茶了，我想喝柑橘绿茶', '我想喝柑橘绿茶', WASHED),
 ])
 def test_prep_change_of_mind_names_one_new_bean(text, evidence, target):
     assert rtc_omni.replacement_command(text) == target
@@ -597,20 +624,20 @@ def test_prep_change_of_mind_names_one_new_bean(text, evidence, target):
 
 
 @pytest.mark.parametrize('text', [
-    '我想喝云南。', '不要换成埃塞。', '如果换成埃塞呢？', '换成埃塞好喝吗？',
-    '他说换成埃塞。', '要不换成埃塞和云南吧。',
+    '我想喝杏子红茶。', '不要换成柑橘绿茶。', '如果换成柑橘绿茶呢？', '换成柑橘绿茶好喝吗？',
+    '他说换成柑橘绿茶。', '要不换成柑橘绿茶和杏子红茶吧。',
 ])
 def test_plain_order_and_existing_guards_do_not_replace(text):
     assert rtc_omni.replacement_command(text) is None
 
 
 @pytest.mark.parametrize('text,target', [
-    ('算了吧，我想喝埃塞这个。', ETHIOPIA),
-    ('还是喝哥伦比亚吧', COLOMBIA),
+    ('算了吧，我想喝柑橘绿茶这个。', WASHED),
+    ('还是喝平衡坚果吧', BRAZIL),
 ])
 def test_natural_prep_change_commits_by_speech_and_tool(monkeypatch, text, target):
     live = prepare(monkeypatch)
-    evidence = '我想喝埃塞这个' if target == ETHIOPIA else '还是喝哥伦比亚'
+    evidence = '我想喝柑橘绿茶这个' if target == WASHED else '还是喝平衡坚果'
 
     async def run():
         await rtc_omni.committed(live, user(text), connection=None)
@@ -619,10 +646,10 @@ def test_natural_prep_change_commits_by_speech_and_tool(monkeypatch, text, targe
         assert result['accepted'] is True and result['reason'] == 'replaced'
         assert result['operation'] == 'replace_bean' and result['bean']['id'] == target
         assert result['terminal'] is True
-        plain = '我想喝云南。'
+        plain = '我想喝杏子红茶。'
         await rtc_omni.committed(live, user(plain, revision=8, item='plain'), connection=None)
         assert live.selected_bean['id'] == target and live.bean_selection_revision == 1
-        rejected = await rtc_omni.choose_from_tool(live, choose_call(plain, '我想喝云南', YUNNAN, revision=8))
+        rejected = await rtc_omni.choose_from_tool(live, choose_call(plain, '我想喝杏子红茶', NATURAL, revision=8))
         assert rejected['accepted'] is False
         assert live.selected_bean['id'] == target
     asyncio.run(run())
@@ -667,12 +694,12 @@ def test_restart_cup_resets_grounds_and_first_pour_without_a_new_epoch(monkeypat
         live.coach.pour_count = 1
         live.choosing_bean = False
         live.selected_bean = BEANS[1]
-        assert await server.Live.restart_cup(live, ETHIOPIA, epoch=4, turn='fresh-ethiopia')
+        assert await server.Live.restart_cup(live, WASHED, epoch=4, turn='fresh-ethiopia')
         assert live.epoch == 4 and live.bean_selection_revision == 2
-        assert live.choosing_bean is False and live.selected_bean['id'] == ETHIOPIA
+        assert live.choosing_bean is False and live.selected_bean['id'] == WASHED
         assert live.coach.phase == Phase.ACQUIRE and live.coach.clock == 0
         assert live.coach.powder_added is False and live.coach.pour_count == 0
-        assert sent[-1]['type'] == 'cup_restarted' and sent[-1]['bean']['id'] == ETHIOPIA
+        assert sent[-1]['type'] == 'cup_restarted' and sent[-1]['bean']['id'] == WASHED
         assert sent[-1]['choosing_bean'] is False and sent[-1]['revision'] == 2
     asyncio.run(run())
 
@@ -684,9 +711,9 @@ def test_restart_cup_resets_grounds_and_first_pour_without_a_new_epoch(monkeypat
     ('从头开始', None),
     ('这杯不冲了', None),
     ('放弃这杯', None),
-    ('重开一杯，换埃塞', ETHIOPIA),
-    ('重开一杯换埃塞', ETHIOPIA),
-    ('重新来一杯，喝哥伦比亚吧', COLOMBIA),
+    ('重开一杯，换柑橘绿茶', WASHED),
+    ('重开一杯换柑橘绿茶', WASHED),
+    ('重新来一杯，喝平衡坚果吧', BRAZIL),
 ])
 def test_restart_command_accepts_one_explicit_order(text, target):
     assert rtc_omni.restart_command(text) == (True, target)
@@ -694,7 +721,7 @@ def test_restart_command_accepts_one_explicit_order(text, target):
 
 @pytest.mark.parametrize('text', [
     '不要重来', '别重开一杯', '要重开吗？', '能重选吗？', '如果重开一杯',
-    '他说这杯重来', '重开一杯，换埃塞和云南', '我想喝云南。',
+    '他说这杯重来', '重开一杯，换柑橘绿茶和杏子红茶', '我想喝杏子红茶。',
 ])
 def test_restart_command_rejects_negation_question_and_multiple_beans(text):
     assert rtc_omni.restart_command(text) is None
@@ -726,16 +753,16 @@ def test_voice_restart_fast_path_and_tool_share_one_receipt(monkeypatch):
 def test_voice_restart_can_start_the_named_bean_immediately(monkeypatch):
     live = prepare(monkeypatch, phase=Phase.DRIPPER, since=2.0)
     arm_restart(live)
-    text = '重开一杯，换埃塞'
+    text = '重开一杯，换柑橘绿茶'
 
     async def run():
         await rtc_omni.committed(live, user(text, revision=4, item='fresh'), connection=None)
-        assert live.choosing_bean is False and live.selected_bean['id'] == ETHIOPIA
+        assert live.choosing_bean is False and live.selected_bean['id'] == WASHED
         assert live.coach.phase == Phase.ACQUIRE and live.coach.powder_added is False and live.epoch == 1
         receipt = live._omni_latest_input['last_operation']
-        assert receipt['operation'] == 'restart_cup' and receipt['bean']['id'] == ETHIOPIA
+        assert receipt['operation'] == 'restart_cup' and receipt['bean']['id'] == WASHED
         assert '选好新豆' in receipt['reply_instruction'] and '滤杯' in receipt['reply_instruction']
-        tool = await rtc_omni.restart_from_tool(live, restart_call(text, text, ETHIOPIA, revision=4))
+        tool = await rtc_omni.restart_from_tool(live, restart_call(text, text, WASHED, revision=4))
         assert tool == receipt
         gate = rtc_omni.GuidanceGate()
         gate.note_input(live, user(text, revision=4, item='fresh'))
@@ -770,24 +797,24 @@ def test_restart_tool_alone_accepts_the_phrase_and_post_grounds_yes(monkeypatch)
     confirmed.coach.pour_count = 1
     confirmed._omni_user_sequence = 1
     rtc_omni.note_bean_output(confirmed, {
-        'type': 'response.utterance', 'text': '这杯已经加粉了，要放弃这杯，重开一杯埃塞吗？',
+        'type': 'response.utterance', 'text': '这杯已经加粉了，要放弃这杯，重开一杯柑橘绿茶吗？',
         'utterance_id': 'ask', 'response_id': 'ask-1'})
     rtc_omni.note_bean_output(confirmed, {
         'type': 'playback.completed', 'utterance_id': 'ask', 'response_id': 'ask-1'})
-    assert confirmed._omni_restart_offer['bean_id'] == ETHIOPIA
+    assert confirmed._omni_restart_offer['bean_id'] == WASHED
     answer = '好'
     confirmed._omni_latest_input = {'text': answer, 'key': (1, 1, 8), 'epoch': 1, 'turn': 'omni:yes',
                                     'connection': None}
     confirmed._omni_user_sequence = 2
 
     async def confirm():
-        result = await rtc_omni.restart_from_tool(confirmed, restart_call(answer, answer, ETHIOPIA, revision=8))
+        result = await rtc_omni.restart_from_tool(confirmed, restart_call(answer, answer, WASHED, revision=8))
         assert result['accepted'] is True and result['operation'] == 'restart_cup'
-        assert result['bean']['id'] == ETHIOPIA and confirmed.epoch == 1
+        assert result['bean']['id'] == WASHED and confirmed.epoch == 1
         assert confirmed.coach.phase == Phase.ACQUIRE and confirmed.coach.powder_added is False
         spoken = await rtc_omni.committed(confirmed, user('好的', revision=9, item='again'), connection=None)
         assert spoken is None
-        assert confirmed.selected_bean['id'] == ETHIOPIA
+        assert confirmed.selected_bean['id'] == WASHED
     asyncio.run(confirm())
 
 
@@ -985,9 +1012,13 @@ def test_voice_fast_path_demonstrates_without_advancing_phase(monkeypatch):
     since = live.coach.phase_since
 
     async def run():
-        await rtc_omni.committed(live, user('你演示一下怎么润湿滤纸。', item='demo-rinse'))
+        event = user('你演示下一步放滤纸。', item='demo-rinse')
+        gate = rtc_omni.GuidanceGate()
+        await rtc_omni.committed(live, event)
+        gate.note_input(live, event)
+        assert gate.checked[rtc_omni.source_key(event)] == gate.phase(live)
     asyncio.run(run())
-    assert sent == [{'type': 'stage_demo', 'stage_id': 'rinse', 'source': 'voice_fast_path'}]
+    assert sent == [{'type': 'stage_demo', 'stage_id': 'place_paper', 'source': 'voice_fast_path'}]
     assert live.coach.phase == Phase.PAPER and live.coach.phase_since == since
 
 
@@ -1044,8 +1075,10 @@ def test_demonstrate_tool_broadcasts_and_leaves_phase_unchanged(monkeypatch):
              'response_id': 'demo', 'arguments': {'stage_id': 'current', 'reason': '再看一遍'}}
 
     async def run():
-        result = await rtc_omni.GuidanceGate().dispatch_tool(live, event, connection=None)
+        gate = rtc_omni.GuidanceGate()
+        result = await gate.dispatch_tool(live, event, connection=None)
         assert result['ok'] is True and result['stage_id'] == 'rinse'
+        assert gate.checked[(1, 1, 7)] == gate.phase(live)
         assert result['note'] == (
             '你自己已在屏幕上开始演示该手冲动作，请用第一人称简短口头配合讲解，例如“我这就给你演示一下……”，'
             '不要用第三人称说“让小熊演示”，也不要说自己没法演示。')
@@ -1128,13 +1161,35 @@ def test_native_dose_question_before_grounds_has_current_recipe_answer(monkeypat
         source = event['source_identity']
         result = await gate.dispatch_tool(live, {'type': 'response.tool.call', **source,
             'name': rtc_omni.TOOL_NAME, 'arguments': {}}, connection=None)
-        assert result['phase'] == 'paper' and result['dose_grams'] == 20
-        assert result['reply_instruction'] == '直接简短回复：本杯配方用20克咖啡粉。'
+        assert result['phase'] == 'paper' and result['dose_grams'] == 15
+        assert result['reply_instruction'] == '直接简短回复：本杯配方用15克咖啡粉。'
         base = {'type': 'response.utterance', **source}
-        assert not gate.allow(live, {**base, 'response_id': 'wrong-number', 'text': '十五克就可以。'})
-        assert gate.allow(live, {**base, 'response_id': 'recipe', 'text': '本杯配方用二十克咖啡粉。'})
+        assert not gate.allow(live, {**base, 'response_id': 'wrong-number', 'text': '二十克就可以。'})
+        assert gate.allow(live, {**base, 'response_id': 'recipe', 'text': '本杯配方用十五克咖啡粉。'})
 
     asyncio.run(run())
+
+
+def test_state_prompt_and_instruction_use_the_live_recipe(monkeypatch):
+    live = prepare(monkeypatch, phase=Phase.GROUNDS)
+    live.coach.recipe = Recipe(
+        dose_grams=18, water_temperature_c=92, total_water_grams=300,
+        pour_water_grams=(60, 140, 100), total_duration_seconds=180,
+        grind='中细研磨', water_flow='中水流', dripper='V60滤杯',
+        filter_paper='Mola滤纸')
+    view = rtc_omni.state(live)
+    assert view['dose_grams'] == 18
+    assert view['pour_water_grams'] == [60, 140, 100]
+    assert view['pour_targets_grams'] == [60, 200, 300]
+    assert view['water_temperature_c'] == 92
+    assert view['total_water_grams'] == 300
+    assert view['total_duration_seconds'] == 180
+    assert view['recipe'] == {key: view[key] for key in view['recipe']}
+    assert '18克咖啡粉' in rtc_omni.brew_instruction(live)
+    prompt = rtc_omni.configuration(live)['session']['system_prompt']
+    assert '本杯固定18克咖啡粉、92°C水、总300克' in prompt
+    assert '三段60/140/100克' in prompt
+    assert '总时长3分内' in prompt
 
 
 def test_stage_report_with_followup_can_commit_after_state_read(monkeypatch):
@@ -1184,8 +1239,9 @@ def test_unknown_visual_question_has_grounded_answer_without_tool_call(monkeypat
 
 def test_system_prompt_is_first_person_xiaoxiong():
     config = rtc_omni.configuration(session())['session']
-    assert config['assistant_name'] == '小熊'
-    assert config['assistant_aliases'] == ['咖啡大师小熊', '咖啡师']
+    assert config['assistant_name'] == ''
+    assert config['assistant_aliases'] == []
+    assert '小熊' in config['custom_words']
     prompt = config['system_prompt']
     assert '你是小熊（咖啡大师小熊）' in prompt
     assert '屏幕上正在做手冲动作的3D小熊就是你自己' in prompt
@@ -1227,26 +1283,26 @@ def test_accepts_just_heard_fruity_recommendation_once(reply, basis):
         rtc_omni.note_bean_output(live, {
             'type': 'response.utterance', 'utterance_id': 'offer', 'response_id': 'r-offer',
             'epoch': 1, 'configuration_revision': 2, 'input_revision': 11,
-            'text': '那试试埃塞俄比亚耶加雪啡吧，莓果和樱桃的香气特别突出。'})
+            'text': '那试试水洗埃塞俄比亚吧，莓果和樱桃的香气特别突出。'})
         rtc_omni.note_bean_output(live, {'type': 'playback.completed', 'response_id': 'r-offer',
                                          'utterance_id': 'offer'})
         await accepted_semantic_input(live, reply)
-        call = native_selection_tool(reply, bean_id=ETHIOPIA)
+        call = native_selection_tool(reply, bean_id=WASHED)
         if basis:
             call['arguments']['basis'] = basis
         receipt = await rtc_omni.choose_from_tool(live, call)
         assert receipt['accepted'] and receipt['phase'] == 'acquire'
         assert await rtc_omni.choose_from_tool(live, call) == receipt
     asyncio.run(run())
-    assert chosen == [ETHIOPIA]
+    assert chosen == [WASHED]
 
 
 @pytest.mark.parametrize('reply,candidate,target,detail', [
-    ('我们试试吧。', None, ETHIOPIA, 'no_current_heard_recommendation'),
-    ('我们试试吧。', ETHIOPIA, YUNNAN, 'recommendation_target_mismatch'),
-    ('我们下次再试试吧。', ETHIOPIA, ETHIOPIA, 'no_present_assent'),
-    ('还是先别试了。', ETHIOPIA, ETHIOPIA, 'no_present_assent'),
-    ('我想试试别的。', ETHIOPIA, ETHIOPIA, 'no_present_assent'),
+    ('我们试试吧。', None, WASHED, 'no_current_heard_recommendation'),
+    ('我们试试吧。', WASHED, NATURAL, 'recommendation_target_mismatch'),
+    ('我们下次再试试吧。', WASHED, WASHED, 'no_present_assent'),
+    ('还是先别试了。', WASHED, WASHED, 'no_present_assent'),
+    ('我想试试别的。', WASHED, WASHED, 'no_present_assent'),
 ])
 def test_semantic_assent_rejections_explain_the_failed_check(reply, candidate, target, detail):
     live, chosen = semantic_live()

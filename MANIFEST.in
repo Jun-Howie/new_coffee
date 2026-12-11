@@ -3,6 +3,7 @@ recursive-include src *.py *.js *.css *.html *.json *.jpg *.png *.glb *.mjs *.wa
 recursive-include src/coffee_helper/static/stage-webgpu *
 prune src/coffee_helper/static/audio-codecs
 prune src/coffee_helper/static/assets
-recursive-include scripts *.py *.mjs
+recursive-include scripts *.py *.mjs *.sh
+recursive-include models *.onnx
 recursive-include tests *.py *.mjs
 global-exclude *.pyc

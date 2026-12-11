@@ -35,6 +35,7 @@ export class RTCVoice {
     this.current = null; this.serial = 0; this.status = 'idle'; this.muted = false; this.session = null;
     this.videoRoi = null;
     this.recoveryAttempts = 0;
+    this.lastError = null;
   }
   setVideoRoi(box) {
     this.videoRoi = Array.isArray(box) ? [...box] : null;
@@ -80,6 +81,14 @@ export class RTCVoice {
     this.stop('idle');
     const token = {serial: ++this.serial, controller: new AbortController(), stream: null, client: null, unsubscribe: [], chat: new Map()};
     this.current = token; this.muted = false; this.show('connecting');
+    // Dynamic module loading used to begin only after the camera/session setup
+    // had finished.  Start it under the same user gesture as the microphone so
+    // start() can reuse the in-flight promise instead of paying that cost later.
+    if (this.config) {
+      try {token.sdk = Promise.resolve(this.loadClient());}
+      catch (error) {token.sdk = Promise.reject(error);}
+      token.sdk.catch(() => {});
+    }
     try {
       const pending = this.config && this.media?.getUserMedia
         ? this.media.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false}, video: false})
@@ -102,7 +111,10 @@ export class RTCVoice {
     return new URL(`/api/live/${encodeURIComponent(session)}/rtc`, origin.origin).href;
   }
   async start(session, sessionConfig, prepared = null, opening = null, cameraTrack = null) {
-    if (this.session?.id !== session) this.recoveryAttempts = 0;
+    if (this.session?.id !== session) {
+      this.recoveryAttempts = 0;
+      this.workflowRefreshes = 0;
+    }
     this.session = {id: session, config: sessionConfig, opening, cameraTrack};
     const token = prepared && this.current === prepared ? prepared : this.prepare();
     token.session = session;
@@ -110,7 +122,8 @@ export class RTCVoice {
       if (typeof session !== 'string' || !session || session.length > 256 || !sessionConfig || typeof sessionConfig !== 'object' || Array.isArray(sessionConfig)) throw Error('Missing RTC session');
       if (!this.config || this.config.provider !== 'omni') throw Error('Omni voice is not configured');
       const endpoint = this.relayEndpoint(session);
-      const [sdk, stream] = await this.operation(token, null, this.timeoutMs, () => Promise.all([this.loadClient(), token.media]));
+      const [sdk, stream] = await this.operation(token, null, this.timeoutMs,
+        () => Promise.all([token.sdk || this.loadClient(), token.media]));
       const track = stream.getAudioTracks()[0];
       if (!track || track.readyState === 'ended') throw Error('Microphone unavailable');
       token.monitor = this.watchInput?.(track, state => {token.inputAvailable = state?.available === true;});
@@ -126,6 +139,8 @@ export class RTCVoice {
       if (this.muted) track.enabled = false;
       const listen = (name, callback) => token.unsubscribe.push(client.on(name, callback));
       listen('omniEvent', event => {
+        // Recovery text is caption-only here. All audible speech remains owned
+        // by the duplex model's response audio track.
         if (this.valid(token) && (event.type === 'coffee.reply.pending' || event.type === 'coffee.reply.blocked' ||
             event.type === 'response.utterance' && event.coffee_turn)) this.onReplyEvent(event);
       });
@@ -143,7 +158,7 @@ export class RTCVoice {
         if (this.valid(token) && typeof event?.text === 'string' && event.text) this.userCaption(token, event.text, event.text !== token.latestUserCaption);
       });
       listen('closed', event => this.closed(token, event));
-      listen('error', event => {if (this.current === token && !event?.recoverable) this.fail(token);});
+      listen('error', event => {if (this.current === token && !event?.recoverable) {this.lastError = event?.message || 'omni_error'; this.fail(token);}});
       listen('lipsyncTrack', ({track: output}) => {
         if (!this.valid(token)) return;
         try {token.outputRelease?.(); token.outputRelease = this.recordOutput(output);} catch (_) {}
@@ -154,9 +169,16 @@ export class RTCVoice {
         try {this.onLipFrame(frame);} catch (_) {}
       });
       listen('audioStart', () => {if (this.valid(token)) {token.speaking = true; this.show(this.muted ? 'muted' : 'speaking');}});
-      listen('audioEnd', () => {if (this.valid(token)) {token.speaking = false; token.playbackActive = false; this.show(this.muted ? 'muted' : 'connected');}});
+      listen('audioEnd', () => {if (this.valid(token)) {
+        token.speaking = false; token.playbackActive = false;
+        // playback.clear may emit audioEnd while the WMP2 handshake is still
+        // pending. Only client.connect() is allowed to leave "connecting".
+        if (token.connected) this.show(this.muted ? 'muted' : 'connected');
+      }});
       const video = sessionConfig.videoEnabled === true ? cameraTrack : false;
-      const connected = await this.operation(token, null, Math.max(this.timeoutMs, 120000), () => Promise.resolve(client.connect({audio: track, video})).then(info => {
+      const deferVideo = sessionConfig.deferVideoUntilBean === true && !!video;
+      const connectOptions = deferVideo ? {audio: track, video, deferVideo: true} : {audio: track, video};
+      const connected = await this.operation(token, null, Math.max(this.timeoutMs, 120000), () => Promise.resolve(client.connect(connectOptions)).then(info => {
         if (!this.valid(token)) {try {Promise.resolve(client.disconnect()).catch(() => {});} catch (_) {}}
         return info;
       }));
@@ -165,7 +187,8 @@ export class RTCVoice {
       if (this.muted) client.setInputMuted(true);
       this.show(this.muted ? 'muted' : token.speaking ? 'speaking' : 'connected');
       return true;
-    } catch (_) {
+    } catch (error) {
+      this.lastError = error?.message || String(error);
       if (this.current === token) this.fail(token);
       return false;
     }
@@ -177,7 +200,7 @@ export class RTCVoice {
       for (let attempt = 0; attempt < 7; attempt++) {
         try {
           data = await this.request(`/api/live/${encodeURIComponent(token.session)}/rtc/token`,
-            {method: 'POST', signal: scopedSignal, timeout: this.timeoutMs});
+            {method: 'POST', cache: 'no-store', signal: scopedSignal, timeout: this.timeoutMs});
           break;
         } catch (error) {
           const retryGateway = error.status === 502 && gatewayFailures++ < 2;
@@ -194,10 +217,12 @@ export class RTCVoice {
           });
         }
       }
-      const secret = data?.client_secret, now = this.now() / 1000;
+      const secret = data?.client_secret, sessionId = data?.session_id, now = this.now() / 1000;
       if (typeof secret?.value !== 'string' || !secret.value.trim() || /\s/.test(secret.value) || secret.value.length > 8192 ||
+          typeof sessionId !== 'string' || !sessionId.trim() || /\s/.test(sessionId) || sessionId.length > 256 ||
           !Number.isFinite(secret.expires_at) || secret.expires_at <= now || secret.expires_at > now + 3600)
         throw Error('Invalid short-lived credential');
+      token.platformSessionId = sessionId;
       return secret.value;
     });
   }
@@ -283,11 +308,27 @@ export class RTCVoice {
   closed(token, event) {
     if (this.current !== token) return;
     const transient = event?.byUser !== true &&
-      ([1006, 1012, 1013, 4408].includes(event?.code) ||
+      ([1001, 1006, 1012, 1013, 4401, 4408].includes(event?.code) ||
        event?.code === undefined && event?.reason === 'transport' &&
        event?.recoverable === true && event?.recoveryAction === 'retry_connection');
-    if (token.connected && transient && (this.recoveryAttempts || 0) < 2) {
-      this.recoveryAttempts = (this.recoveryAttempts || 0) + 1;
+    // 1013 is the platform's explicit pre-exchange retry signal. It may arrive
+    // before client.connect() resolves, so there is no connected token yet.
+    // All other startup failures remain terminal. A retry creates a new client
+    // and calls tokenProvider again; the consumed local relay handle is never
+    // reused. Clear an older resume promise first so an immediate onRecovery
+    // callback cannot accidentally return the connection that is being torn
+    // down instead of starting the next bounded attempt.
+    const earlyPlatformRetry = !token.connected && event?.byUser !== true &&
+      [1001, 1013, 4401].includes(event?.code);
+    const workflowRefresh = token.connected && event?.code === 1012 &&
+      event?.reason === 'workflow_registry_refresh';
+    const retryAllowed = workflowRefresh
+      ? (this.workflowRefreshes || 0) < 24
+      : (this.recoveryAttempts || 0) < 2;
+    if ((token.connected && transient || earlyPlatformRetry) && retryAllowed) {
+      if (workflowRefresh) this.workflowRefreshes = (this.workflowRefreshes || 0) + 1;
+      else this.recoveryAttempts = (this.recoveryAttempts || 0) + 1;
+      if (earlyPlatformRetry && this.resumePending) this.resumePending = null;
       this.pause();
       try {this.onRecovery();} catch (_) {}
       return;
@@ -325,5 +366,8 @@ export class RTCVoice {
     this.current.client.setInputMuted(this.muted);
     if (this.muted) {try {this.onLipFrame?.({utteranceId: null, blendshapes: null});} catch (_) {}}
     this.show(this.muted ? 'muted' : this.current.speaking ? 'speaking' : 'connected');
+  }
+  resumeMedia() {
+    try {return Promise.resolve(this.current?.client?.resumeMedia?.()).catch(() => false);} catch (_) {return Promise.resolve(false);}
   }
 }

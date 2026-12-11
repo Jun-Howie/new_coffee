@@ -96,10 +96,36 @@ def test_three_pours_timers_and_explicit_finish():
     assert coach.phase==Phase.WAIT and coach.deadline==35
     coach.observe(observation(10,visible='occluded',flow='unknown'))
     coach.tick(35); assert coach.phase==Phase.NEXT
-    pour(coach,36,40); assert coach.phase==Phase.BETWEEN
-    coach.manual('next_ready',43); pour(coach,44,48); coach.tick(78)
+    pour(coach,36,40); assert coach.phase==Phase.NEXT
+    pour(coach,44,48); coach.tick(78)
     assert coach.pour_count==3 and coach.phase==Phase.DRAIN and coach.timed_completion
     coach.manual('finish',79); assert coach.phase==Phase.DONE
+
+
+def test_authoritative_recipe_and_runtime_budget_are_in_snapshot():
+    recipe=Recipe()
+    assert (recipe.pours,recipe.dose_grams,recipe.water_temperature_c,
+            recipe.total_water_grams,recipe.pour_water_grams)==(3,15,90,240,(50,120,70))
+    assert (recipe.bloom_seconds,recipe.total_duration_seconds)==(20,150)
+    assert (recipe.grind,recipe.water_flow,recipe.dripper,recipe.filter_paper)==(
+        '细研磨','大水流','V60陶瓷滤杯','Mola低速滤纸')
+    assert recipe.wait_between_pours is False
+
+    coach=Coach(recipe)
+    snapshot=coach.snapshot()
+    assert snapshot['recipe']['pour_water_grams']==[50,120,70]
+    assert snapshot['recipe']['pour_targets_grams']==[50,170,240]
+    assert snapshot['max_brew_seconds']==150
+    assert snapshot['brew_started_at'] is snapshot['brew_remaining_seconds'] is None
+
+    coach.phase=Phase.FIRST;coach.powder_added=True
+    coach.observe(observation(10,flow='yes'));coach.observe(observation(11,flow='yes'))
+    snapshot=coach.snapshot()
+    assert snapshot['brew_started_at']==10
+    assert snapshot['brew_remaining_seconds']==149
+    coach.tick(161)
+    assert coach.snapshot()['brew_remaining_seconds']==0
+    assert coach.phase is not Phase.DONE
 
 
 def test_rinse_advice_budget_and_movement():
@@ -169,23 +195,24 @@ def test_stage_display_requires_login_and_keeps_the_live_entry(app_env):
 def test_websocket_and_http_session_lifecycle(app_env):
     client,login,server,_=app_env; reply=login()
     with client.websocket_connect('wss://testserver/ws',headers={'Origin':'https://testserver','Cookie':'coffee_session='+client.cookies.get('coffee_session')}) as ws:
-        ws.send_json({'type':'start','csrf':reply.json()['csrf'],'bean_id':'ethiopia_74110','pours':3})
+        ws.send_json({'type':'start','csrf':reply.json()['csrf'],'bean_id':'ethiopia_bensa_washed_74158','pours':3})
         assert ws.receive_json()['type']=='ready'
         ws.send_json({'type':'stop'})
-    result=client.post('/api/live/start',json={'pours':3,'bean_id':'ethiopia_74110'}).json(); identifier=result['session']
+    result=client.post('/api/live/start',json={'pours':3,'bean_id':'ethiopia_bensa_washed_74158'}).json(); identifier=result['session']
     assert client.delete('/api/live/'+identifier).status_code==200
     assert identifier not in server.http_lives
 
 
-def test_fullscreen_stage_defaults_to_the_original_two_pours_and_thirty_second_bloom(app_env):
+def test_fullscreen_stage_ignores_client_recipe_and_uses_authoritative_recipe(app_env):
     client, login, server, _ = app_env
     login()
     response = client.post('/api/live/start', json={
         'stage_live': True, 'source': 'camera', 'experience': True, 'voice_transport': 'rtc',
+        'pours': 2, 'bloom': 30,
     })
     assert response.status_code == 200
     identifier = response.json()['session']
-    assert server.http_lives[identifier].live.coach.recipe == Recipe(pours=2, bloom_seconds=30)
+    assert server.http_lives[identifier].live.coach.recipe == Recipe()
     assert client.delete('/api/live/'+identifier).status_code == 200
 
 
@@ -286,6 +313,9 @@ def test_native_projection_reports_preparation_and_counts_pours_only_after_stop(
     assert coach.rinsed and coach.quality_confirmed and coach.disposal_confirmed
     assert [(s['pours'], s['completed_pours'], s['active_pour']) for s in snapshots] == [
         (0, 0, None), (1, 0, 1), (1, 1, None), (2, 1, 2), (2, 2, None), (3, 2, 3), (3, 3, None),
+    ]
+    assert [s['phase'] for s in snapshots] == [
+        'first_pour','pouring','wait','pouring','next_pour','pouring','drawdown',
     ]
 
 

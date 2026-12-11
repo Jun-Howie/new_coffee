@@ -448,11 +448,14 @@ export function createBrewStage(host, {
 
   function applyMoodGesture() {
     if (!scene) return;
+    scene.setLipsyncTrack?.(lipsyncTrack);
+    scene.setSpeaking?.(speakingLevel > 0);
+    applyPendingLip();
     const map = {
       listening: 'Listen', alert: 'Listen',
       happy: 'Nod', excited: 'Wave', playful: 'Wave', warm: 'Idle',
     };
-    const active = Boolean(action || flight);
+    const active = Boolean(action || flight || speakingLevel > 0);
     scene.gesture?.(active ? 'Idle' : (map[mood] ?? 'Idle'));
   }
 
@@ -626,8 +629,7 @@ export function createBrewStage(host, {
       }
 
       // Check completion (non-continuous actions settle cleanly into breathing idle).
-      const continuousWait = !currentStageOptions.singlePass
-        && ['bloom', 'wait_level', 'drawdown'].includes(action.stageId);
+      const continuousWait = action.stageId === 'bloom' || action.stageId === 'wait_level' || action.stageId === 'drawdown';
       if (mapped.done && !continuousWait) {
         const finished = action;
         action = null;
@@ -830,9 +832,6 @@ export function createBrewStage(host, {
     paperSeatOffset = computePaperSeatOffset(scene.stageKit, scene.THREE);
     currentWorld = targetWorldState('idle', { mode: 'hold', ...recipe, paperSeatOffset });
     applyUtensilPosesToScene(scene.stageKit, currentWorld.poses, currentWorld.contents);
-    scene.setLipsyncTrack?.(lipsyncTrack);
-    scene.setSpeaking?.(speakingLevel > 0);
-    applyPendingLip();
     applyMoodGesture();
     ensureLoop();
     const info = { renderer: rendererKind };
@@ -920,7 +919,7 @@ export function createBrewStage(host, {
     const samePour = prevStageId === 'pour' && stageId === 'pour' && previousRound === spec.round;
     const livePour = stageId === 'pour' && Number.isFinite(options.observedPourSeconds);
     const joinsDemo = livePour && samePour && mode === 'play' && options.startFrom === 'mid_flow'
-      && !currentStageOptions.singlePass && currentStageOptions.mode === 'play' && currentStageOptions.startFrom === 'begin';
+      && currentStageOptions.mode === 'play' && currentStageOptions.startFrom === 'begin';
     if (joinsDemo && action?.stageId === 'pour') {
       // Flow detection can arrive while the tutor is already demonstrating
       // this round. Keep the take running and repeat its middle from here.
@@ -1180,6 +1179,51 @@ export function createBrewStage(host, {
     return startFlightTo(nextPoses, { speed, targetFormation: formation });
   }
 
+  const PRESENTABLE_UTENSILS = new Set(['kettle', 'carafe', 'dripper', 'paper']);
+
+  async function presentUtensil(utensil, { duration = 2.4, highlight: pulse = true } = {}) {
+    if (!PRESENTABLE_UTENSILS.has(utensil)) return { reason: 'unsupported', utensil };
+    await ready;
+    if (disposed) return { reason: 'disposed', utensil };
+    if (currentStageId !== 'idle' || flight) {
+      await enterStage('idle', { transition: 'instant', mode: 'hold' });
+      if (disposed) return { reason: 'disposed', utensil };
+    }
+    const token = ++runToken;
+    stopActiveAction('replaced');
+    const dur = Number(duration) > 0.6 ? Number(duration) : 2.4;
+    const settledWorld = targetWorldState('idle', { ...recipe, mode: 'hold', paperSeatOffset });
+    scene?.blendPose?.(0.22);
+    if (pulse) highlight(utensil, { selection: true });
+    const completion = new Promise(resolve => {
+      action = {
+        stageId: 'idle',
+        startedMs: now(),
+        lessonStep: 'present_utensil',
+        context: { persistentMode: true, carafeOnMat: true, utensil, duration: dur },
+        duration: dur,
+        offset: 0,
+        elapsed: 0,
+        waitElapsed: 0,
+        loopWindow: null,
+        loopTake: null,
+        stopTime: null,
+        looping: false,
+        loopClock: null,
+        exitElapsed: null,
+        exitFrom: null,
+        round: 1,
+        settledWorld,
+        expectedCarafeMl: 0,
+        insetContinuous: false,
+        resolve: result => resolve({ ...result, utensil }),
+      };
+    });
+    action.completion = completion;
+    ensureLoop();
+    return token === runToken ? completion : { reason: 'replaced', utensil };
+  }
+
   function highlight(target, options) {
     return Boolean(scene?.highlight?.(target, options));
   }
@@ -1213,12 +1257,12 @@ export function createBrewStage(host, {
 
   function setLipsyncTrack(track) {
     lipsyncTrack = track?.readyState === 'ended' ? null : track;
-    scene?.setLipsyncTrack?.(lipsyncTrack);
+    applyMoodGesture();
   }
 
   function setSpeaking(level) {
     speakingLevel = Math.max(0, Math.min(1, Number(level) || 0));
-    scene?.setSpeaking?.(speakingLevel > 0);
+    applyMoodGesture();
   }
 
   function applyPendingLip() {
@@ -1302,6 +1346,7 @@ export function createBrewStage(host, {
     replay,
     reset,
     repositionUtensils,
+    presentUtensil,
     highlight,
     pulseHighlight: highlight,
     setInset,

@@ -8,7 +8,8 @@ from coffee_helper.domain import Coach, Observation, Phase
 
 @pytest.mark.parametrize('text,name', [
     ('你看一下滤纸湿了吗？', 'paper'), ('滤纸有没有润湿', 'paper'),
-    ('咖啡粉已经加上了吗', 'grounds'), ('滤杯放回去了吗', 'assembly'),
+    ('咖啡粉已经加上了吗', 'grounds'), ('你再看一下，我有没有倒入咖啡粉？', 'grounds'),
+    ('滤杯放回去了吗', 'assembly'),
     ('水位降下来了吗', 'surface'), ('滴完了吗', 'finish'),
 ])
 def test_questions(text, name):

@@ -5,13 +5,19 @@ import secrets
 from .beans import BEANS
 
 OPENING = '今天想喝什么咖啡啊？'
-CATALOG = '今天有三支：埃塞俄比亚耶加雪啡、云南孟连卡蒂姆、哥伦比亚圣洁庄园卡杜拉。'
-ALIASES = (
-    ('埃塞俄比亚', '埃塞', '耶加雪啡', '耶加', '74110', '七四一一零', '第一支', '第一款', '第一种', '第1支', '第1款', '第1种', '一号', '1号'),
-    ('云南', '云南孟连', '孟连', '卡蒂姆', '第二支', '第二款', '第二种', '第2支', '第2款', '第2种', '二号', '2号'),
-    ('哥伦比亚', '哥伦比亚圣洁庄园', '哥伦', '圣洁庄园', '卡杜拉', '第三支', '第三款', '第三种', '第3支', '第3款', '第3种', '三号', '3号'),
+CATALOG = '今天有三支：' + '、'.join(
+    f"{bean['name']}（{bean['productName']}）" for bean in BEANS) + '。'
+ALIASES = tuple(tuple(dict.fromkeys((
+    bean['name'], bean['productName'], bean.get('productNameEn', ''), *(bean.get('aliases') or ())
+))) for bean in BEANS)
+PREFERENCES = (
+    (0, ('柑橘', '柚子', '绿茶', '明亮', '清爽', '水洗')),
+    (1, ('杏子', '杏桃', '甜橙', '红茶', '甜感', '日晒')),
+    (2, ('果脯', '坚果', '红糖', '低酸', '平衡', '蜜处理')),
 )
-ALIASES = tuple((bean['name'], *names) for bean, names in zip(BEANS, ALIASES))
+ETHIOPIA_CLARIFICATION = (
+    '有水洗埃塞俄比亚（柑橘绿茶）和日晒埃塞俄比亚（杏子红茶），请选择水洗或日晒。'
+)
 
 
 def interpret(text, proposed=None):
@@ -21,15 +27,23 @@ def interpret(text, proposed=None):
     text = text.strip()
     if re.search(r'[“”"「」《》]|他说|她说|你说|如果|假如|以后|等会|明天|先别|不要|不想|不喝|不选|不需要|没选|还没', text):
         return None, None, fallback(text)
-    ids = [index for index, names in enumerate(ALIASES) if any(name in text for name in names)]
+    folded = text.casefold()
+    ids = [index for index, names in enumerate(ALIASES)
+           if any(name and name.casefold() in folded for name in names)]
+    if (not ids and re.search(r'埃塞(?:俄比亚)?|西达摩|班莎|74158|七四一五八', text)
+            and not re.search(r'水洗|日晒|柑橘绿茶|杏子红茶|邦比|基拉卡|washed|natural|第一|第二|一号|二号',
+                              text, re.IGNORECASE)):
+        return None, None, ETHIOPIA_CLARIFICATION
     question = bool(re.search(r'[?？]|怎么样|什么|哪|区别|介绍|推荐|好喝|适合|有没有|能不能', text))
     if len(ids) == 1 and not question:
         index = ids[0]
         aliases = '|'.join(re.escape(name) for name in sorted(ALIASES[index], key=len, reverse=True))
-        direct = (r'(?:那|好[的啊]?[,，]?)?(?:我)?(?:就)?'
-                  r'(?:想喝|想选|想要|要|选|来|喝|试试|尝尝)?(?:一杯|一支|一款)?'
-                  r'(?:' + aliases + r')(?:咖啡豆|咖啡|这支|这款)?(?:吧|啊|呀|就好|好了|了)?[。！!]*')
-        if re.fullmatch(direct, text):
+        direct = (r'(?:那|好[的啊]?[,，]?)?(?:我们|咱们|我)?(?:今天|这次|这回|现在)?(?:就)?'
+                  r'(?:想喝|想选|想要|想试试|想尝尝|想试一下|想尝一下|选择|选用|要|选|来|喝|试试|试一下|尝尝|尝一下)?'
+                  r'(?:这个|这支|这款|一杯|一支|一款|一包)?'
+                  r'(?:' + aliases + r')(?:(?:吧|啊|呀)?[，,、的\s]*(?:' + aliases + r'))?'
+                  r'(?:这支|这款|这个)?(?:的)?(?:咖啡豆|豆子|咖啡|这支|这款)?(?:吧|啊|呀|就好|好了|了)?[。！!]*')
+        if re.fullmatch(direct, text, re.IGNORECASE):
             return BEANS[index]['id'], None, None
     if proposed and re.fullmatch(r'(?:好[的啊]?[,，]?)?(?:就)?(?:这支|这款|这个|它)(?:吧|了|可以)?[。！!]*|(?:好|好的|可以|就这样)[。！!]*', text):
         return proposed, None, None
@@ -38,8 +52,7 @@ def interpret(text, proposed=None):
     if len(ids) == 1:
         bean = BEANS[ids[0]]
         return None, bean['id'], bean['name']+'有'+ '、'.join(bean['tastingNotes'])+'风味。想试这支吗？'
-    preferences = [(0, ('莓果', '果香', '樱桃', '蔓越莓')), (1, ('花香', '茶香', '绿茶', '白兰花')), (2, ('可可', '巧克力', '红糖', '黄桃'))]
-    matches = [index for index, names in preferences if any(name in text for name in names)]
+    matches = [index for index, names in PREFERENCES if any(name in text for name in names)]
     if len(matches) == 1:
         bean = BEANS[matches[0]]
         return None, bean['id'], '可以试试'+bean['name']+'，它有'+ '、'.join(bean['tastingNotes'])+'风味。今天选这支吗？'
@@ -73,7 +86,8 @@ def conversation_reply(candidate, text, context=()):
 
 def safe_fallback_proposal(text, proposal):
     """A known coffee preference can survive a model outage; a refusal cannot."""
-    return bool(proposal and re.search(r'咖啡|豆|推荐|风味|果香|花香|茶香|可可|巧克力', text)
+    return bool(proposal and re.search(
+                r'咖啡|豆|推荐|风味|柑橘|柚子|绿茶|杏子|杏桃|甜橙|红茶|果脯|坚果|红糖|低酸|平衡', text)
                 and not re.search(r'不(?:想|要)?喝|不选|先别|不需要|累|疲惫|难过|被哄|休息|歇|香草丝绒', text))
 
 

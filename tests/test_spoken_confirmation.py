@@ -5,7 +5,7 @@ import pytest
 
 from coffee_helper import rtc_omni
 from coffee_helper.domain import Coach, Observation, Phase, Recipe
-from coffee_helper.spoken_confirmation import report
+from coffee_helper.spoken_confirmation import next_instruction, report
 
 
 def state(coach):
@@ -38,7 +38,10 @@ def test_complete_reported_brew_works_without_camera():
     assert coach.phase is Phase.NEXT
     coach.tick(40)
     assert coach.confirm_spoken('pour_ended', turn_id='round2', round_number=2)
-    assert coach.phase is Phase.DRAIN and coach.drain_deadline == 70
+    assert coach.phase is Phase.NEXT
+    coach.tick(41)
+    assert coach.confirm_spoken('pour_ended', turn_id='round3', round_number=3)
+    assert coach.phase is Phase.DRAIN and coach.drain_deadline == 71
     assert confirm(coach, 'brew_finished')
     assert coach.phase is Phase.DONE
     assert coach.history == [] and coach.last_observed == -1
@@ -115,16 +118,53 @@ def test_completion_never_overrides_inflight_or_pending_water():
     assert not confirm(coach,'brew_finished')
 
 
-def test_zero_bloom_and_middle_round_use_existing_timers():
+def test_zero_bloom_and_middle_round_continue_directly():
     coach=Coach(Recipe(pours=3,bloom_seconds=0))
     coach.phase=Phase.FIRST
     coach.powder_added=True
     assert coach.confirm_spoken('pour_ended',turn_id='one',round_number=1)
     assert coach.phase is Phase.NEXT
     assert coach.confirm_spoken('pour_ended',turn_id='two',round_number=2)
+    assert coach.phase is Phase.NEXT
+    assert coach.confirm_spoken('pour_ended',turn_id='three',round_number=3)
+    assert coach.phase is Phase.DRAIN
+
+
+def test_explicit_compatibility_recipe_can_keep_surface_gate():
+    coach=Coach(Recipe(pours=3,bloom_seconds=0,wait_between_pours=True))
+    coach.phase=Phase.NEXT
+    coach.powder_added=True
+    coach.pour_count=1
+    assert coach.confirm_spoken('pour_ended',turn_id='two',round_number=2)
     assert coach.phase is Phase.BETWEEN
     assert confirm(coach,'surface_low')
     assert coach.phase is Phase.NEXT
+
+
+def test_recipe_measurements_drive_spoken_instructions():
+    coach=Coach(Recipe(pours=2,dose_grams=18,water_temperature_c=92,
+                       total_water_grams=300,pour_water_grams=(60,240),
+                       bloom_seconds=25,total_duration_seconds=180,
+                       water_flow='测试大水流'))
+    coach.phase=Phase.GROUNDS
+    assert '18克咖啡粉' in next_instruction(coach)
+    coach.phase=Phase.FIRST
+    first=next_instruction(coach)
+    assert '测试大水流' in first and '60克水' in first and '92°C' in first
+    assert '均匀注水' in first and '画圈' not in first
+    coach.phase=Phase.WAIT
+    assert '25秒闷蒸' in next_instruction(coach)
+    coach.phase=Phase.NEXT;coach.pour_count=1
+    second=next_instruction(coach)
+    assert '240克水' in second and '累计到300克' in second
+    coach.phase=Phase.DRAIN
+    finish=next_instruction(coach)
+    assert '300克水' in finish and '180秒' in finish
+
+    authoritative=Coach()
+    authoritative.phase=Phase.NEXT;authoritative.pour_count=2
+    third=next_instruction(authoritative)
+    assert '水流更大、更快' in third and '70克水' in third and '累计到240克' in third
 
 
 @pytest.mark.parametrize('phase', (Phase.RINSE, Phase.DISCARD))
@@ -460,6 +500,14 @@ def test_live_negative_and_question_guards_stay_rejected(text):
     ('因为你是会的嘛，所以你跑的会比较快。啊，我已经认识滤纸了。', 'rinse', ('paper_rinsed', None)),
     ('好了，我们第二轮做水结束了，小熊。', 'next_pour', ('pour_ended', 2)),
     ('嗯，其实是能识别到的。小熊，我们其实做做完第二轮水了，接下来要做什么？', 'next_pour', ('pour_ended', 2)),
+    ('绿杯已经放好了。', 'dripper', ('dripper_placed', None)),
+    ('分香壶和绿杯架好了。', 'dripper', ('dripper_placed', None)),
+    ('绿纸放好了。', 'paper', ('paper_placed', None)),
+    ('我已经倒掉润湿水了。', 'discard_rinse', ('rinse_discarded', None)),
+    ('我开始第一段注水了。', 'first_pour', ('pour_started', 1)),
+    ('我开始第二轮注水了。', 'next_pour', ('pour_started', 2)),
+    ('第一段注水停水了。', 'pouring', ('pour_ended', 1)),
+    ('已经滴滤完成可以出杯了。', 'drawdown', ('brew_finished', None)),
 ])
 def test_asr_shells_homophones_and_chat_prefix(text, phase, expected):
     assert report(text, phase) == expected

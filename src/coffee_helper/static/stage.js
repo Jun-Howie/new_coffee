@@ -1,5 +1,5 @@
 const host = document.getElementById('stage');
-const recipe = {grams: 20, rounds: 3, bloomSeconds: 20};
+const recipe = {grams: 15, rounds: 3, bloomSeconds: 20};
 let current = null;
 
 function pause(seconds, signal) {
@@ -51,7 +51,6 @@ async function playDisplay(run) {
     await step('pour', {round: 1});
     await step('bloom', {}, recipe.bloomSeconds);
     await step('pour', {round: 2});
-    await step('wait_level', {round: 3}, 12);
     await step('pour', {round: 3});
     await step('drawdown', {}, 20);
     await step('serve');

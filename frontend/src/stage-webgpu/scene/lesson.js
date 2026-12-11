@@ -11,15 +11,16 @@ import { LOOP_WINDOWS } from './stage-interactions.js';
 import { applyLessonPourMotion } from './loop-pour-motion.js';
 import { pourTake, sampleLessonPour, sampleLoopLiquids } from './lesson-pour.js';
 import { FACE_TO_FACE_VIEW } from './brew-layout.js';
-import { DOCK_Y0 } from './stage-formations.js';
+import { DOCK_DRIPPER_Y, DOCK_Y0 } from './stage-formations.js';
 import { createGuidance, GUIDANCE_DURATION } from './guidance.js';
 import { createGearReturn, GEAR_RETURN_SECONDS, GEAR_FLIGHT_SECONDS } from './gear-return.js';
 
-const preparationSteps = new Set(['dripper', 'paper', 'grounds']);
+const preparationSteps = new Set(['dripper', 'paper', 'grounds', 'present_utensil']);
 const pouring = (step, context) => step === 'first_pour' || (step === 'next_pour' && !context.waiting);
 const roundNumber = (step, context) => step === 'first_pour' ? 1 : context.round || 2;
 export function lessonDuration(step, context = {}) {
   if (step === 'idle') return 6;
+  if (step === 'present_utensil') return Number(context.duration) > 0 ? Number(context.duration) : 2.5;
   if (step === 'gear_return') return context.gearFlight ? GEAR_FLIGHT_SECONDS : GEAR_RETURN_SECONDS;
   if (context.inspect) return GUIDANCE_DURATION;
   if (pouring(step, context)) return getPourDuration(pourTake(roundNumber(step, context), context.rounds));
@@ -121,7 +122,7 @@ export function createLesson(T, { scene, roots, gear, updateMotion, updateBrewer
     }
     if (step !== 'grounds') {
       applyStaticPose(cup, poses.dose_cup);
-      if (['dripper', 'paper', 'rinse', 'discard'].includes(step)) {
+      if (['dripper', 'paper', 'rinse', 'discard', 'present_utensil'].includes(step)) {
         wetting.setTime(0);
         dose.mesh.visible = dose.mesh.count > 0;
         dose.sample(0, cup);
@@ -214,9 +215,30 @@ export function createLesson(T, { scene, roots, gear, updateMotion, updateBrewer
     extractionExtras.visible = !prep && !pour;
     // The rinse samples its own water footprint. A direct seek into a later
     // chapter restores the same paper that the rinse left in the dripper.
-    if (step !== 'rinse') gear.setPaperWet(step === 'dripper' || step === 'paper' ? 0 : 1);
+    if (step !== 'rinse') gear.setPaperWet(['dripper', 'paper', 'present_utensil'].includes(step) ? 0 : 1);
     let frame;
-    if (pour) {
+    if (step === 'present_utensil' && context.utensil === 'kettle') {
+      const bell = T.MathUtils.smoothstep(p, 0.04, 0.38) * (1 - T.MathUtils.smoothstep(p, 0.62, 0.96));
+      const s = samplePour(2.10 * bell, 1);
+      s.flow = 0; s.bedFlow = 0;
+      updateMotion(s);
+      updateBrewer(rest);
+      preparation.props.foldedOnRack();
+      preparation.props.shape(0, 0, 0);
+      const dockPose = context.worldPoses?.dock;
+      if (dockPose) {
+        gear.dripper.position.set(dockPose.x, DOCK_DRIPPER_Y, dockPose.z);
+        gear.dripper.rotation.set(0, -0.45, 0, 'YXZ');
+      }
+      for (const stream of streams) stream.visible = false;
+      roots.outlet.visible = false;
+      const kettleLook = new T.Vector3(
+        gear.kettle.parent.position.x + 0.15,
+        gear.kettle.parent.position.y + 0.35,
+        gear.kettle.parent.position.z + 0.10,
+      );
+      frame = { label: '展示手冲壶', beat: 0, shot: 'wide', pourState: s, look: kettleLook };
+    } else if (pour) {
       const round = roundNumber(step, context);
       const rounds = context.rounds;
       const take = pourTake(round, rounds);

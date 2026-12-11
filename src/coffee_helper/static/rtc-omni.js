@@ -1,7 +1,10 @@
 /** Native Lizi Omni transport behind the authenticated Coffee Helper relay. */
 import { LipTimeline } from './lip-timeline.js';
+import { Wmp2AudioUplink, Wmp2Clock, Wmp2PacketWriter, Wmp2VideoUplink, wallNow } from './wmp2-uplink.js';
 
 const LEGACY_PROTOCOL = 'rt-261021-b573f6970e5d';
+const AUDIO_BACKPRESSURE_BYTES = 8 * 1024;
+const VIDEO_BACKPRESSURE_BYTES = 512 * 1024;
 
 function pcm(values) {
   const bytes = new Uint8Array(values.length * 2);
@@ -54,13 +57,48 @@ export class OmniClient {
     if (!this.socket || this.socket.readyState !== 1 || this.closed) return;
     this.socket.send(JSON.stringify(value));
   }
+  sendBinary(value) {
+    if (!this.socket || this.socket.readyState !== 1 || this.closed) return;
+    const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const stream = bytes[4];
+    if (stream === 3 && !this.audioGateReady) return;
+    if (stream === 2 && !this.videoGateReady) { this.wmp2Video?.requestKeyframe?.(); return; }
+    const limit = stream === 2 ? VIDEO_BACKPRESSURE_BYTES : AUDIO_BACKPRESSURE_BYTES;
+    if (this.socket.bufferedAmount + bytes.byteLength > limit) {
+      if (stream === 2) this.wmp2Video?.requestKeyframe?.();
+      return;
+    }
+    const fields = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const captureServerWallMs = fields.getFloat64(10, false);
+    const deadlineOffsetMs = fields.getUint16(26, false);
+    if (wallNow() + (this.clock?.offset ?? 0) > captureServerWallMs + deadlineOffsetMs) {
+      if (stream === 2) this.wmp2Video?.requestKeyframe?.();
+      return;
+    }
+    this.socket.send(value);
+    if (stream === 3 && this.videoRequested && !this.videoDeferred && !this.videoEnableSent) {
+      // The public protocol uses the first timed audio pair to establish the
+      // media origin. Pause subsequent audio while video is prepared.
+      this.videoEnableSent = true;
+      this.audioGateReady = false;
+      this.send({type: 'session.update', session: {video_enabled: true}});
+    } else if (stream === 2 && this.videoBootstrapPending && !this.videoBootstrapSent) {
+      // Keep videoGateReady open so 1 Hz H.264 IDR frames continue while waiting
+      // for the second readiness barrier (matching omni-web-sdk under high RTT).
+      this.videoBootstrapSent = true;
+      this.videoBootstrapPending = false;
+      clearTimeout(this.wmp2BootstrapTimer);
+      this.wmp2BootstrapTimer = null;
+      this.maybeCompleteVideoStartup();
+    }
+  }
   fail(error) {
     if (this.closed) return;
     this.rejectConnect?.(error);
     this.emit('error', {message: error.message, recoverable: false});
     void this.disconnect();
   }
-  async connect({audio, video = false}) {
+  async connect({audio, video = false, deferVideo = false}) {
     const abort = new AbortController();
     this.tokenAbort = abort;
     let tokenTask, audioTask, videoTask;
@@ -68,9 +106,34 @@ export class OmniClient {
       tokenTask = this.options.tokenProvider({signal: abort.signal});
       this.track = audio;
       this.context = new AudioContext({latencyHint: 'interactive'});
-      audioTask = this.openAudio(audio);
-      videoTask = video ? this.openVideo(video) : null;
-      const secret = (await Promise.all([tokenTask, audioTask, videoTask]))[0];
+      this.requireWmp2 = true;
+      this.initialConfigUpdated = false; this.initialReady = false;
+      this.wmp2Negotiated = false; this.finalReadySeen = false;
+      this.clockReady = false; this.mediaStarted = false;
+      this.videoRequested = !!video;
+      this.videoDeferred = !!(video && deferVideo);
+      this.videoEnableSent = false; this.videoUpdateSeen = false;
+      this.videoBootstrapPending = false; this.videoBootstrapSent = false;
+      this.videoFallbackPending = false;
+      this.videoFeedbackAccepted = 0; this.videoFeedbackDropped = 0;
+      this.audioGateReady = false;
+      this.videoGateReady = !video;
+      this.mediaStartup = null;
+      this.writer = new Wmp2PacketWriter({
+        send: value => this.sendBinary(value),
+        clockOffset: () => this.clock?.offset ?? 0,
+      });
+      this.wmp2Audio = new Wmp2AudioUplink({
+        writer: this.writer,
+        onError: error => this.fail(error),
+        onDrop: reason => this.emit('mediaDrop', {kind: 'audio', reason}),
+      });
+      audioTask = Promise.all([this.openAudio(audio), this.wmp2Audio.start()]);
+      videoTask = video ? this.openWmp2Video(video) : null;
+      this.videoTask = videoTask;
+      // Camera encoder negotiation does not block the authenticated socket.
+      videoTask?.catch(error => this.fail(error));
+      const secret = (await Promise.all([tokenTask, audioTask]))[0];
       if (this.closed) throw Error('Connection cancelled');
       const url = new URL(this.options.endpoint, location.href);
       url.pathname = url.pathname.replace(/\/$/, '') + '/omni';
@@ -80,6 +143,7 @@ export class OmniClient {
         this.resolveConnect = resolve; this.rejectConnect = reject;
       });
       this.socket = new WebSocket(url);
+      this.socket.binaryType = 'arraybuffer';
       this.socket.onmessage = ({data}) => {
         try {
           if (typeof data !== 'string' || data.length > 4 * 1024 * 1024) throw Error('Invalid Omni message');
@@ -98,9 +162,9 @@ export class OmniClient {
       this.ackTimer = setInterval(() => this.flushAcks(), 20);
       return await ready;
     } catch (error) {
-      const drained = Promise.allSettled([tokenTask, audioTask, videoTask].filter(Boolean));
+      // close() owns worklet/camera/encoders. Do not await browser permission,
+      // play(), codec-probe, or credential promises that may never settle.
       await this.disconnect();
-      await drained;
       throw error;
     }
   }
@@ -119,6 +183,28 @@ export class OmniClient {
     this.emit('lipsyncTrack', {track: this.mix.stream.getAudioTracks()[0]});
     this.node.port.onmessage = ({data}) => this.worklet(data);
   }
+  async openWmp2Video(video) {
+    if (video.readyState === 'ended') throw Error('摄像头连接已结束，请重新开始体验');
+    this.videoTrack = video;
+    this.wmp2Video = new Wmp2VideoUplink({
+      writer: this.writer,
+      onError: error => this.fail(error),
+      // Video is intentionally lossy under pressure; audio remains mandatory.
+      onDrop: () => {},
+      shouldCapture: () => this.active
+        && !this.closed && this.socket?.readyState === 1
+        && this.videoGateReady
+        && this.socket.bufferedAmount <= VIDEO_BACKPRESSURE_BYTES,
+    });
+    this.wmp2Video.setRoi(this.videoRoi);
+    if (Number.isFinite(this.origin)) this.wmp2Video.setOrigin(this.origin);
+    await this.wmp2Video.attach(video);
+    if (this.closed) return;
+    this.video = this.wmp2Video.video;
+    if (this.active) this.wmp2Video.capture();
+  }
+  // Retained for isolated legacy/JPEG tests. Production connect() only calls
+  // openWmp2Video and never sends these JSON media frames.
   async openVideo(video) {
     if (video.readyState === 'ended') throw Error('摄像头连接已结束，请重新开始体验');
     this.videoTrack = video;
@@ -155,6 +241,7 @@ export class OmniClient {
     const region = valid ? [...box] : null;
     if (this.videoRoi === region || region?.every((value, index) => value === this.videoRoi?.[index])) return;
     this.videoRoi = region;
+    this.wmp2Video?.setRoi(region);
     this.bootstrapJpeg = null;
   }
   async encodeJpeg() {
@@ -195,16 +282,39 @@ export class OmniClient {
   worklet(message) {
     if (this.closed) return;
     if (message.type === 'started') {
-      this.origin = performance.now(); this.active = true;
-      if (this.video) {
+      const contextDeltaMs = Number.isFinite(message.context_start) && Number.isFinite(this.context?.currentTime)
+        ? (message.context_start - this.context.currentTime) * 1000 : 0;
+      this.origin = performance.now() + contextDeltaMs;
+      this.captureWallOrigin = wallNow() + contextDeltaMs;
+      this.active = true;
+      if (this.requireWmp2) {
+        this.wmp2Video?.setOrigin?.(this.origin);
+        if (this.videoBootstrapPending && !this.videoBootstrapSent) this.tryWmp2VideoBootstrap();
+        else this.wmp2Video?.capture();
+      } else if (this.video) {
         this.videoTimer = setInterval(() => {void this.captureVideo();}, 1000);
         void this.captureVideo();
       }
     } else if (message.type === 'capture') {
-      const lead = this.origin + (message.start_sample + message.mic.byteLength / 4) / 16 - performance.now();
-      if (lead > 200 || this.captureQueue.length >= 25) return this.fail(Error('Audio capture backlog'));
-      this.captureQueue.push(message);
-      if (!this.captureTimer) this.flushCapture();
+      if (this.requireWmp2) {
+        const microphone = new Float32Array(message.mic);
+        const reference = new Float32Array(message.reference);
+        if (microphone.length !== 320 || reference.length !== 320)
+          return this.fail(Error('Invalid 20ms audio capture frame'));
+        if (this.inputMuted) microphone.fill(0);
+        const captureWallMs = Number.isFinite(message.context_end) && Number.isFinite(this.context?.currentTime)
+          ? wallNow() + (message.context_end - this.context.currentTime) * 1000
+          : this.captureWallOrigin + (message.start_sample + 320) / 16;
+        try {
+          this.wmp2Audio.encode({mic: microphone, reference,
+            startSample: message.start_sample, captureWallMs});
+        } catch (error) { return this.fail(error); }
+      } else {
+        const lead = this.origin + (message.start_sample + message.mic.byteLength / 4) / 16 - performance.now();
+        if (lead > 200 || this.captureQueue.length >= 25) return this.fail(Error('Audio capture backlog'));
+        this.captureQueue.push(message);
+        if (!this.captureTimer) this.flushCapture();
+      }
       for (const ack of message.acks) {
         const unit = this.units.get(ack.id);
         if (!unit) continue;
@@ -227,6 +337,15 @@ export class OmniClient {
       this.send({type: 'coffee.playback.interrupt', epoch: this.epoch,
         response_id: unit.response_id, utterance_id: message.id});
       this.interruptTimer = setTimeout(() => this.releaseInterrupt(), 1800);
+    } else if (message.type === 'playback.speech_end') {
+      const pending = this.pendingInterrupt;
+      if (!pending || pending.epoch !== message.epoch
+          || pending.response_id !== message.response_id
+          || pending.utterance_id !== message.id) return;
+      clearTimeout(this.interruptTimer);
+      const remaining = Math.min(Math.max(0, this.interruptDeadline - performance.now()), 350);
+      if (remaining <= 0) this.releaseInterrupt();
+      else this.interruptTimer = setTimeout(() => this.releaseInterrupt(), remaining);
     } else if (message.type === 'error') this.fail(Error(message.message));
   }
   cameraUploadBusy() {
@@ -393,7 +512,11 @@ export class OmniClient {
   handle(event) {
     if (this.closed) return;
     this.emit('omniEvent', event);
-    if (event.type === 'coffee.playback.interrupt.result') {
+    if (event.type === 'clock.sync.ack') {
+      this.clock?.accept(event);
+    } else if (event.type === 'coffee.video.activate') {
+      this.activateDeferredVideo();
+    } else if (event.type === 'coffee.playback.interrupt.result') {
       const pending = this.pendingInterrupt;
       if (!pending || ['epoch','response_id','utterance_id'].some(key => event[key] !== pending[key])) return;
       if (event.accepted) {
@@ -409,16 +532,71 @@ export class OmniClient {
       } else this.releaseInterrupt();
     } else if (event.type === 'session.created') this.epoch = event.epoch;
     else if (event.type === 'session.updated') {
-      if (this.video && !this.bootstrapSent) void this.captureVideo(true);
+      if (this.requireWmp2) {
+        const videoEnabled = event.session?.video_enabled;
+        if (this.videoFallbackPending && videoEnabled === false) {
+          if (event.ready === true) {
+            this.videoFallbackPending = false;
+            this.audioGateReady = true;
+            this.activateWmp2();
+          }
+          return;
+        }
+        if (!this.videoEnableSent) {
+          // session.init echoes video_enabled:true before the audio-only target.
+          if (videoEnabled === false || event.session?.system_prompt != null) {
+            this.initialConfigUpdated = true;
+          }
+        } else if (videoEnabled === false) {
+          this.initialConfigUpdated = true;
+        } else if (this.videoRequested && videoEnabled === true) {
+          this.videoUpdateSeen = true;
+          if (event.ready === true) this.finalReadySeen = true;
+          else this.scheduleVideoWarmupFallback();
+          void Promise.resolve(this.videoTask).then(() => {
+            if (this.closed || this.videoBootstrapSent) return;
+            this.wmp2BootstrapRetries = 0;
+            this.videoBootstrapPending = true;
+            this.tryWmp2VideoBootstrap();
+          }).catch(error => this.fail(error));
+        }
+        this.maybeStartWmp2();
+        this.maybeCompleteVideoStartup();
+      } else if (this.video && !this.bootstrapSent) {
+        void Promise.resolve(this.videoTask).then(() => {
+          if (!this.closed && !this.bootstrapSent) return this.captureVideo(true);
+        }).catch(error => this.fail(error));
+      }
     } else if (event.type === 'session.ready') {
       this.epoch = event.epoch ?? this.epoch;
-      this.connected = true; clearTimeout(this.timeout);
-      this.node.port.postMessage({type: 'start'});
-      this.emit('mediaState', {state: 'ready'});
-      this.resolveConnect?.({protocolId: LEGACY_PROTOCOL});
+      if (this.requireWmp2) {
+        if (!this.wmp2Negotiated && event.media_protocol !== 'wmp2')
+          throw Error('Omni session did not negotiate WMP2');
+        if (event.media_protocol && event.media_protocol !== 'wmp2')
+          throw Error('Omni session changed media protocol');
+        this.wmp2Negotiated = true;
+        if (!this.mediaStarted) {
+          this.initialReady = true;
+          this.ensureWmp2Clock();
+          this.maybeStartWmp2();
+        } else if (this.videoRequested && this.videoEnableSent) {
+          this.finalReadySeen = true;
+          this.maybeCompleteVideoStartup();
+        } else if (this.videoFallbackPending) {
+          this.videoFallbackPending = false;
+          this.audioGateReady = true;
+          this.activateWmp2();
+        }
+      } else this.activateWmp2();
     } else if (event.type === 'response.utterance') {
       if (event.epoch != null && event.epoch !== this.epoch) return;
       if (this.retiredResponses.has(`${event.epoch ?? this.epoch}:${event.response_id}`)) return;
+      if (this.pendingInterrupt && this.pendingInterrupt.epoch === (event.epoch ?? this.epoch)
+          && this.pendingInterrupt.response_id !== event.response_id) {
+        const staleId = this.pendingInterrupt.response_id;
+        this.retiredResponses.add(`${this.pendingInterrupt.epoch}:${staleId}`);
+        this.clear([staleId]);
+      }
       if (this.units.size >= 64) throw Error('Omni playback queue limit');
       this.units.set(event.utterance_id, {...event, generation: this.generation, played: 0});
       this.emit('chat', [{id: event.utterance_id, role: 'assistant', content: event.text}]);
@@ -470,7 +648,153 @@ export class OmniClient {
         : event.output === 'preparing' || event.output === 'tool' ? '思考中'
         : event.output === 'speaking' || event.output === 'queued' ? '动作中' : '待机';
       this.emit('status', {aiStatus: status, input: event.input, output: event.output});
-    } else if (event.type === 'error') this.fail(Error(event.message || 'Omni error'));
+    } else if (event.type === 'network.feedback') {
+      const accepted = event.video?.accepted, dropped = event.video?.dropped;
+      if (Number.isFinite(accepted)) this.videoFeedbackAccepted = accepted;
+      if (Number.isFinite(dropped)) this.videoFeedbackDropped = dropped;
+    } else if (event.type === 'error') {
+      if (event.code != null) this.fail(Error(event.message || 'Omni error'));
+      else this.emit('error', {message: event.message || 'Omni error', recoverable: true});
+    }
+  }
+  maybeStartWmp2() {
+    if (!this.initialConfigUpdated || !this.initialReady || !this.clockReady || this.mediaStartup) return;
+    this.mediaStartup = this.finishWmp2Startup().catch(error => this.fail(error));
+  }
+  async finishWmp2Startup() {
+    // First barrier: establish the shared WMP2 clock and start paired audio.
+    // When video is deferred until after bean selection, start audio immediately
+    // on Epoch 2 and wait for the relay's coffee.video.activate signal.
+    if (this.closed) return;
+    if (this.videoDeferred) {
+      if (!this.mediaStarted) {
+        this.mediaStarted = true;
+        this.audioGateReady = true;
+        this.node?.port.postMessage({type: 'start'});
+      }
+      this.activateWmp2();
+      return;
+    }
+    // When RTT already exceeds the platform's 420ms video age budget, skip the
+    // doomed camera warmup round-trip and activate audio immediately on Epoch 2.
+    if (this.videoRequested && Number.isFinite(this.clock?.lastRtt) && this.clock.lastRtt > 650) {
+      this.wmp2Video?.close();
+      this.wmp2Video = null;
+      this.videoRequested = false;
+      this.videoBootstrapPending = false;
+      this.videoGateReady = false;
+      this.emit('mediaDrop', {kind: 'video', reason: 'high_rtt_audio_fallback', rttMs: Math.round(this.clock.lastRtt)});
+      this.send({type: 'session.update', session: {video_enabled: false}});
+      if (!this.mediaStarted) {
+        this.mediaStarted = true;
+        this.audioGateReady = true;
+        this.node?.port.postMessage({type: 'start'});
+      }
+      this.activateWmp2();
+      return;
+    }
+    if (!this.mediaStarted) {
+      this.mediaStarted = true;
+      this.audioGateReady = true;
+      this.node?.port.postMessage({type: 'start'});
+    }
+    if (!this.videoRequested) this.activateWmp2();
+  }
+  tryWmp2VideoBootstrap() {
+    if (this.closed || this.videoBootstrapSent || !this.videoBootstrapPending) return;
+    this.videoGateReady = true;
+    const sent = this.wmp2Video?.capture?.() === true;
+    if (!sent && !this.videoBootstrapSent && !this.wmp2BootstrapTimer) {
+      this.wmp2BootstrapRetries = (this.wmp2BootstrapRetries || 0) + 1;
+      if (this.wmp2BootstrapRetries > 50) {
+        this.fail(Error('无法取得摄像头首帧，请检查镜头权限后重试'));
+        return;
+      }
+      this.wmp2BootstrapTimer = setTimeout(() => {
+        this.wmp2BootstrapTimer = null;
+        this.tryWmp2VideoBootstrap();
+      }, 100);
+    }
+  }
+  activateDeferredVideo() {
+    if (this.closed || !this.videoDeferred || this.videoEnableSent || !this.videoRequested) return;
+    this.videoDeferred = false;
+    if (Number.isFinite(this.clock?.lastRtt) && this.clock.lastRtt > 650) {
+      this.wmp2Video?.close();
+      this.wmp2Video = null;
+      this.videoRequested = false;
+      this.videoBootstrapPending = false;
+      this.videoGateReady = false;
+      this.emit('mediaDrop', {kind: 'video', reason: 'high_rtt_audio_fallback', rttMs: Math.round(this.clock.lastRtt)});
+      this.send({type: 'session.update', session: {video_enabled: false}});
+      return;
+    }
+    this.videoEnableSent = true;
+    this.audioGateReady = false;
+    this.finalReadySeen = false;
+    this.videoFeedbackAccepted = 0;
+    this.videoFeedbackDropped = 0;
+    this.send({type: 'session.update', session: {video_enabled: true}});
+  }
+  scheduleVideoWarmupFallback() {
+    if (this.closed || this.finalReadySeen || !this.videoRequested || this.videoWarmupFallbackTimer) return;
+    this.videoWarmupFallbackTimer = setTimeout(() => {
+      this.videoWarmupFallbackTimer = null;
+      if (this.closed || this.finalReadySeen || !this.videoRequested) return;
+      // Degrade early at 4s ONLY when the platform is actively dropping all video frames
+      // (e.g. deadline_expired / transport_late). When frames are accepted, allow GPU
+      // visual workflow warmup up to 12s total so healthy direct connections keep vision.
+      if (this.videoFeedbackDropped > 0 && this.videoFeedbackAccepted === 0) {
+        this.fallbackToAudioOnly();
+        return;
+      }
+      this.videoWarmupFallbackTimer = setTimeout(() => {
+        this.videoWarmupFallbackTimer = null;
+        this.fallbackToAudioOnly();
+      }, 8000);
+    }, 4000);
+  }
+  fallbackToAudioOnly() {
+    if (this.closed || this.finalReadySeen || !this.videoRequested) return;
+    clearTimeout(this.wmp2BootstrapTimer);
+    this.wmp2BootstrapTimer = null;
+    this.wmp2Video?.close();
+    this.wmp2Video = null;
+    this.videoRequested = false;
+    this.videoBootstrapPending = false;
+    this.videoGateReady = false;
+    this.audioGateReady = false;
+    this.videoFallbackPending = true;
+    this.emit('mediaDrop', {kind: 'video', reason: 'warmup_timeout_audio_fallback'});
+    this.send({type: 'session.update', session: {video_enabled: false}});
+  }
+  maybeCompleteVideoStartup() {
+    if (this.closed || !this.videoRequested || !this.videoBootstrapSent || !this.finalReadySeen) return;
+    clearTimeout(this.videoWarmupFallbackTimer);
+    this.videoWarmupFallbackTimer = null;
+    this.audioGateReady = true;
+    this.videoGateReady = true;
+    this.wmp2Video?.setWarming?.(false);
+    this.activateWmp2();
+  }
+  ensureWmp2Clock() {
+    if (this.clock) return;
+    this.clock = new Wmp2Clock({send: value => this.send(value),
+      onReady: () => {
+        this.clockReady = true;
+        this.maybeStartWmp2();
+      }, onError: error => this.fail(error)});
+    this.clock.start();
+  }
+  activateWmp2() {
+    if (this.closed || this.connected) return;
+    if (!this.mediaStarted) {
+      this.mediaStarted = true;
+      this.node?.port.postMessage({type: 'start'});
+    }
+    this.connected = true; clearTimeout(this.timeout);
+    this.emit('mediaState', {state: 'ready'});
+    this.resolveConnect?.({protocolId: LEGACY_PROTOCOL});
   }
   getPlaybackSnapshot() {
     return {playback: [...this.units.values()].some(unit => unit.started),
@@ -484,6 +808,11 @@ export class OmniClient {
     this.outputMuted = muted;
     this.node?.port.postMessage({type: 'outputMuted', muted: !!muted});
   }
+  async resumeMedia() {
+    if (this.closed) return;
+    await this.context?.resume?.();
+    if (this.video?.paused) await this.video.play();
+  }
   sendRawMessage() {throw Error('Native Omni speech is generated by its conversation model');}
   sendPlatformText() {throw Error('Native Omni context is owned by the server relay');}
   async disconnect() {
@@ -492,14 +821,18 @@ export class OmniClient {
     this.emit('lipFrame', {utteranceId: null, blendshapes: null});
     this.lipTimeline.clear();
     this.tokenAbort?.abort(); this.tokenAbort = null;
+    this.clock?.close(); this.clock = null;
+    this.wmp2Audio?.close(); this.wmp2Audio = null;
+    this.wmp2Video?.close(); this.wmp2Video = null;
     this.bootstrapJpeg = null;
     this.lastVideoSentAt = null;
     this.rejectConnect?.(Error('Omni connection closed')); this.rejectConnect = null;
     clearTimeout(this.timeout); clearTimeout(this.captureTimer); clearInterval(this.ackTimer);
     clearTimeout(this.interruptTimer);
-    clearTimeout(this.bootstrapTimer); clearInterval(this.videoTimer);
-    this.bootstrapTimer = this.videoTimer = null;
-    this.video?.pause();
+    clearTimeout(this.bootstrapTimer); clearTimeout(this.wmp2BootstrapTimer);
+    clearTimeout(this.videoWarmupFallbackTimer); clearInterval(this.videoTimer);
+    this.bootstrapTimer = this.wmp2BootstrapTimer = this.videoWarmupFallbackTimer = this.videoTimer = null;
+    this.video?.pause?.();
     if (this.video) this.video.srcObject = null;
     this.clear(null); this.captureQueue = [];
     this.node?.port.postMessage({type: 'stop'});

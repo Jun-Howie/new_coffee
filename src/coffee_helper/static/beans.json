@@ -1,31 +1,180 @@
 [
   {
-    "id": "ethiopia_74110",
-    "name": "埃塞俄比亚耶加雪啡",
+    "id": "ethiopia_bensa_washed_74158",
+    "name": "柑橘绿茶",
+    "productName": "水洗埃塞俄比亚",
+    "productNameEn": "Washed Ethiopia",
+    "tastingNotes": ["柑橘", "柚子", "绿茶"],
+    "roastLevel": "浅烘焙",
+    "roastLevelEn": "Light roasted",
+    "roastLevelRaw": "浅烘焙 Light roasted",
     "origin": "埃塞俄比亚",
-    "region": "耶加雪啡",
-    "process": "日晒",
-    "tastingNotes": ["莓果", "樱桃蔓越莓", "豆蔻"],
-    "altitude": "1983m"
+    "region": "西达摩省，班莎镇",
+    "originEn": "Ethiopia Sidama Bensa",
+    "process": "水洗处理",
+    "processEn": "Washed process",
+    "producerLabel": "处理站",
+    "producer": "邦比处理站",
+    "producerEn": "Bombe Station",
+    "variety": "74158",
+    "altitude": "2000m+",
+    "description": "这是一只传统的水洗埃塞俄比亚咖啡，在产地，首先将全红鲜果浮选后全部脱皮脱壳，在水洗池内发酵72h,然后洗净果皮果胶后，然后放置在高架晒床上进行干燥处理。大约干燥18-20天。\n以达到9- 13%的含水率\n整体喝起来，整体酸质更为明亮，干净清爽。有着类似柑橘，绿茶的调性",
+    "aliases": ["水洗埃塞", "邦比处理站", "邦比", "Washed Ethiopia", "Bombe Station", "第一支", "第一款", "第一种", "第一个", "第1支", "第1款", "第1种", "第1个", "一号", "1号"],
+    "brewRecipe": {
+      "doseGrams": 15,
+      "waterTemperatureC": 90,
+      "totalWaterGrams": 240,
+      "maxBrewSeconds": 150,
+      "grind": "细研磨",
+      "waterFlow": "大水流",
+      "dripper": "V60陶瓷滤杯",
+      "filterPaper": "Mola低速滤纸",
+      "pourCount": 3,
+      "bloomSeconds": 20,
+      "waitBetweenPours": false,
+      "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
+      "pourSchedule": [
+        {
+          "number": 1,
+          "waterGrams": 50,
+          "cumulativeWaterGrams": 50,
+          "instruction": "第一段注水：50g。然后闷蒸20秒。",
+          "purpose": "第一段的注水是希望水和咖啡粉有一个快速接触。一是能释放咖啡豆烘焙带来的一些二氧化碳，也能使得在后面的萃取上更为充分。二是在萃取咖啡中的小分子类物质，更多是一些香气的表现。"
+        },
+        {
+          "number": 2,
+          "waterGrams": 120,
+          "cumulativeWaterGrams": 170,
+          "instruction": "第二段注水：120g。",
+          "purpose": "第二段的注水明显是最多的，因为第二段是更多是在萃取咖啡中的中分子物质，更多是表现咖啡中的酸和甜的物质。所以需要更加充分均匀的萃取。"
+        },
+        {
+          "number": 3,
+          "waterGrams": 70,
+          "cumulativeWaterGrams": 240,
+          "instruction": "第三段注水：70g。注水水流可以大一些，让水更快的通过。",
+          "purpose": "第三段的作用更多的是稀释，所以注水水流可以大一些，让水更快的通过，因为第三段是更多是在萃取咖啡中的大分子物质，更多是一些苦和涩，更快速的水流会使得咖啡的苦涩会更少一些。"
+        }
+      ]
+    }
   },
   {
-    "id": "yunnan_catimor",
-    "name": "云南孟连卡蒂姆",
-    "origin": "中国云南",
-    "region": "孟连",
-    "variety": "卡蒂姆",
-    "process": "厌氧水洗",
-    "tastingNotes": ["白兰花", "山胡椒", "枫糖", "木姜子", "绿茶"],
-    "altitude": "1500-1600m"
+    "id": "ethiopia_bensa_natural_74158",
+    "name": "杏子红茶",
+    "productName": "日晒埃塞俄比亚",
+    "productNameEn": "Natural Ethiopia",
+    "tastingNotes": ["杏子", "甜橙", "红茶"],
+    "roastLevel": "浅烘焙",
+    "roastLevelEn": "Light roasted",
+    "roastLevelRaw": "浅烘焙 Light roasted",
+    "origin": "埃塞俄比亚",
+    "region": "西达摩省，班莎镇",
+    "originEn": "Ethiopia Sidama Bensa",
+    "process": "日晒处理",
+    "processEn": "Natural process",
+    "producerLabel": "处理站",
+    "producer": "基拉卡处理站",
+    "producerEn": "Chilaka Station",
+    "variety": "74158",
+    "altitude": "2200m+",
+    "description": "这是一只传统的日晒埃塞俄比亚咖啡，传统的产区且传统的日晒处理。将全红鲜果浮选后在高架晒床上进行发酵&干燥，在干燥&发酵的过程中，不断的调整晒床的温湿度&鲜果的晾晒厚度以确保整体的均匀度和控制整体的发酵表现\n在杯中表现，这只日晒有轻微的发酵感，扎实的甜感，饱满的触感。有着类似杏桃，甜橙&一些些红茶的调性",
+    "aliases": ["日晒埃塞", "基拉卡处理站", "基拉卡", "Natural Ethiopia", "Chilaka Station", "第二支", "第二款", "第二种", "第二个", "第2支", "第2款", "第2种", "第2个", "二号", "2号"],
+    "brewRecipe": {
+      "doseGrams": 15,
+      "waterTemperatureC": 90,
+      "totalWaterGrams": 240,
+      "maxBrewSeconds": 150,
+      "grind": "细研磨",
+      "waterFlow": "大水流",
+      "dripper": "V60陶瓷滤杯",
+      "filterPaper": "Mola低速滤纸",
+      "pourCount": 3,
+      "bloomSeconds": 20,
+      "waitBetweenPours": false,
+      "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
+      "pourSchedule": [
+        {
+          "number": 1,
+          "waterGrams": 50,
+          "cumulativeWaterGrams": 50,
+          "instruction": "第一段注水：50g。然后闷蒸20秒。",
+          "purpose": "第一段的注水是希望水和咖啡粉有一个快速接触。一是能释放咖啡豆烘焙带来的一些二氧化碳，也能使得在后面的萃取上更为充分。二是在萃取咖啡中的小分子类物质，更多是一些香气的表现。"
+        },
+        {
+          "number": 2,
+          "waterGrams": 120,
+          "cumulativeWaterGrams": 170,
+          "instruction": "第二段注水：120g。",
+          "purpose": "第二段的注水明显是最多的，因为第二段是更多是在萃取咖啡中的中分子物质，更多是表现咖啡中的酸和甜的物质。所以需要更加充分均匀的萃取。"
+        },
+        {
+          "number": 3,
+          "waterGrams": 70,
+          "cumulativeWaterGrams": 240,
+          "instruction": "第三段注水：70g。注水水流可以大一些，让水更快的通过。",
+          "purpose": "第三段的作用更多的是稀释，所以注水水流可以大一些，让水更快的通过，因为第三段是更多是在萃取咖啡中的大分子物质，更多是一些苦和涩，更快速的水流会使得咖啡的苦涩会更少一些。"
+        }
+      ]
+    }
   },
   {
-    "id": "colombia_caturra",
-    "name": "哥伦比亚圣洁庄园卡杜拉",
-    "origin": "哥伦比亚",
-    "region": "圣洁庄园",
-    "variety": "卡杜拉",
-    "process": "酵母发酵厌氧日晒",
-    "tastingNotes": ["红色水果", "可可", "黄桃", "红糖", "黑莓"],
-    "altitude": "1700-2000m"
+    "id": "brazil_daterra_honey_yellow_catuai",
+    "name": "平衡坚果",
+    "productName": "蜜处理巴西",
+    "productNameEn": "Honey process Brazil",
+    "tastingNotes": ["果脯", "坚果"],
+    "roastLevel": "浅烘焙",
+    "roastLevelEn": "Medium roasted",
+    "roastLevelRaw": "浅烘焙 Medium roasted",
+    "origin": "巴西",
+    "region": "米纳斯吉拉斯州",
+    "originEn": "Brazil Minas Gerais State",
+    "process": "蜜处理",
+    "processEn": "Honey process",
+    "producerLabel": "庄园",
+    "producer": "达特拉庄园",
+    "producerEn": "Daterra",
+    "variety": "黄卡杜艾",
+    "varietyEn": "Yellow Catuai",
+    "altitude": "1200m+",
+    "description": "这是一只经典的巴西咖啡生豆，巴西独有的半水洗半日晒的处理方式，也是现在众多产区蜜处理法的早期来源。首先将鲜果在水槽中浮选后，将鲜果放入脱壳机去除外果皮和大部分果肉，将还保留了部分果肉和果胶一起放置在晒床上进行发酵，并干燥完成\n在烘焙上，我们尽可能磨去更多的酸质，使得整体喝起来是一款比较平衡，低酸度，有着更多烘焙感的一款巴西咖啡。风味上类似果脯 ，红糖，坚果的调性",
+    "aliases": ["蜜处理巴西", "巴西蜜处理", "巴西", "达特拉庄园", "达特拉", "黄卡杜艾", "Honey process Brazil", "Daterra", "Yellow Catuai", "第三支", "第三款", "第三种", "第三个", "第3支", "第3款", "第3种", "第3个", "三号", "3号"],
+    "brewRecipe": {
+      "doseGrams": 15,
+      "waterTemperatureC": 90,
+      "totalWaterGrams": 240,
+      "maxBrewSeconds": 150,
+      "grind": "细研磨",
+      "waterFlow": "大水流",
+      "dripper": "V60陶瓷滤杯",
+      "filterPaper": "Mola低速滤纸",
+      "pourCount": 3,
+      "bloomSeconds": 20,
+      "waitBetweenPours": false,
+      "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
+      "pourSchedule": [
+        {
+          "number": 1,
+          "waterGrams": 50,
+          "cumulativeWaterGrams": 50,
+          "instruction": "第一段注水：50g。然后闷蒸20秒。",
+          "purpose": "第一段的注水是希望水和咖啡粉有一个快速接触。一是能释放咖啡豆烘焙带来的一些二氧化碳，也能使得在后面的萃取上更为充分。二是在萃取咖啡中的小分子类物质，更多是一些香气的表现。"
+        },
+        {
+          "number": 2,
+          "waterGrams": 120,
+          "cumulativeWaterGrams": 170,
+          "instruction": "第二段注水：120g。",
+          "purpose": "第二段的注水明显是最多的，因为第二段是更多是在萃取咖啡中的中分子物质，更多是表现咖啡中的酸和甜的物质。所以需要更加充分均匀的萃取。"
+        },
+        {
+          "number": 3,
+          "waterGrams": 70,
+          "cumulativeWaterGrams": 240,
+          "instruction": "第三段注水：70g。注水水流可以大一些，让水更快的通过。",
+          "purpose": "第三段的作用更多的是稀释，所以注水水流可以大一些，让水更快的通过，因为第三段是更多是在萃取咖啡中的大分子物质，更多是一些苦和涩，更快速的水流会使得咖啡的苦涩会更少一些。"
+        }
+      ]
+    }
   }
 ]

@@ -334,11 +334,73 @@ export function createPreparation(T, kit) {
         p>=.36?'缓缓倾斜粉杯':'粉杯对准滤纸'};
   }
 
+  function presentUtensil(p, ctx = {}) {
+    foldedOnRack(); shape(0, 0, 0);
+    const startDock = ctx.dripperStart ?? FORMATIONS.A.dock;
+    const bell = ease(0.06, 0.34, p) * (1 - ease(0.68, 0.96, p));
+    const reach = ease(0.02, 0.24, p) * (1 - ease(0.74, 0.98, p));
+    dripper.position.set(startDock.x, DOCK_DRIPPER_Y, startDock.z);
+    dripper.rotation.set(0, -0.45, 0, 'YXZ');
+    carafe.position.copy(homeCarafe);
+    carafe.rotation.set(0, Math.PI, 0, 'YXZ');
+
+    if (ctx.utensil === 'carafe') {
+      carafe.position.set(homeCarafe.x - 0.14 * bell, homeCarafe.y + 0.34 * bell, homeCarafe.z + 0.18 * bell);
+      carafe.rotation.set(0.06 * bell, Math.PI - 0.22 * bell, 0.04 * bell, 'YXZ');
+      const jugHandle = world(carafe, -.076, .076, .001);
+      const left = claw(jugHandle, reach, 'carry', V(-.86, .32, .44).applyQuaternion(carafe.quaternion).normalize());
+      left.close = ease(0.14, 0.28, p) * (1 - ease(0.70, 0.82, p));
+      left.thumbFlex = 1.08;
+      left.clearance = V(.13, .05, -.035);
+      left.withdrawing = p >= 0.72;
+      const look = jugHandle.clone().lerp(V(carafe.position.x, carafe.position.y + .14, carafe.position.z + .25), bell * .55);
+      return { left, look, upright: 0.26 * reach, shot: 'wide', beat: 0, label: '展示分享壶' };
+    }
+    if (ctx.utensil === 'dripper') {
+      dripper.position.set(
+        mix(startDock.x, startDock.x + 0.62, bell),
+        DOCK_DRIPPER_Y + 0.38 * bell,
+        mix(startDock.z, startDock.z + 0.26, bell),
+      );
+      dripper.rotation.set(0.14 * bell, -0.45 + 0.32 * bell, -0.06 * bell, 'YXZ');
+      const right = graspDripper(dripper, reach);
+      right.close = ease(0.14, 0.28, p) * (1 - ease(0.70, 0.82, p));
+      right.withdrawing = p >= 0.72;
+      right.useProceduralTransit = true;
+      right.elbowPole = dripperElbowPole;
+      right.clearance = dripperClearance;
+      const look = world(dripper, 0, .08, .10);
+      return { right, look, upright: 0.32 * reach, shot: 'wide', beat: 0, label: '展示滤杯' };
+    }
+    if (ctx.utensil === 'paper') {
+      const rest = foldedMount();
+      const t = 4.35 * (ease(0.04, 0.44, p) * (1 - ease(0.56, 0.96, p)));
+      const motion = samplePaperMotion(t, rest, seatPose);
+      shape(motion.half * 0.5, 0, 0, 0);
+      paper.position.set(motion.x, motion.y, motion.z);
+      paper.rotation.set(motion.pitch, motion.yaw, motion.roll, 'YXZ');
+      gear.samplePaperCloth(t);
+      const onRack = 1 - ease(2.68, 4.35, t);
+      const leftPoint = atRim(leftPin);
+      const leftMarker = leftPoint.clone().addScaledVector(V(0, .276, -.044).applyAxisAngle(V(0, 1, 0), rest.yaw), onRack);
+      const left = claw(leftMarker, motion.leftWeight, 'pinch', backLeft);
+      left.close = motion.leftClose; left.curl = .39; left.thumbFlex = 1.45;
+      left.clearance = V(.13, .045 + .18 * onRack, 0);
+      return {
+        motionTake: 'place_paper', motionSeconds: t, left, look: leftPoint,
+        upright: 0.35 * ease(0.05, 0.35, p) * (1 - ease(0.65, 0.95, p)),
+        shot: 'wide', beat: 0, label: '展示滤纸',
+      };
+    }
+    return { look: V(0, homeCarafe.y + .2, 0), upright: 0, shot: 'wide', beat: 0, label: '准备开始' };
+  }
+
   const sample = (step, p, ctx = {}) => {
     const grounds = step === 'grounds';
     positionRack(ctx.worldPoses?.rack ?? FORMATIONS.A.rack);
     rack.visible = !grounds;
     bed.visible = false; paper.visible = true; dripper.visible = true; carafe.visible = true;
+    if (step === 'present_utensil') return presentUtensil(p, ctx);
     if (step === 'dripper') return ctx.carafeOnMat ? placeDripperOnly(p, ctx) : placeBrewer(p);
     if (step === 'paper') return placePaper(p);
     return addGrounds(p, ctx);

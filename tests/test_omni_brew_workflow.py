@@ -3,8 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from coffee_helper.domain import Coach, Recipe
-from coffee_helper.omni_brew_workflow import BrewWorkflow, WORKFLOW_ID, workflow_definition
+from coffee_helper.domain import Coach, Phase, Recipe
+from coffee_helper.omni_brew_workflow import (
+    BrewWorkflow, WorkflowRegistryRefresh, WORKFLOW_ID, workflow_definition,
+)
 
 
 def setup():
@@ -23,7 +25,7 @@ def setup():
 async def start(live, flow, sent):
     await flow.observe({'type': 'session.ready'})
     live.choosing_bean = False
-    live.selected_bean = {'id': 'yunnan'}
+    live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
     await flow.tick(greeting_done=True)
     request = sent[-1]['request_id']
     await flow.observe({'type': 'workflow.result', 'request_id': request,
@@ -41,8 +43,8 @@ def test_recipe_has_distinct_rounds_and_no_timer_from_setup():
     assert two['bindings']['start_pour_2']['ready'] == {'done': 'bloom'}
     assert two['bindings']['start_pour_2']['enter'] == {'all': [{'done': 'bloom'}, {'seen': 'pouring'}]}
     assert three['bindings']['bloom']['complete'] == {'elapsed': {'node': 'pour_1', 'seconds': 20}}
-    assert three['bindings']['start_pour_3']['ready'] == {'done': 'low_3'}
-    assert {'seen': 'surface_low'} in three['bindings']['low_3']['complete']['all']
+    assert 'low_3' not in three['flow']['nodes']
+    assert three['bindings']['start_pour_3']['ready'] == {'done': 'pour_2'}
     assert three['provider'] == {'kind': 'resident'}
     assert three['flow']['nodes']['setup']['respond_immediately'] is False
     for name, entry in three['flow']['nodes'].items():
@@ -51,6 +53,60 @@ def test_recipe_has_distinct_rounds_and_no_timer_from_setup():
     for bad in (True, 0, 4, 2.0):
         with pytest.raises(ValueError):
             workflow_definition(bad, 20)
+
+
+def test_default_recipe_is_the_fixed_three_segment_240g_flow():
+    flow = workflow_definition()
+    nodes = flow['flow']['nodes']
+    assert list(nodes) == [
+        'setup', 'paper', 'rinse', 'discard', 'grounds',
+        'start_pour_1', 'pour_1', 'bloom',
+        'start_pour_2', 'pour_2', 'start_pour_3', 'pour_3', 'finish',
+    ]
+    assert 'timeout_seconds' not in flow
+    assert '90℃热水' in nodes['setup']['task_messages'][0]['content']
+    assert '2分30秒' in nodes['setup']['task_messages'][0]['content']
+    assert '15克咖啡粉（细研磨）' in nodes['grounds']['task_messages'][0]['content']
+    assert '大水流快速注水' in nodes['start_pour_1']['task_messages'][0]['content']
+    assert '快速接触' in nodes['start_pour_1']['task_messages'][0]['content']
+    assert '累计到50克' in nodes['start_pour_1']['task_messages'][0]['content']
+    assert nodes['bloom']['task_messages'][0]['content'].count('20秒') == 1
+    assert '大水流均匀注入120克' in nodes['start_pour_2']['task_messages'][0]['content']
+    assert '累计到170克' in nodes['pour_2']['task_messages'][0]['content']
+    assert '直接开始第三段' in nodes['start_pour_3']['task_messages'][0]['content']
+    assert '更大、更快的水流注入70克' in nodes['start_pour_3']['task_messages'][0]['content']
+    assert '减少苦涩' in nodes['start_pour_3']['task_messages'][0]['content']
+    assert '累计到240克' in nodes['pour_3']['task_messages'][0]['content']
+    assert all('细水流' not in nodes[name]['task_messages'][0]['content']
+               for name in ('start_pour_1', 'pour_1', 'start_pour_2', 'pour_2',
+                            'start_pour_3', 'pour_3'))
+    assert nodes['pour_2']['functions'][0]['transition_to'] == 'start_pour_3'
+    assert flow['bindings']['start_pour_3']['ready'] == {'done': 'pour_2'}
+
+
+def test_authoritative_recipe_renders_measurements_and_keeps_legacy_api():
+    recipe = Recipe(
+        pours=3, dose_grams=18, water_temperature_c=92,
+        total_water_grams=300, pour_water_grams=(60, 150, 90),
+        bloom_seconds=25, total_duration_seconds=180,
+        grind='中细研磨', water_flow='中大水流',
+    )
+    flow = workflow_definition(recipe=recipe)
+    nodes = flow['flow']['nodes']
+    assert 'timeout_seconds' not in flow
+    assert '92℃' in nodes['setup']['task_messages'][0]['content']
+    assert '3分钟' in nodes['setup']['task_messages'][0]['content']
+    assert '18克咖啡粉（中细研磨）' in nodes['grounds']['task_messages'][0]['content']
+    assert '中大水流快速注水' in nodes['start_pour_1']['task_messages'][0]['content']
+    assert '累计到60克' in nodes['pour_1']['task_messages'][0]['content']
+    assert '闷蒸25秒' in nodes['bloom']['task_messages'][0]['content']
+    assert '注入150克' in nodes['start_pour_2']['task_messages'][0]['content']
+    assert '累计到210克' in nodes['pour_2']['task_messages'][0]['content']
+    assert '注入90克' in nodes['start_pour_3']['task_messages'][0]['content']
+    assert '累计到300克' in nodes['pour_3']['task_messages'][0]['content']
+    assert workflow_definition(3, 25)['bindings']['bloom']['complete']['elapsed']['seconds'] == 25
+    with pytest.raises(ValueError):
+        workflow_definition(3, 25, recipe=recipe)
 
 
 def test_first_pour_requires_visible_flow_before_stop():
@@ -71,7 +127,8 @@ def test_start_requires_selected_bean_ready_and_retired_greeting():
         await flow.observe({'type': 'session.ready'})
         await flow.tick(greeting_done=True)
         assert not sent
-        live.choosing_bean, live.selected_bean = False, {'id': 'yunnan'}
+        live.choosing_bean, live.selected_bean = False, {
+            'id': 'ethiopia_bensa_washed_74158'}
         await flow.tick(greeting_done=False)
         assert not sent
         await flow.tick(greeting_done=True)
@@ -99,7 +156,7 @@ def test_native_nodes_advance_phase_and_ignore_foreign_or_stale_events():
     asyncio.run(run())
 
 
-def test_each_pour_and_low_water_are_distinct_in_projection():
+def test_each_pour_advances_directly_to_the_next_segment_in_projection():
     live, flow, sent, updates, now = setup()
     async def run():
         await start(live, flow, sent)
@@ -121,10 +178,8 @@ def test_each_pour_and_low_water_are_distinct_in_projection():
         assert updates[-1]['phase'] == 'next_pour'
         await emit('start_pour_2', 'completed')
         await emit('pour_2', 'completed')
-        assert updates[-1]['phase'] == 'intermediate_wait'
-        assert updates[-1]['pours'] == 2
-        await emit('low_3', 'completed')
         assert updates[-1]['phase'] == 'next_pour'
+        assert updates[-1]['pours'] == 2
         await emit('start_pour_3', 'completed')
         await emit('pour_3', 'running')
         assert updates[-1]['round'] == 3 and updates[-1]['phase'] == 'pouring'
@@ -222,6 +277,65 @@ def test_ready_step_recovers_default_unprompted_wait_only_once():
     asyncio.run(run())
 
 
+def test_empty_resumed_guidance_retries_then_falls_back_once():
+    live, flow, sent, updates, _ = setup()
+    notices, logs = [], []
+
+    async def notify(message):
+        notices.append(message)
+
+    live.send = notify
+    live.log = lambda _file, event: logs.append(event)
+
+    async def run():
+        await start(live, flow, sent)
+        await flow.observe(node('setup', 'completed', 1))
+        live.coach.phase = Phase.PAPER
+        await flow.observe(guidance('paper', 'ready', 2))
+        await flow.observe(waiting(3))
+        assert sent[-1]['type'] == 'workflow.resume'
+
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-empty-first'})
+        assert sent[-1]['type'] == 'workflow.resume'
+        assert 'retry-paper' in sent[-1]['request_id']
+        assert notices == []
+
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-empty-second'})
+        assert notices == [{
+            'type': 'workflow_voice_fallback',
+            'id': '1:paper',
+            'text': '把滤纸撑开，放进滤杯并贴住杯壁。',
+        }]
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-empty-third'})
+        assert len(notices) == 1
+        assert [entry['type'] for entry in logs] == [
+            'coffee.workflow.guidance.retry', 'coffee.workflow.guidance.fallback']
+
+    asyncio.run(run())
+
+
+def test_published_guidance_never_uses_local_fallback():
+    live, flow, sent, _, _ = setup()
+    notices = []
+
+    async def notify(message):
+        notices.append(message)
+
+    live.send = notify
+
+    async def run():
+        await start(live, flow, sent)
+        await flow.observe(node('setup', 'completed', 1))
+        await flow.observe(guidance('paper', 'ready', 2))
+        await flow.observe(waiting(3))
+        count = len(sent)
+        await flow.observe(guidance('paper', 'published', 4))
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-spoken'})
+        assert len(sent) == count and notices == []
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('reason', ['explicit', 'published', 'delivered', 'completed', 'new_user', 'foreign', 'initial'])
 def test_generic_wait_recovery_preserves_real_questions_and_scopes(reason):
     live, flow, sent, _, _ = setup()
@@ -251,18 +365,21 @@ def test_generic_wait_recovery_preserves_real_questions_and_scopes(reason):
 def test_preparation_definitions_remove_satisfied_history_without_facts():
     from coffee_helper.omni_brew_workflow import workflow_definitions
     definitions = workflow_definitions(3, 20)
-    assert len(definitions) == 13
+    assert len(definitions) == 12
     for definition in definitions:
         names = set(definition['flow']['nodes'])
         initial = definition['flow']['initial_node']
+        used_observations = set()
         assert initial in names
-        assert definition['flow']['nodes'][initial]['respond_immediately'] == (initial == 'start_pour_2')
+        assert definition['flow']['nodes'][initial]['respond_immediately'] == initial.startswith('start_pour_')
         assert 'ready' not in definition['bindings'][initial]
         def check(expression):
             if isinstance(expression, dict):
                 for key, value in expression.items():
                     if key == 'done':
                         assert value in names
+                    elif key == 'seen':
+                        used_observations.add(value)
                     elif key == 'elapsed':
                         assert value['node'] in names
                     else:
@@ -273,6 +390,7 @@ def test_preparation_definitions_remove_satisfied_history_without_facts():
         check(definition['bindings'])
         assert 'facts' not in definition
         check(definition['finish_when'])
+        assert set(definition['observations']) == used_observations
         if 'bloom' in names:
             assert definition['bindings']['bloom']['complete'] == {'elapsed': {'node': 'pour_1', 'seconds': 20}}
 
@@ -305,6 +423,28 @@ def test_preparation_override_cancels_old_run_then_starts_continuation():
     asyncio.run(run())
 
 
+def test_two_workflow_registry_reconnects_before_starting_unregistered_continuation():
+    live, _, sent, _, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(
+        live, send, clock=lambda: now[0], strict_registry=True)
+
+    async def run():
+        await start(live, flow, sent)
+        live.omni_preparation_override = 'rinse'
+        with pytest.raises(WorkflowRegistryRefresh) as raised:
+            await flow.tick(greeting_done=True)
+        assert raised.value.workflow_id == WORKFLOW_ID + '-rinse'
+        assert not any(event['type'] == 'workflow.start'
+                       and event.get('workflow_id') == WORKFLOW_ID + '-rinse'
+                       for event in sent)
+
+    asyncio.run(run())
+
+
 def test_reconnect_in_preparation_selects_saved_phase_without_rewind():
     live, _, sent, updates, _ = setup()
     live.coach.phase = type(live.coach.phase).GROUNDS
@@ -314,7 +454,7 @@ def test_reconnect_in_preparation_selects_saved_phase_without_rewind():
     async def run():
         await flow.observe({'type': 'session.ready'})
         live.choosing_bean = False
-        live.selected_bean = {'id': 'yunnan'}
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
         await flow.tick(greeting_done=True)
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
     asyncio.run(run())
@@ -334,7 +474,7 @@ def test_reconnect_after_pouring_keeps_voice_but_pauses_visual_until_new_cup():
     async def run():
         await flow.observe({'type': 'session.ready'})
         live.choosing_bean = False
-        live.selected_bean = {'id': 'yunnan'}
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
         await flow.tick(greeting_done=True)
         await flow.tick(greeting_done=True)
         assert not sent and len(notices) == 1
@@ -487,4 +627,303 @@ def test_fresh_camera_without_observations_recovers_at_same_preparation_step():
                             'result': {'status': 'cancelled'}})
         await flow.tick(greeting_done=True, camera_t=61)
         assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
+    asyncio.run(run())
+
+
+def test_single_node_workflow_definitions_isolate_each_step_observations():
+    from coffee_helper.omni_brew_workflow import single_node_workflow_definitions
+    defs = {item['id']: item for item in single_node_workflow_definitions(rounds=2)}
+    assert WORKFLOW_ID in defs
+    assert WORKFLOW_ID + '-bloom' not in defs
+    assert set(defs[WORKFLOW_ID]['flow']['nodes']) == {'setup'}
+    assert set(defs[WORKFLOW_ID]['observations']) == {'dripper_seated'}
+    assert set(defs[WORKFLOW_ID + '-paper']['observations']) == {'paper_seated'}
+    assert set(defs[WORKFLOW_ID + '-rinse']['observations']) == {'rinsing', 'paper_wet', 'grounds_present'}
+    assert set(defs[WORKFLOW_ID + '-discard']['observations']) == {
+        'rinse_discarded', 'vessel_open', 'dripper_seated', 'grounds_present',
+    }
+    assert defs[WORKFLOW_ID + '-rinse']['bindings']['rinse']['complete'] == {
+        'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}, {'seen': 'grounds_present'}],
+    }
+    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.74
+    assert 'bare spiral ribs' in defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['no']
+    assert defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['min_confidence'] == 0.56
+    assert 'An empty jug alone' not in defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['unknown']
+    assert defs[WORKFLOW_ID + '-pour_1']['confirm_ms'] == 2000
+    assert defs[WORKFLOW_ID + '-pour_2']['confirm_ms'] == 2000
+    assert defs[WORKFLOW_ID + '-finish']['confirm_ms'] == 2000
+    assert defs[WORKFLOW_ID + '-finish']['observations']['vessel_open']['min_confidence'] == 0.58
+    assert defs[WORKFLOW_ID + '-finish']['bindings']['finish']['complete'] == {
+        'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}],
+    }
+    assert set(defs[WORKFLOW_ID + '-grounds']['observations']) == {'grounds_present'}
+    assert set(defs[WORKFLOW_ID + '-start_pour_1']['observations']) == {'pouring'}
+    assert set(defs[WORKFLOW_ID + '-finish']['observations']) == {'coffee_visible', 'vessel_open'}
+    for item in defs.values():
+        sole = item['flow']['initial_node']
+        assert set(item['bindings']) == {sole}
+        assert set(item['flow']['nodes']) == {sole}
+        assert 'functions' not in item['flow']['nodes'][sole]
+        assert item['finish_when'] == {'done': sole}
+
+
+def test_single_node_visual_completion_and_voice_override_switch_without_reconnect():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        await flow.observe({'type': 'session.ready'})
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID, 'run_id': 'run-setup'}})
+        # Visual completion of setup auto-switches to paper single-node workflow without reconnect
+        await flow.observe({'type': 'workflow.node', 'seq': 1, 'workflow_id': WORKFLOW_ID,
+                            'run_id': 'run-setup', 'node': 'setup', 'status': 'completed', 'time_ms': 2000})
+        assert updates[-1]['phase'] == 'paper'
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-paper'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-paper', 'run_id': 'run-paper'}})
+        # Spoken confirmation jumps straight to grounds without raising WorkflowRegistryRefresh
+        live.omni_preparation_override = 'grounds'
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'run-paper'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'status': 'cancelled'}})
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
+
+    asyncio.run(run())
+
+
+def test_single_node_rinse_stop_and_discard_grounds_catchup_advance_locally():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase.RINSE
+        flow._choose_definition('rinse')
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-rinse'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-rinse', 'run_id': 'run-rinse'}})
+        # Seeing rinsing=yes then rinsing=no completes rinse even when paper_wet stays unknown
+        await flow.observe({'type': 'workflow.observation', 'seq': 1, 'workflow_id': WORKFLOW_ID + '-rinse',
+                            'run_id': 'run-rinse', 'source': {'frame_capture_us': [10_000_000]},
+                            'facts': {'rinsing': 'yes', 'paper_wet': 'unknown'},
+                            'confidence': {'rinsing': 0.72, 'paper_wet': 0.45}})
+        assert updates[-1]['phase'] == 'rinse'
+        await flow.observe({'type': 'workflow.observation', 'seq': 2, 'workflow_id': WORKFLOW_ID + '-rinse',
+                            'run_id': 'run-rinse', 'source': {'frame_capture_us': [12_000_000]},
+                            'facts': {'rinsing': 'no', 'paper_wet': 'unknown'},
+                            'confidence': {'rinsing': 0.75, 'paper_wet': 0.46}})
+        assert updates[-1]['phase'] == 'discard_rinse'
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-discard'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-discard', 'run_id': 'run-discard'}})
+        # Off-camera discard followed by visible grounds catches up straight to first_pour
+        await flow.observe({'type': 'workflow.observation', 'seq': 3, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [20_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'grounds_present': 'yes'},
+                            'confidence': {'rinse_discarded': 0.50, 'grounds_present': 0.91}})
+        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['observed_steps'] == {'rinse_discarded': 'observed', 'grounds': 'observed'}
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-start_pour_1'
+
+    asyncio.run(run())
+
+
+def test_single_node_rinse_grounds_catchup_jumps_straight_to_first_pour():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase.RINSE
+        flow._choose_definition('rinse')
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True)
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-rinse', 'run_id': 'run-rinse'}})
+        await flow.observe({'type': 'workflow.observation', 'seq': 1, 'workflow_id': WORKFLOW_ID + '-rinse',
+                            'run_id': 'run-rinse', 'source': {'frame_capture_us': [30_000_000]},
+                            'facts': {'rinsing': 'no', 'paper_wet': 'unknown', 'grounds_present': 'yes'},
+                            'confidence': {'rinsing': 0.60, 'paper_wet': 0.45, 'grounds_present': 0.92}})
+        assert updates[-1]['phase'] == 'first_pour'
+        assert updates[-1]['observed_steps'] == {
+            'rinse': 'observed', 'rinse_discarded': 'observed', 'grounds': 'observed',
+        }
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-start_pour_1'
+
+    asyncio.run(run())
+
+
+def test_single_node_drops_stale_observations_after_switch_and_debounces_finish():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase('drawdown')
+        live.coach.pour_count = live.coach.recipe.pours
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True, camera_t=100.0)
+        await flow._switch('drawdown', cancel_remote=False)
+        await flow.tick(greeting_done=True, camera_t=100.0)
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-finish'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-finish', 'run_id': 'run-finish'}})
+        # Stale frame captured before switch (99.0 < 100.0) is ignored
+        await flow.observe({'type': 'workflow.observation', 'seq': 1, 'workflow_id': WORKFLOW_ID + '-finish',
+                            'run_id': 'run-finish', 'source': {'frame_capture_us': [99_000_000]},
+                            'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.90}})
+        assert flow.proof is None
+        # First fresh frame enters running, second consecutive frame completes finish -> done
+        await flow.observe({'type': 'workflow.observation', 'seq': 2, 'workflow_id': WORKFLOW_ID + '-finish',
+                            'run_id': 'run-finish', 'source': {'frame_capture_us': [101_000_000]},
+                            'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.64}})
+        assert updates[-1]['phase'] == 'drawdown'
+        await flow.observe({'type': 'workflow.observation', 'seq': 3, 'workflow_id': WORKFLOW_ID + '-finish',
+                            'run_id': 'run-finish', 'source': {'frame_capture_us': [102_000_000]},
+                            'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.66}})
+        assert updates[-1]['phase'] == 'done'
+
+    asyncio.run(run())
+
+
+def test_single_node_discard_completes_on_unseat_then_reseat_without_false_positive():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase.DISCARD
+        flow._choose_definition('discard_rinse')
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True)
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-discard'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-discard', 'run_id': 'run-discard'}})
+        # Stationary untouched dripper + brief unknown frame must NOT falsely complete discard
+        await flow.observe({'type': 'workflow.observation', 'seq': 1, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [105_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'vessel_open': 'no', 'dripper_seated': 'yes'},
+                            'confidence': {'rinse_discarded': 0.50, 'vessel_open': 0.80, 'dripper_seated': 0.85}})
+        await flow.observe({'type': 'workflow.observation', 'seq': 2, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [106_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'vessel_open': 'unknown', 'dripper_seated': 'unknown'},
+                            'confidence': {'rinse_discarded': 0.45, 'vessel_open': 0.40, 'dripper_seated': 0.45}})
+        await flow.observe({'type': 'workflow.observation', 'seq': 3, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [107_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'vessel_open': 'no', 'dripper_seated': 'yes'},
+                            'confidence': {'rinse_discarded': 0.50, 'vessel_open': 0.82, 'dripper_seated': 0.86}})
+        assert updates[-1]['phase'] == 'discard_rinse'
+        # User lifts dripper off server (and/or removes server to dump off-camera) -> running
+        await flow.observe({'type': 'workflow.observation', 'seq': 4, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [112_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'vessel_open': 'yes', 'dripper_seated': 'no'},
+                            'confidence': {'rinse_discarded': 0.50, 'vessel_open': 0.78, 'dripper_seated': 0.81}})
+        assert updates[-1]['phase'] == 'discard_rinse'
+        assert updates[-1]['status'] == 'running'
+        # User places empty server back and reseats dripper -> completes discard and starts grounds
+        await flow.observe({'type': 'workflow.observation', 'seq': 5, 'workflow_id': WORKFLOW_ID + '-discard',
+                            'run_id': 'run-discard', 'source': {'frame_capture_us': [117_000_000]},
+                            'facts': {'rinse_discarded': 'unknown', 'vessel_open': 'no', 'dripper_seated': 'yes'},
+                            'confidence': {'rinse_discarded': 0.52, 'vessel_open': 0.80, 'dripper_seated': 0.84}})
+        assert updates[-1]['phase'] == 'grounds'
+        assert updates[-1]['observed_steps'] == {'rinse_discarded': 'observed'}
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-grounds'
+
+    asyncio.run(run())
+
+
+def test_deferred_quiet_resume_respeaks_after_ambient_silence_fallback():
+    live, _, sent, _, now = setup()
+    notices = []
+
+    async def notify(msg):
+        notices.append(msg)
+
+    live.send = notify
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase.NEXT
+        live.coach.pour_count = 1
+        flow._choose_definition('next_pour')
+        await flow.observe({'type': 'session.ready'})
+        await flow.tick(greeting_done=True)
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-start_pour_2', 'run_id': 'run-p2'}})
+        await flow.observe({'type': 'workflow.guidance', 'seq': 1, 'workflow_id': WORKFLOW_ID + '-start_pour_2',
+                            'run_id': 'run-p2', 'node': 'start_pour_2', 'status': 'ready'})
+        await flow.observe({'type': 'workflow.updated', 'seq': 2,
+                            'run': {'run_id': 'run-p2', 'workflow_id': WORKFLOW_ID + '-start_pour_2',
+                                    'status': 'running', 'wait_for': 'Pending required input; review on new conversation or task evidence.',
+                                    'nodes': {'start_pour_2': {'status': 'pending'}}}})
+        await flow.observe({'type': 'chat.state', 'input': 'speaking'})
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-s1'})
+        await flow.observe({'type': 'response.done', 'response_id': 'workflow-s2'})
+        assert 'start_pour_2' in flow.deferred_quiet_nodes
+        assert any(m.get('type') == 'workflow_voice_fallback' for m in notices)
+        count_before = len(sent)
+        # While still speaking, tick does not resume yet.
+        await flow.tick(greeting_done=True)
+        assert len(sent) == count_before
+        # Once input goes idle and >=1.3s elapses, tick sends one quiet-resume.
+        await flow.observe({'type': 'chat.state', 'input': 'idle'})
+        flow.last_voice_busy_at -= 2.0
+        await flow.tick(greeting_done=True)
+        assert len(sent) == count_before + 1
+        assert sent[-1]['type'] == 'workflow.resume'
+        assert 'quiet-resume-start_pour_2' in sent[-1]['request_id']
+        assert 'start_pour_2' not in flow.deferred_quiet_nodes
+
     asyncio.run(run())

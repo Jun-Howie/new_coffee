@@ -1,14 +1,15 @@
 from __future__ import annotations
-import asyncio,base64,binascii,contextlib,hmac,json,math,os,secrets,time,uuid
+import asyncio,base64,binascii,contextlib,hmac,json,math,mimetypes,os,time,uuid
 from collections import deque
 from pathlib import Path
 from dataclasses import asdict
-from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Request
+from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Request,Response
 from fastapi.responses import FileResponse,JSONResponse,RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from .beans import BEANS, BY_ID, selected_bean
 from .domain import Coach,Recipe,Phase
-from . import __version__,rtc_voice,rtc_relay,rtc_omni,bean_dialogue
+from . import __version__,rtc_voice,rtc_relay,rtc_omni,bean_dialogue,omni_platform,roi
 from .bean_dialogue import bean_opening
 from .omni_brew_workflow import PREPARATION_STEPS, next_visual_action
 from .auth import AuthStore,COOKIE,LoginLimited,bounded_json,same_origin,secure_request
@@ -16,21 +17,71 @@ from .recordings import RecordingStore
 from .config import ROOT
 
 STATIC=Path(__file__).parent/'static'
+
+
+def _accepted_content_encodings(scope):
+    """Return explicitly accepted response encodings, including q-values."""
+    value=next((value.decode('latin-1') for key,value in scope.get('headers',())
+                if key.lower()==b'accept-encoding'), '')
+    accepted={}
+    for item in value.split(','):
+        name,*parameters=item.strip().lower().split(';')
+        if not name:continue
+        quality=1.
+        for parameter in parameters:
+            key,separator,raw=parameter.strip().partition('=')
+            if key=='q' and separator:
+                try:quality=float(raw)
+                except ValueError:quality=0.
+        accepted[name]=max(0.,min(1.,quality))
+    return accepted
+
+
+def _vary(response,name):
+    values=[value.strip() for value in response.headers.get('Vary','').split(',') if value.strip()]
+    if name.lower() not in {value.lower() for value in values}:values.append(name)
+    if values:response.headers['Vary']=', '.join(values)
+
+
+class PrecompressedStaticFiles(StaticFiles):
+    """Serve build-time Brotli/gzip companions without changing asset URLs."""
+    async def get_response(self,path,scope):
+        if scope.get('method') in ('GET','HEAD'):
+            accepted=_accepted_content_encodings(scope)
+            for encoding,suffix in (('br','.br'),('gzip','.gz')):
+                if accepted.get(encoding,accepted.get('*',0))<=0:continue
+                try:compressed=await super().get_response(path+suffix,scope)
+                except StarletteHTTPException as error:
+                    if error.status_code==404:continue
+                    raise
+                if compressed.status_code==200:
+                    compressed.headers['Content-Encoding']=encoding
+                    compressed.headers['Content-Type']=mimetypes.guess_type(path)[0] or 'application/octet-stream'
+                    _vary(compressed,'Accept-Encoding')
+                    return compressed
+        response=await super().get_response(path,scope)
+        _vary(response,'Accept-Encoding')
+        return response
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    warmup_task=None
-    if rtc_voice.configuration() is not None and os.getenv('COFFEE_OMNI_SKIP_WARMUP')!='1' and 'PYTEST_CURRENT_TEST' not in os.environ:
-        warmup_task=asyncio.create_task(rtc_omni.warm_prefix())
+    app.state.omni_warmup={'status':'skipped','elapsed_ms':0}
+    if rtc_voice.configuration() is not None and 'PYTEST_CURRENT_TEST' not in os.environ:
+        asyncio.create_task(omni_platform.prewarm_connection())
+        if os.getenv('COFFEE_OMNI_SKIP_WARMUP')!='1':
+            started=time.monotonic()
+            ok=await rtc_omni.warm_prefix(timeout=30.)
+            app.state.omni_warmup={'status':'ready' if ok else 'failed',
+                                   'elapsed_ms':round((time.monotonic()-started)*1000,1),
+                                   **rtc_omni.warm_prefix_status()}
     yield
-    if warmup_task and not warmup_task.done():
-        warmup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await warmup_task
     for bridge in list(http_lives.values()):await bridge.close('server_shutdown')
     for live in list(socket_lives.values()):await live.close();sessions.discard(live.id)
     socket_lives.clear()
+    await omni_platform.aclose_shared_client()
 app=FastAPI(title='Coffee Helper',version=__version__,docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
-app.mount('/static',StaticFiles(directory=STATIC),name='static')
+app.mount('/static',PrecompressedStaticFiles(directory=STATIC),name='static')
 sessions=set()
 http_lives={}
 socket_lives={}
@@ -58,11 +109,17 @@ async def protect(request:Request,call_next):
     response.headers['Permissions-Policy']='camera=(self), microphone='+('(self)' if rtc_voice.public_config() else '()')
     socket_origin=('wss://' if request.url.scheme=='https' else 'ws://')+request.url.netloc
     response.headers['Content-Security-Policy']=f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' {socket_origin}; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    response.headers['Cache-Control']='no-store'
+    if (response.status_code in (200,206,304)
+            and request.url.path.startswith('/static/stage-webgpu/assets/')):
+        # Vite fingerprints every file in this directory. Keep authenticated
+        # copies private while allowing the large immutable stage to survive a
+        # page refresh, login redirect, or local service restart.
+        response.headers['Cache-Control']='private, max-age=31536000, immutable'
+    else:response.headers['Cache-Control']='no-store'
     return response
 
 @app.get('/healthz')
-def healthz():return {'ok':True,'version':__version__}
+def healthz():return {'ok':True,'version':__version__,'omni_warmup':getattr(app.state,'omni_warmup',None)}
 
 @app.get('/login')
 def login_page():return FileResponse(STATIC/'login.html')
@@ -150,7 +207,7 @@ def owned_rtc(request,identifier):
     return live
 
 @app.post('/api/live/{identifier}/rtc/token')
-async def rtc_token(identifier:str,request:Request):
+async def rtc_token(identifier:str,request:Request,response:Response):
     live=owned_rtc(request,identifier)
     # The endpoint takes no settings/body, including empty JSON overrides.
     async for chunk in request.stream():
@@ -163,10 +220,40 @@ async def rtc_token(identifier:str,request:Request):
     if config is None or config.provider!='omni':
         raise HTTPException(503,'实时语音暂不可用')
     check()
-    if not live.omni_voice or live.rtc_relay.active is not None:
+    relay=live.rtc_relay
+    if (not live.omni_voice or relay.active is not None or relay.minting
+            or relay.has_pending(live.epoch)):
         raise HTTPException(409,'实时语音连接正在使用')
-    return live.rtc_relay.issue({'value':secrets.token_urlsafe(32),
-        'expires_at':int(time.time())+60},rtc_voice.OMNI_RELAY_ORIGIN,live.epoch,'omni')
+    epoch=live.epoch
+    relay.minting=True
+    try:
+        try:
+            ticket=await omni_platform.fetch_client_secret()
+        except omni_platform.TicketError as error:
+            if error.status==429:
+                raise HTTPException(429,'实时语音请求过于频繁，请稍后重试',
+                                    headers={'Retry-After':'5'}) from None
+            if error.status==402:
+                raise HTTPException(402,'实时语音服务额度不足，请联系管理员') from None
+            if error.status in (401,403) or error.code=='api_key_missing':
+                raise HTTPException(503,'实时语音服务凭据配置不可用，请联系管理员') from None
+            if error.status in (400,502):
+                raise HTTPException(502,'实时语音服务响应异常，请稍后重试') from None
+            raise HTTPException(503,'实时语音服务暂不可用，请稍后重试',
+                                headers={'Retry-After':'2'}) from None
+        # Authentication, live ownership and the workflow epoch may all have
+        # changed while the platform request was in flight.  Never hand a
+        # browser a handle for a stale cup, and simply discard that one-time
+        # upstream ticket in this case.
+        check()
+        if not live.omni_voice or live.epoch!=epoch or relay.active is not None:
+            raise HTTPException(409,'实时语音会话已更新，请重新连接')
+        response.headers['Cache-Control']='no-store'
+        return relay.issue({'value':ticket.value,'expires_at':ticket.expires_at,
+                            'session_id':ticket.session_id},
+                           omni_platform.WEBSOCKET_URL,epoch,'omni-platform')
+    finally:
+        relay.minting=False
 
 @app.websocket('/api/live/{identifier}/rtc/omni')
 async def omni_socket(identifier:str,ws:WebSocket):
@@ -695,6 +782,8 @@ class Live:
             return
         coach=self.coach
         phase=Phase(projection['phase'])
+        if phase==Phase.BETWEEN and not coach.recipe.wait_between_pours:
+            phase=Phase.NEXT
         previous=coach.phase
         coach.clock=max(coach.clock,self.last_tick)
         if phase!=previous:
@@ -704,6 +793,8 @@ class Live:
         coach.pour_count=max(coach.pour_count,projection['pours'],active_round or 0)
         if phase==Phase.POURING:
             if coach.pour_started is None:coach.pour_started=coach.clock
+            if coach.brew_started_at is None:
+                coach.brew_started_at=coach.clock
             if self.first_pour_source_t is None:self.first_pour_source_t=coach.clock
         else:
             coach.pour_started=None
@@ -970,7 +1061,7 @@ async def websocket(ws:WebSocket):
         else:
             if len(sessions)>=2:await ws.send_json({'type':'error','text':'当前会话已满'});return
             bean=selected_bean(start.get('bean_id'))
-            recipe=Recipe(pours=int(start.get('pours',2)),bloom_seconds=float(start.get('bloom',Recipe.bloom_seconds)))
+            recipe=Recipe(pours=int(start.get('pours',Recipe.pours)),bloom_seconds=float(start.get('bloom',Recipe.bloom_seconds)))
             settings={'bean':bean,'source':str(start.get('source','unknown'))[:16],'save_recording':start.get('save_recording') is True}
             live=Live(ws,recipe,user['username'],settings);sessions.add(live.id);socket_lives[live.id]=live
         await live.send({'type':'ready','session':live.id,'epoch':live.epoch,'preview_fps':2,'preview_side':480,'resumed':bool(resume)})
@@ -1041,6 +1132,25 @@ def owned_http(request,identifier):
     if bridge is None or bridge.closed or bridge.user!=request.state.user['username']:raise HTTPException(404,'会话已结束')
     bridge.last_seen=time.monotonic();return bridge
 
+_roi_detector = roi.Detector()
+
+
+@app.post('/api/roi/detect')
+async def detect_roi(request: Request):
+    body = await request.body()
+    if not body or len(body) > 2 * 1024 * 1024:
+        raise HTTPException(400, '无效的图片数据')
+    previous = None
+    prev_header = request.headers.get('X-ROI-Previous')
+    if prev_header:
+        try:
+            previous = json.loads(prev_header)
+        except Exception:
+            previous = None
+    result = await asyncio.to_thread(_roi_detector.detect_workspace, body, previous)
+    return result
+
+
 @app.post('/api/live/start')
 async def http_start(request:Request):
     data=await bounded_json(request,8192)
@@ -1060,11 +1170,10 @@ async def http_start(request:Request):
         raise HTTPException(503,'麦麦测试入口仅支持实时语音对话')
     try:
         bean=None if preview or experience else selected_bean(data.get('bean_id'))
-        default_bloom=30 if stage_live else Recipe.bloom_seconds
-        recipe=Recipe(pours=int(data.get('pours',2)),bloom_seconds=float(data.get('bloom',default_bloom)))
+        recipe=(Recipe() if stage_live else
+                Recipe(pours=int(data.get('pours',Recipe.pours)),
+                       bloom_seconds=float(data.get('bloom',Recipe.bloom_seconds))))
     except (ValueError,TypeError):raise HTTPException(400,'配方参数无效')
-    if stage_live and (recipe.pours not in (2,3) or not 0 < recipe.bloom_seconds <= 120):
-        raise HTTPException(400,'全屏冲煮需要两轮或三轮注水，并设置闷蒸时间')
     settings={'bean':bean,'source':str(data.get('source','unknown'))[:16],
               'save_recording':not stage_live and data.get('save_recording') is True,
               'voice_transport':transport,'preview_only':preview,'experience':experience,'stage_live':stage_live}
@@ -1072,8 +1181,13 @@ async def http_start(request:Request):
     http_lives[identifier]=bridge;sessions.add(identifier)
     result={'type':'ready','bean':bean,'session':identifier,'epoch':1,'preview_fps':2,'preview_side':480,'transport':'https_poll','voice_transport':bridge.live.voice_transport,'choosing_bean':bridge.live.choosing_bean}
     if bridge.live.omni_voice:
+        if 'PYTEST_CURRENT_TEST' not in os.environ:
+            asyncio.create_task(omni_platform.prewarm_connection())
         opening=bean_dialogue.OPENING if experience else bridge.live.bean_opening
-        result['rtc']={'sessionConfig':{'videoEnabled':bridge.live.omni_video},'mode':'omni'}
+        rtc_session_config={'videoEnabled':bridge.live.omni_video}
+        if bridge.live.omni_video and bridge.live.omni_stage and bridge.live.choosing_bean:
+            rtc_session_config['deferVideoUntilBean']=True
+        result['rtc']={'sessionConfig':rtc_session_config,'mode':'omni'}
         if opening:
             result['rtc']['opening']=opening
             bridge.live.register_rtc_progress({

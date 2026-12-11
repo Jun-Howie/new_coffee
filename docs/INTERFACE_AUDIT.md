@@ -11,7 +11,7 @@
 ```js
 createBrewStage(hostElement, {
   insetAnchor: 'top-right', // 'top-right' | 'top-left'
-  recipe: { grams: 20, rounds: 3, bloomSeconds: 30 },
+  recipe: { grams: 15, rounds: 3, bloomSeconds: 20 },
   paperPhysics: 'rigid',    // 'rigid' | 'cloth'
   fitViewport: true,
 })
@@ -189,20 +189,25 @@ createMultiVowelApplier
 
 首屏在 `ready` resolve 之前会下载资产并跑完 7 帧预热。页面用 `dataset.rigStatus = 'loading'` 撑住这段时间。
 
-## 8. `.225` 协议对齐
+## 8. Lizi 开放平台协议对齐
 
-上游客户端在 `src/coffee_helper/rtc_omni.py`。默认端点 `ws://127.0.0.1:30015/v1/realtime`。
+上游客户端在 `src/coffee_helper/rtc_omni.py`，取票客户端在 `src/coffee_helper/omni_platform.py`。正常运行的 HTTP 与 WebSocket 域名固定为 `api.lizilizi.com`，不使用 SSH 隧道或可配置的直连 WebSocket。
 
 | 项 | 规则 |
 | --- | --- |
-| `COFFEE_OMNI_URL` | `ws` 或 `wss`，路径为 `/v1/realtime` 或以其结尾。拒绝空白、用户信息、query、fragment。非法值在建连前抛 `invalid Omni endpoint` |
-| `COFFEE_OMNI_TOKEN` | 去空白后非空则加 `Authorization: Bearer <token>`。空字符串不发送该头 |
+| `COFFEE_OMNI_API_KEY` | 只由后端读取，用于 `POST https://api.lizilizi.com/v1/realtime/client_secrets`。请求体严格为 `{"service_code":"lizi-omni"}`，API Key 不下发给浏览器 |
+| 临时凭证 | 每次新连接重新获取，用于 `wss://api.lizilizi.com/v1/realtime?token=…`。不写日志，不跨连接缓存。已送达实时服务兑换的凭证不复用；未兑换前的 503 / 1013 才可在有效期内重试 |
+| 本地 relay handle | 浏览器先获取本应用的一次性句柄；真实 `client_secret.value` 只存于后端待兑换状态，不出现在页面响应或应用日志中 |
+| `session.init` | 收到 `session.created` 后、`session.update` 前发送。音频为 Opus / 16 kHz / mono / 20 ms / 24 kbps，`use_aec_ref=true`；视频为 H.264 / 960×540 / 最高 1 fps / 400 kbps |
+| WMP2 上行 | 麦克风与播放参考使用成对 Opus 帧，摄像头使用 H.264 Annex-B。浏览器与平台先做 `clock.sync`，媒体时间戳对齐后才标记会话可用 |
 | `COFFEE_OMNI_LIP_SYNC` | 见 §6。与上游能力位同时为真才请求口型 |
 | `COFFEE_OMNI_STAGE` / `COFFEE_OMNI_VIDEO` | 展台默认：原生阶段工具与视频上行打开（`1`） |
-| `UPSTREAM_MAX_BYTES` | `2 * 1024 * 1024`（2 MiB）。websockets `max_size` 与浏览器上行长度检查都用这个上限。口型帧和摄像头 JSON 会超过旧的 512 KiB |
+| `UPSTREAM_MAX_BYTES` | `2 * 1024 * 1024`（2 MiB）。websockets `max_size` 与浏览器上行长度检查都用这个上限，并对 WMP2 头、流 ID、codec 和 payload 长度做校验 |
 | 浏览器套接字 | `scripts/start_server.py` 的 `ws_max_size=2101248`（2 MiB + 4 KiB），容得下同一条 2 MiB 帧 |
 | `GuidanceGate` | 把阶段回答绑到已提交的用户输入和新鲜工具结果上。未核对的 `response.utterance` 不转发给浏览器，并记 `coffee.guidance.blocked`，页面收到 `omni_guidance_unverified` 提示。选豆未定时拦截过早的「已经选好」 |
 | 退休响应 | `playback.clear` 把 `response_id` 收入 `PlaybackInterruption.retired`。这些 id 上的 `response.lip.delta` 与 `response.lip.failed` 在 `from_service` 里丢掉，避免打断后的口型继续驱动小熊 |
 | 工作流权威 | `BrewWorkflow` 只接受当前 `run_id` 的事件。动画和口播不能单独完成节点。视觉投影写回 Coach 之前要经过既有证据规则 |
+
+启动脚本会忽略旧的 `COFFEE_OMNI_URL` / `COFFEE_OMNI_TOKEN`。单元测试仍可显式注入隔离的 legacy 端点来验证历史协议，但这不是生产启动路径。平台连接失败时必须明确终止本轮实时会话，不允许切换到本地 TTS 或预制语音。
 
 阶段权威在 Coach，不在 Omni 文案。`demonstrate_brew_step` 只广播 `stage_demo`，不推进 `Coach.phase`。

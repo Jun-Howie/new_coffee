@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {createStageLiveView} from '../src/coffee_helper/static/stage-live.js';
+import {createStageCompositeCapture} from '../src/coffee_helper/static/recording.js';
 
 function fixture(pathname = '/stage', hostname = 'example.com') {
   let changed;
@@ -55,27 +57,35 @@ function fixture(pathname = '/stage', hostname = 'example.com') {
     },
   };
   return {view: createStageLiveView(document, {pathname, hostname, search: ''}), document, elements,
-    ready() {elements.get('brewDemo').dataset.modelStatus = 'ready'; changed();}};
+    modelStatus(status) {elements.get('brewDemo').dataset.modelStatus = status; changed();},
+    ready() {this.modelStatus('ready');}};
 }
 
-test('loopback stage defaults to saving video without recording the microphone', () => {
-  const f = fixture('/stage', '127.0.0.1');
-  assert.equal(f.view.autoArchive, true);
-  assert.equal(f.elements.get('saveData').checked, true);
-  assert.equal(f.elements.get('recordMic').checked, false);
-});
+for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
+  test(`loopback stage auto archive records both voices on ${host}`, () => {
+    const f = fixture('/stage', host);
+    const save = f.elements.get('saveData');
+    assert.equal(f.view.autoArchive, true);
+    assert.equal(save.checked, true);
+    assert.equal(f.elements.get('recordMic').checked, true);
+    assert.match(save.parentNode.children[1].textContent, /你的语音和小熊播报/);
+  });
+}
 
-test('fullscreen reuses the live stage and waits for prewarm before enabling media', () => {
+test('fullscreen can start media while the 3D stage prewarms in the background', () => {
   const f = fixture();
   f.view.render({canStart: true, active: false, starting: false});
   const button = f.elements.get('start');
-  assert.equal(button.disabled, true);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, '开启语音和摄像头');
+  assert.match(f.elements.get('notice').textContent, /后台加载/);
   assert.equal(f.elements.get('saveData').checked, false);
   assert.equal(f.elements.get('recordMic').checked, false);
   assert.equal(f.elements.get('source').value, 'camera');
   f.ready();
   assert.equal(button.disabled, false);
   assert.equal(button.textContent, '开启语音和摄像头');
+  assert.match(f.elements.get('notice').textContent, /直接和小熊说话/);
   const shell = f.document.body.children[0];
   assert.equal(shell.children[0], f.elements.get('brewDemo'));
   assert.equal(shell.children[2].children[0], button);
@@ -91,6 +101,26 @@ test('fullscreen reuses the live stage and waits for prewarm before enabling med
   assert.equal(shell.children[2].hidden, false);
   assert.equal(button.hidden, true);
   assert.match(f.elements.get('notice').textContent, /进度已保留/);
+});
+
+test('a failed WebGPU stage keeps the poster and never blocks voice startup', () => {
+  const f = fixture();
+  f.view.render({canStart: true, active: false, starting: false});
+  const shell = f.document.body.children[0];
+  const button = f.elements.get('start');
+  f.modelStatus('unavailable');
+  assert.equal(shell.dataset.ready, 'false');
+  assert.equal(shell.dataset.modelStatus, 'unavailable');
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, '开启语音和摄像头');
+  assert.match(f.elements.get('notice').textContent, /3D 舞台暂不可用/);
+  assert.match(f.elements.get('notice').textContent, /语音和摄像头仍可正常使用/);
+});
+
+test('the live start path does not gate transport on 3D model readiness', () => {
+  const source = readFileSync(new URL('../src/coffee_helper/static/app.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /stageLive\s*&&\s*!stageLive\.ready\(\)/);
+  assert.match(source, /guide\?\.prepareStageForStart\?\.\(\);/);
 });
 
 test('ordinary live page keeps its own layout and recording preferences', () => {
@@ -258,4 +288,111 @@ test('floating panel stays in the viewport when dragged or resized', t => {
     globalThis.innerWidth = previous.innerWidth;
     globalThis.innerHeight = previous.innerHeight;
   }
+});
+
+test('stage composite capture records 3D stage, camera ROI, brew progress, and subtitles', () => {
+  const drawn = [];
+  const texts = [];
+  let stoppedMirror = false;
+  let stoppedOut = false;
+  let clearedTimer = false;
+
+  const fakeCtx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textBaseline: 'top',
+    fillRect() {},
+    beginPath() {},
+    roundRect() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    closePath() {},
+    fill() {},
+    stroke() {},
+    clip() {},
+    save() {},
+    restore() {},
+    measureText: s => ({width: String(s).length * 12}),
+    drawImage(el, ...rest) { drawn.push({el, rest}); },
+    fillText(str) { texts.push(str); },
+  };
+
+  const stageCanvas = {
+    width: 1920,
+    height: 1080,
+    captureStream: () => ({getTracks: () => [{stop() { stoppedMirror = true; }}]}),
+  };
+  const roiCanvas = {width: 640, height: 360};
+  const cameraVideo = {videoWidth: 1280, videoHeight: 720, readyState: 4};
+  const progressItems = [
+    {children: [{textContent: '架好滤杯'}, {textContent: '视觉确认'}]},
+    {children: [{textContent: '放入滤纸'}, {textContent: '用户确认'}]},
+  ];
+  const progressEl = {
+    hidden: false,
+    querySelectorAll: sel => sel.includes('checklist') ? progressItems : [],
+    querySelector: sel => sel.includes('pour-progress')
+      ? {textContent: '注水已完成 2 / 3 轮'}
+      : {textContent: '开始第三段注水，累计到240克停水。'},
+  };
+  const byId = {
+    stageFloatingPanel: {
+      dataset: {open: 'true'},
+      getBoundingClientRect: () => ({left: 900, top: 48, width: 340, height: 500}),
+    },
+    roiPicker: roiCanvas,
+    liveBadge: {textContent: '● 正在观察'},
+    beanSelection: {textContent: '已选 柑橘绿茶'},
+    phase: {textContent: '等待下一轮注水'},
+    timer: {hidden: true, textContent: ''},
+    stageBrewProgress: progressEl,
+    voiceQuestion: {textContent: '好，我也完成第二轮注水了。'},
+    voiceAnswer: {textContent: '现在开始第三段注水，累计到两百四十克时停水。'},
+  };
+  const stageRoot = {
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 1280, height: 720}),
+    querySelector: sel => sel === '#brewDemo canvas' ? stageCanvas : null,
+  };
+  const doc = {
+    getElementById: id => byId[id] || null,
+    createElement(tag) {
+      if (tag === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => fakeCtx,
+          captureStream: () => ({getVideoTracks: () => [{stop() { stoppedOut = true; }}], getTracks: () => [{stop() { stoppedOut = true; }}]}),
+        };
+      }
+      if (tag === 'video') {
+        return {readyState: 0, play: () => Promise.resolve(), pause() {}};
+      }
+      return {};
+    },
+  };
+
+  const cap = createStageCompositeCapture({
+    stageRoot,
+    video: cameraVideo,
+    document: doc,
+    setIntervalFn: () => 42,
+    clearIntervalFn: id => { if (id === 42) clearedTimer = true; },
+  });
+  assert.ok(cap);
+  assert.equal(cap.videoSource, 'stage_display_composite_1280x720');
+  assert.equal(cap.width, 1280);
+  assert.equal(cap.height, 720);
+  assert.ok(drawn.some(d => d.el === stageCanvas), 'draws 3D stage canvas');
+  assert.ok(drawn.some(d => d.el === cameraVideo), 'draws camera video');
+  assert.ok(drawn.some(d => d.el === roiCanvas), 'draws green ROI overlay');
+  assert.ok(texts.some(t => t.includes('注水已完成 2 / 3 轮')), 'draws pour progress');
+  assert.ok(texts.some(t => t.includes('你：好，我也完成第二轮注水了。')), 'draws user subtitle');
+  assert.ok(texts.some(t => t.includes('小熊：现在开始第三段注水')), 'draws Bearista subtitle');
+  cap.stop();
+  assert.equal(clearedTimer, true);
+  assert.equal(stoppedMirror, true);
+  assert.equal(stoppedOut, true);
 });

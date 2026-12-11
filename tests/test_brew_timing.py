@@ -18,9 +18,9 @@ def recorder():
 def test_timing_requires_completed_selected_brew_and_records_once():
     records=[]
     live=SimpleNamespace(brew_timing_recorded=False,coach=SimpleNamespace(phase=SimpleNamespace(value='wait')),
-                         selected_bean={'id':'ethiopia_74110'},log=lambda file,value:records.append((file,value)))
+                         selected_bean={'id':'ethiopia_bensa_washed_74158'},log=lambda file,value:records.append((file,value)))
     record=recorder()
-    valid={'bean_id':'ethiopia_74110','seconds':245.8,'source':'camera'}
+    valid={'bean_id':'ethiopia_bensa_washed_74158','seconds':245.8,'source':'camera'}
     record(live,valid)
     assert not records
     live.coach.phase.value='done'

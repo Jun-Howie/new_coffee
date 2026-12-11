@@ -1,7 +1,7 @@
 {
   "format": "mm-omni/pipecat-workflow/1",
   "id": "coffee-live-guide",
-  "version": "3",
+  "version": "4",
   "title": "小熊咖啡实时视觉引导",
   "flow": {
     "initial_node": "setup",
@@ -10,7 +10,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "先把分享壶放稳，再把滤杯稳稳架在壶口。"
+            "content": "准备90℃热水，整个冲煮控制在2分30秒内；先把分享壶放稳，再把滤杯稳稳架在壶口。"
           }
         ],
         "respond_immediately": false,
@@ -78,7 +78,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "倒入称好的20克咖啡粉，轻晃滤杯整理平整。"
+            "content": "倒入称好的15克咖啡粉（细研磨），轻晃滤杯整理平整。"
           }
         ],
         "respond_immediately": true,
@@ -95,7 +95,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "可以开始第一轮注水，细水流从中心慢慢画圈。"
+            "content": "开始第一段注水，用大水流快速注水，让水快速接触并均匀润湿粉床，电子秤累计到50克时停水。"
           }
         ],
         "respond_immediately": true,
@@ -112,7 +112,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "保持细水流，粉床均匀湿透后停水。"
+            "content": "保持大水流快速均匀注水，电子秤累计到50克时停水。"
           }
         ],
         "respond_immediately": true,
@@ -129,7 +129,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "先放下水壶，闷蒸30秒，到点继续。计时从观察到停水开始。"
+            "content": "先放下水壶，闷蒸20秒，到点继续。计时从观察到停水开始。"
           }
         ],
         "respond_immediately": true,
@@ -146,7 +146,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "可以开始第二轮注水，保持细水流，均匀画圈。"
+            "content": "开始第二段注水，用大水流均匀注入120克水，电子秤累计到170克时停水。"
           }
         ],
         "respond_immediately": true,
@@ -163,30 +163,13 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "保持细水流，按配方注水，达到本轮水量后停水。"
+            "content": "保持大水流均匀注水，电子秤累计到170克时停水。"
           }
         ],
         "respond_immediately": true,
         "functions": [
           {
             "name": "next_pour_2",
-            "transition_only": true,
-            "description": "Continue when physical evidence permits.",
-            "transition_to": "low_3"
-          }
-        ]
-      },
-      "low_3": {
-        "task_messages": [
-          {
-            "role": "developer",
-            "content": "先等水面降到接近粉床，再继续注水。"
-          }
-        ],
-        "respond_immediately": true,
-        "functions": [
-          {
-            "name": "next_low_3",
             "transition_only": true,
             "description": "Continue when physical evidence permits.",
             "transition_to": "start_pour_3"
@@ -197,7 +180,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "可以开始第三轮注水，保持细水流，均匀画圈。"
+            "content": "第二段停水后直接开始第三段注水，用比第二段更大、更快的水流注入70克水，以减少苦涩。"
           }
         ],
         "respond_immediately": true,
@@ -214,7 +197,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "保持细水流，按配方注水，达到本轮水量后停水。"
+            "content": "继续用更大、更快的水流注水，电子秤累计到240克时停水。"
           }
         ],
         "respond_immediately": true,
@@ -382,7 +365,7 @@
       "complete": {
         "elapsed": {
           "node": "pour_1",
-          "seconds": 30
+          "seconds": 20
         }
       },
       "ready": {
@@ -430,18 +413,9 @@
         ]
       }
     },
-    "low_3": {
+    "start_pour_3": {
       "complete": {
-        "all": [
-          {
-            "not": {
-              "seen": "pouring"
-            }
-          },
-          {
-            "seen": "surface_low"
-          }
-        ]
+        "seen": "pouring"
       },
       "ready": {
         "done": "pour_2"
@@ -450,29 +424,6 @@
         "all": [
           {
             "done": "pour_2"
-          },
-          {
-            "not": {
-              "seen": "pouring"
-            }
-          },
-          {
-            "seen": "surface_low"
-          }
-        ]
-      }
-    },
-    "start_pour_3": {
-      "complete": {
-        "seen": "pouring"
-      },
-      "ready": {
-        "done": "low_3"
-      },
-      "enter": {
-        "all": [
-          {
-            "done": "low_3"
           },
           {
             "seen": "pouring"
@@ -582,13 +533,6 @@
       "no": "No water is being dispensed now: the spout has lifted away or pouring has stopped. Previously wet grounds alone do not mean pouring.",
       "unknown": "The spout or grounds are obscured, or current dispensing cannot be distinguished from an already wet surface."
     },
-    "surface_low": {
-      "question": "At the end of the clip has the free water above the coffee bed drained down close to the grounds, with no deep standing pool?",
-      "yes": "The bed is visible with little or no free water above it.",
-      "no": "A deep standing pool remains above the coffee bed.",
-      "unknown": "The coffee bed or water surface cannot be seen clearly.",
-      "min_confidence": 0.58
-    },
     "coffee_visible": {
       "question": "What is inside the receiving jug or cup?",
       "yes": "Dark liquid, such as brewed coffee.",
@@ -607,7 +551,6 @@
   },
   "interval_ms": 1000,
   "confirm_ms": 1000,
-  "timeout_seconds": 900,
   "finish_when": {
     "all": [
       {

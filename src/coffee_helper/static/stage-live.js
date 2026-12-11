@@ -96,7 +96,9 @@ export function createStageLiveView(document, location) {
   const recordOption = document.createElement('label');
   recordOption.className = 'stage-record-option';
   const recordLabel = document.createElement('span');
-  recordLabel.textContent = '保存本次操作录像';
+  recordLabel.textContent = autoArchive
+    ? '自动保存本次操作录像（含你的语音和小熊播报）'
+    : '保存本次操作录像';
   recordOption.append(saveData, recordLabel);
   const recordStatus = byId('recordingStatus');
   recordStatus.textContent = '录像保存进度会显示在这里。';
@@ -135,7 +137,10 @@ export function createStageLiveView(document, location) {
   });
   document.body.append(shell);
   saveData.checked = autoArchive;
-  document.getElementById('recordMic').checked = false;
+  // Loopback stage sessions are archived automatically, so preserve both sides
+  // of the live coaching conversation in that archive. Non-stage pages return
+  // before this code and keep their explicit microphone preference unchanged.
+  document.getElementById('recordMic').checked = autoArchive;
   document.getElementById('source').value = 'camera';
 
   let state = {canStart: false, active: false, starting: false};
@@ -169,8 +174,10 @@ export function createStageLiveView(document, location) {
   });
   bindPanelDrag(header, panel);
   function render() {
-    const ready = host.dataset.modelStatus === 'ready';
+    const modelStatus = host.dataset.modelStatus || 'loading';
+    const ready = modelStatus === 'ready';
     shell.dataset.ready = String(ready);
+    shell.dataset.modelStatus = modelStatus;
     const running = state.active || state.starting;
     if (roiControls) roiControls.hidden = !state.active;
     recordOption.hidden = Boolean(running);
@@ -184,11 +191,16 @@ export function createStageLiveView(document, location) {
     const paused = state.active && state.workflowPaused && !needsRecovery();
     controls.hidden = running && !needsRecovery() && !paused;
     button.hidden = paused;
-    button.disabled = needsRecovery() ? !ready : !state.canStart || !ready || running;
-    button.textContent = needsRecovery() ? '重新连接语音' : ready ? '开启语音和摄像头' : '正在准备小熊…';
-    notice.textContent = paused ? '视觉引导已暂停，进度已保留。可对小熊说“重新开始”。' : ready
-      ? message || '开启后直接和小熊说话，摄像头用于观察你的冲煮。'
-      : message || '正在加载手冲舞台，请稍候。';
+    button.disabled = needsRecovery() ? false : !state.canStart || running;
+    button.textContent = needsRecovery() ? '重新连接语音' : '开启语音和摄像头';
+    const modelMessage = modelStatus === 'unavailable'
+      ? '3D 舞台暂不可用，语音和摄像头仍可正常使用。'
+      : ready
+        ? '开启后直接和小熊说话，摄像头用于观察你的冲煮。'
+        : '3D 舞台正在后台加载，可先开启语音和摄像头。';
+    notice.textContent = paused
+      ? '视觉引导已暂停，进度已保留。可对小熊说“重新开始”。'
+      : message || modelMessage;
     if (state.active && !wasActive) panelOpen = true;
     wasActive = !!state.active;
     applyPanel();
@@ -207,7 +219,7 @@ export function createStageLiveView(document, location) {
     notice(text) { message = text; render(); },
     voiceStatus(value) { voiceStatus = value; render(); },
     needsRecovery,
-    ready: () => host.dataset.modelStatus === 'ready',
+    modelReady: () => host.dataset.modelStatus === 'ready',
   };
 }
 

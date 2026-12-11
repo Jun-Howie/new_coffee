@@ -382,13 +382,72 @@ html.stage-live body {
   box-shadow: 0 3px 12px #17231c38;
 }
 
-#stageLive .stage-bean-menu [data-bean-id="yunnan_catimor"] { --bean-accent: #526b3c; }
-#stageLive .stage-bean-menu [data-bean-id="colombia_caturra"] { --bean-accent: #976724; }
+#stageLive .stage-bean-menu [data-bean-id="ethiopia_bensa_natural_74158"] { --bean-accent: #526b3c; }
+#stageLive .stage-bean-menu [data-bean-id="brazil_daterra_honey_yellow_catuai"] { --bean-accent: #976724; }
 #stageLive .stage-bean-menu .bean-option[aria-pressed="true"] { border-color: var(--bean-accent); }
 #stageLive .stage-bean-menu .bean-option strong { font-size: 16px; }
 #stageLive .stage-bean-menu .bean-option :is(span, small) {
   color: #4b574c;
   font-size: .75rem;
+}
+
+#stageLive .stage-bean-menu .bean-card-fields {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+#stageLive .stage-bean-menu .bean-card-field,
+#stageLive .stage-bean-menu .bean-card-notes,
+#stageLive .stage-bean-menu .bean-card-description {
+  display: block;
+  line-height: 1.45;
+}
+
+#stageLive .stage-bean-menu .bean-card-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  margin-top: 3px;
+  text-align: left;
+}
+
+#stageLive .stage-bean-menu .authoritative-recipe {
+  display: block;
+  margin-top: 3px;
+  color: #f3e7c8;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.bean-card-fields {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.bean-card-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  margin-top: 3px;
+  text-align: left;
+  line-height: 1.45;
+}
+
+.bean-card-description:empty { display: none; }
+
+.fixed-recipe-setting {
+  align-self: center;
+  color: #52664f;
+  font-size: 14px;
+  font-weight: 650;
 }
 
 @media (max-width: 540px) {

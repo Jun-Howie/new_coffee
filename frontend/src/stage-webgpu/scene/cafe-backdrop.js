@@ -35,8 +35,7 @@ export async function loadCafeBackdrop(THREE, exposure, signal) {
     const screenAspect = screenSize.x.div(screenSize.y);
     const cover = vec2(screenAspect.div(aspect).min(1), float(aspect).div(screenAspect).min(1));
     const frame = uniform(new THREE.Vector3(.5, .5, 1));
-    const viewportScale = uniform(1);
-    const coord = screenUV.sub(.5).mul(cover).mul(frame.z).mul(viewportScale).add(frame.xy);
+    const coord = screenUV.sub(.5).mul(cover).mul(frame.z).add(frame.xy);
     const background = plateRadiance(texture(plate, coord).rgb, float(exposure));
 
     // Map the view past each close subject onto a smaller region of the same room.
@@ -47,12 +46,6 @@ export async function loadCafeBackdrop(THREE, exposure, signal) {
     const source = new THREE.Vector3();
     return {
         background, image,
-        setViewport(width, height, windowWidth, windowHeight) {
-            // The cover scale is set by whichever dimension takes more photo pixels.
-            // In fullscreen keep that windowed magnification and reveal the edges.
-            viewportScale.value = Math.max(1, Math.max(width / aspect, height) /
-                Math.max(windowWidth / aspect, windowHeight));
-        },
         setView(view, from, blend) {
             frame.value.fromArray(frames[view] ?? frames.wide);
             if (from && blend < 1) frame.value.lerp(source.fromArray(frames[from] ?? frames.wide),1-blend);

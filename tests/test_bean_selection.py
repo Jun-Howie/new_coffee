@@ -3,7 +3,32 @@ import secrets
 from fastapi.testclient import TestClient
 from coffee_helper import server
 from coffee_helper.auth import AuthStore
-from coffee_helper.beans import BEANS
+from coffee_helper.beans import BEANS, BREW_RECIPE, selected_bean
+
+
+def test_supplier_catalog_and_shared_recipe_are_canonical():
+    assert [(bean['id'], bean['name'], bean['productName']) for bean in BEANS] == [
+        ('ethiopia_bensa_washed_74158', '柑橘绿茶', '水洗埃塞俄比亚'),
+        ('ethiopia_bensa_natural_74158', '杏子红茶', '日晒埃塞俄比亚'),
+        ('brazil_daterra_honey_yellow_catuai', '平衡坚果', '蜜处理巴西'),
+    ]
+    assert BREW_RECIPE['doseGrams'] == 15
+    assert BREW_RECIPE['waterTemperatureC'] == 90
+    assert BREW_RECIPE['totalWaterGrams'] == 240
+    assert BREW_RECIPE['maxBrewSeconds'] == 150
+    assert BREW_RECIPE['bloomSeconds'] == 20
+    assert BREW_RECIPE['waitBetweenPours'] is False
+    assert BREW_RECIPE['grind'] == '细研磨'
+    assert BREW_RECIPE['waterFlow'] == '大水流'
+    assert BREW_RECIPE['dripper'] == 'V60陶瓷滤杯'
+    assert BREW_RECIPE['filterPaper'] == 'Mola低速滤纸'
+    assert [pour['waterGrams'] for pour in BREW_RECIPE['pourSchedule']] == [50, 120, 70]
+    assert [pour['cumulativeWaterGrams'] for pour in BREW_RECIPE['pourSchedule']] == [50, 170, 240]
+    assert all(bean['brewRecipe'] == BREW_RECIPE for bean in BEANS)
+
+    selected = selected_bean(BEANS[0]['id'])
+    selected['brewRecipe']['pourSchedule'][0]['waterGrams'] = 999
+    assert BEANS[0]['brewRecipe']['pourSchedule'][0]['waterGrams'] == 50
 
 def test_selection_required_and_all_beans_are_retained(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'ROOT', tmp_path)

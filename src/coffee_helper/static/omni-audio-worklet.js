@@ -126,7 +126,15 @@ class DuplexAudio extends AudioWorkletProcessor {
     this.speechEnergy = 0; this.speechSamples = 0;
     const speech = !this.inputMuted && rms > Math.max(.018, this.noiseFloor * 3);
     if (this.hold) {
-      if (this.hold.confirmed) return;
+      if (this.hold.confirmed) {
+        this.hold.silence = speech ? 0 : (this.hold.silence || 0) + 1;
+        if (!this.hold.speechEnded && this.hold.silence >= 45) {
+          this.hold.speechEnded = true;
+          this.port.postMessage({type: 'playback.speech_end', id: this.hold.id,
+            response_id: this.hold.response_id, epoch: this.hold.epoch});
+        }
+        return;
+      }
       this.hold.windows++;
       if (this.hold.windows <= 4) return; // 80 ms acoustic echo decay.
       this.hold.speech = speech ? this.hold.speech + 1 : 0;
@@ -153,6 +161,7 @@ class DuplexAudio extends AudioWorkletProcessor {
     if (!this.fill) return;
     const mic = this.packetMic.slice(0, this.fill), reference = this.packetRef.slice(0, this.fill);
     this.port.postMessage({type: 'capture', start_sample: this.captureSamples,
+      context_end: this.captureEnd,
       mic: mic.buffer, reference: reference.buffer, acks: [...this.acks.values()]}, [mic.buffer, reference.buffer]);
     this.captureSamples += this.fill; this.fill = 0; this.acks.clear();
   }
@@ -179,7 +188,10 @@ class DuplexAudio extends AudioWorkletProcessor {
         this.packetMic[this.fill] = this.previousMic + f * (mic - this.previousMic);
         this.packetRef[this.fill++] = this.previousRef + f * (reference - this.previousRef);
         this.nextCapture += sampleRate / 16000;
-        if (this.fill === this.packetSize) this.flush();
+        if (this.fill === this.packetSize) {
+          this.captureEnd = (currentFrame + i + 1) / sampleRate;
+          this.flush();
+        }
       }
       this.previousMic = mic; this.previousRef = reference; this.nativeIndex++;
     }

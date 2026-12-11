@@ -8,12 +8,12 @@ from coffee_helper.beans import BEANS
 from coffee_helper.domain import Coach, Phase, Recipe
 
 
-@pytest.mark.parametrize('text', ['嗯，要不我们换成埃塞这只吧。', '麦麦，换成埃塞吧。', '我改喝云南。'])
+@pytest.mark.parametrize('text', ['嗯，要不我们换成水洗埃塞这只吧。', '麦麦，换成柑橘绿茶吧。', '我改喝杏子红茶。'])
 def test_explicit_current_change(text):
     assert rtc_omni.replacement_command(text)
 
 
-@pytest.mark.parametrize('text', ['要不换成埃塞和云南吧。', '不要换成埃塞。', '如果换成埃塞呢？', '他说换成埃塞。', '换成埃塞好喝吗？', '我想喝云南。'])
+@pytest.mark.parametrize('text', ['要不换成水洗和日晒埃塞吧。', '不要换成水洗埃塞。', '如果换成水洗埃塞呢？', '他说换成水洗埃塞。', '换成水洗埃塞好喝吗？', '我想喝杏子红茶。'])
 def test_mentions_do_not_replace(text):
     assert rtc_omni.replacement_command(text) is None
 
@@ -65,12 +65,12 @@ def test_current_native_change_commits_and_tool_mirrors_authority(monkeypatch):
     obj.rtc_observation = SimpleNamespace(read=lambda _: {'workflow': {}})
     obj.replace_bean = lambda identifier, **kwargs: server.Live.replace_bean(obj, identifier, **kwargs)
     obj.log_voice_session = lambda *args, **kwargs: None
-    text = '嗯，要不我们换成埃塞这只吧。'
+    text = '嗯，要不我们换成水洗埃塞这只吧。'
     native = {'type': 'input_audio_transcription.committed', 'item_id': 'swap-1',
               'source_identity': {'epoch': 1, 'configuration_revision': 1, 'input_revision': 7},
               'record': {'current': {'text': text, 'rejected': False}}}
     event = {'type': 'response.tool.call', 'epoch': 1, 'configuration_revision': 1, 'input_revision': 7,
-             'arguments': {'bean_id': BEANS[0]['id'], 'transcript': text, 'evidence': '换成埃塞这只'}}
+             'arguments': {'bean_id': BEANS[0]['id'], 'transcript': text, 'evidence': '换成水洗埃塞这只'}}
     async def run():
         await rtc_omni.committed(obj, native)
         assert obj.selected_bean == BEANS[0]
@@ -80,9 +80,9 @@ def test_current_native_change_commits_and_tool_mirrors_authority(monkeypatch):
 
 
 def test_original_initial_order_with_demonstrative_is_fast():
-    raw = '你好，麦麦，我今天想喝云南的这支豆子。'
+    raw = '你好，麦麦，我今天想喝杏子红茶这支豆子。'
     normalized = rtc_omni.selection_command(raw)
-    assert rtc_omni.bean_dialogue.interpret(normalized)[0] == 'yunnan_catimor'
+    assert rtc_omni.bean_dialogue.interpret(normalized)[0] == 'ethiopia_bensa_natural_74158'
 
 
 def test_original_change_then_elliptical_confirmation_uses_heard_setup(monkeypatch):
@@ -101,7 +101,7 @@ def test_original_change_then_elliptical_confirmation_uses_heard_setup(monkeypat
                 'source_identity':{'epoch':1,'configuration_revision':1,'input_revision':revision},
                 'record':{'current':{'text':text,'rejected':False}}}
     async def run():
-        await rtc_omni.committed(obj, user('嗯，要不我们换成埃塞这只吧。', 7), connection=connection)
+        await rtc_omni.committed(obj, user('嗯，要不我们换成水洗埃塞这只吧。', 7), connection=connection)
         assert obj.selected_bean == BEANS[0]
         assert obj.coach.phase == Phase.ACQUIRE
         await rtc_omni.committed(obj, user('放好了，你看一下呢。', 8), connection=connection)
@@ -153,6 +153,6 @@ def test_preselected_omni_can_change_but_legacy_nonexperience_cannot():
     assert not obj.bean_change_allowed()
 
 
-@pytest.mark.parametrize('text', ['换成埃塞还是别换了', '换成埃塞好不好喝', '换成埃塞吗？'])
+@pytest.mark.parametrize('text', ['换成水洗埃塞还是别换了', '换成水洗埃塞好不好喝', '换成水洗埃塞吗？'])
 def test_ambiguous_change_is_not_committed(text):
     assert rtc_omni.replacement_command(text) is None

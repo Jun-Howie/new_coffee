@@ -83,11 +83,11 @@ class CupReplay:
 
 def test_historical_three_pour_cup_completes_from_committed_speech(cup):
     replay = CupReplay(cup)
-    replay.say('我想选择这个云南的梦莲卡蒂姆的豆子，可以吗？', expected_phase='acquire')
-    assert replay.live.selected_bean['id'] == 'yunnan_catimor'
+    replay.say('我想选择这个日晒埃塞俄比亚的豆子，可以吗？', expected_phase='acquire')
+    assert replay.live.selected_bean['id'] == 'ethiopia_bensa_natural_74158'
     chosen = replay.client.get('/api/live/' + replay.identifier + '/poll').json()['messages'][0]
     assert chosen['type'] == 'bean_selected' and chosen['source'] == 'voice'
-    assert chosen['bean']['id'] == 'yunnan_catimor'
+    assert chosen['bean']['id'] == 'ethiopia_bensa_natural_74158'
     replay.say('滤杯放好了，你看一下。', 12.93, expected_phase='paper', action='dripper_placed')
     replay.say('滤纸放好了。', 80.13, expected_phase='rinse', action='paper_placed')
     replay.say('滤纸润湿贴好了。', 144.03, expected_phase='discard_rinse', action='paper_rinsed')
@@ -103,9 +103,8 @@ def test_historical_three_pour_cup_completes_from_committed_speech(cup):
     assert replay.live.coach.deadline == deadline and replay.live.coach.pour_count == 1
     replay.clock(deadline)
     assert replay.live.coach.phase.value == 'next_pour'
-    replay.say('第二轮注水完成了。', 309.33, expected_phase='intermediate_wait', action='pour_ended', round_number=2)
-    replay.say('第三轮注水完成了。', 310, expected_phase='intermediate_wait', accepted=False, action='pour_ended', round_number=3)
-    replay.say('水位降下来了。', 311.129, expected_phase='next_pour', action='surface_low')
+    replay.say('第二轮注水完成了。', 309.33, expected_phase='next_pour', action='pour_ended', round_number=2)
+    replay.say('水位降下来了。', 311.129, expected_phase='next_pour', accepted=False, action='surface_low')
     replay.say('第三轮注水完成了。', 333.845, expected_phase='drawdown', action='pour_ended', round_number=3)
     replay.clock(394.0)
     assert replay.live.coach.phase.value == 'drawdown'
@@ -121,7 +120,7 @@ def test_historical_three_pour_cup_completes_from_committed_speech(cup):
 
 def test_explicit_corrections_with_questions_rewind_without_a_model_tool_call(cup):
     replay = CupReplay(cup)
-    replay.say('我选云南', expected_phase='acquire')
+    replay.say('我选杏子红茶', expected_phase='acquire')
     replay.say('滤杯放好了', expected_phase='paper', action='dripper_placed')
     replay.say('滤纸放好了', expected_phase='rinse', action='paper_placed')
     replay.say('哎哎哎！我他妈还没放好滤杯呢，你怎么就架滤纸开始了？', expected_phase='dripper')
@@ -147,19 +146,19 @@ def test_dec8_paper_reply_rejoins_workflow_and_completes_cup(cup):
     preference = replay.say('我想喝果香的。', accepted=False)
     rtc_omni.note_bean_output(replay.live, {'type': 'response.utterance', 'response_id': 'offer',
         'utterance_id': 'rec', 'source_identity': preference['source_identity'],
-        'text': '那试试埃塞俄比亚耶加雪啡吧，莓果和樱桃的香气特别突出。'})
+        'text': '那试试柑橘绿茶吧，柑橘、柚子和绿茶的调性很清爽。'})
     rtc_omni.note_bean_output(replay.live, {'type': 'playback.completed', 'response_id': 'offer',
                                             'utterance_id': 'rec'})
     agreement = replay.say('我们试试吧。', accepted=False)
     call = {'type': 'response.tool.call', 'name': rtc_omni.CHOOSE_TOOL_NAME,
             'response_id': 'select', 'source_identity': agreement['source_identity'],
-            'arguments': {'bean_id': 'ethiopia_74110', 'transcript': '我们试试吧。',
+            'arguments': {'bean_id': 'ethiopia_bensa_washed_74158', 'transcript': '我们试试吧。',
                           'evidence': '试试吧', 'basis': 'accept_recommendation'}}
     gate = rtc_omni.GuidanceGate()
     async def submit():
         return await gate.dispatch_tool(replay.live, call, connection=None)
     selection = replay.client.portal.call(submit)
-    assert selection['accepted'] and selection['bean']['id'] == 'ethiopia_74110'
+    assert selection['accepted'] and selection['bean']['id'] == 'ethiopia_bensa_washed_74158'
     replay.say('你看一下，我已经放好滤杯了。', 40, expected_phase='paper', action='dripper_placed')
     replay.live.omni_stage = True
     out_of_order = {'type': 'response.utterance', 'response_id': 'skip',
@@ -182,8 +181,7 @@ def test_dec8_paper_reply_rejoins_workflow_and_completes_cup(cup):
     replay.say('咖啡粉加好了。', 233, expected_phase='first_pour', action='grounds_added')
     replay.say('我已经完成第一轮注水了。', 270, expected_phase='wait', action='pour_ended', round_number=1)
     replay.clock(replay.live.coach.deadline)
-    replay.say('第二轮注水完成了。', 311, expected_phase='intermediate_wait', action='pour_ended', round_number=2)
-    replay.say('水位降下来了。', 320, expected_phase='next_pour', action='surface_low')
+    replay.say('第二轮注水完成了。', 311, expected_phase='next_pour', action='pour_ended', round_number=2)
     replay.say('第三轮注水完成了。', 344, expected_phase='drawdown', action='pour_ended', round_number=3)
     replay.say('最后一滴滴完了。', 400, expected_phase='done', action='brew_finished')
     assert replay.live.coach.pour_count == 3
@@ -194,7 +192,7 @@ def test_camera_alone_advances_the_selected_cup_from_setup_to_serving(cup, round
     from coffee_helper.omni_brew_workflow import BrewWorkflow, WORKFLOW_ID
 
     replay = CupReplay(cup)
-    replay.say('我选云南', expected_phase='acquire')
+    replay.say('我选杏子红茶', expected_phase='acquire')
     live = replay.live
     live.coach.recipe.pours = rounds
     live.coach.recipe.bloom_seconds = 30
@@ -225,8 +223,7 @@ def test_camera_alone_advances_the_selected_cup_from_setup_to_serving(cup, round
                  ('start_pour_1', 'pouring'), ('pour_1', 'wait'), ('bloom', 'next_pour'),
                  ('start_pour_2', 'pouring')]
         if rounds == 3:
-            steps += [('pour_2', 'intermediate_wait'), ('low_3', 'next_pour'),
-                      ('start_pour_3', 'pouring')]
+            steps += [('pour_2', 'next_pour'), ('start_pour_3', 'pouring')]
         steps += [(f'pour_{rounds}', 'drawdown'), ('finish', 'done')]
         for seq, (node, phase) in enumerate(steps, 2):
             await flow.observe({'type': 'workflow.node', **run, 'seq': seq,
@@ -249,7 +246,7 @@ def test_dec8_reported_rinse_and_discard_resume_visual_grounds(cup):
     from coffee_helper.omni_brew_workflow import BrewWorkflow, WORKFLOW_ID
 
     replay = CupReplay(cup)
-    replay.say('我选云南', expected_phase='acquire')
+    replay.say('我选杏子红茶', expected_phase='acquire')
     replay.say('滤杯架好了', action='dripper_placed', expected_phase='paper')
     replay.say('滤纸放好了', action='paper_placed', expected_phase='rinse')
     replay.say('我已经润湿滤纸了，你看到了吗？', action='paper_rinsed', expected_phase='discard_rinse')
@@ -287,7 +284,7 @@ def test_spoken_pour_transitions_retire_camera_run_and_resume_after_bloom(cup):
     live.stage_live = True
     live.coach.recipe.pours = 2
     live.coach.recipe.bloom_seconds = 30
-    replay.say('我选云南', expected_phase='acquire')
+    replay.say('我选杏子红茶', expected_phase='acquire')
     for action, phase in [('dripper_placed','paper'), ('paper_placed','rinse'),
                           ('paper_rinsed','discard_rinse'), ('rinse_discarded','grounds'),
                           ('grounds_added','first_pour')]:
@@ -343,7 +340,7 @@ def test_spoken_done_during_visual_transition_cannot_confirm_the_following_node(
     replay = CupReplay(cup)
     live = replay.live
     live.stage_live = True
-    replay.say('我选云南', expected_phase='acquire')
+    replay.say('我选杏子红茶', expected_phase='acquire')
     replay.say('架好了', action='dripper_placed', expected_phase='paper')
     heard = scope(live, None)
     async def run():

@@ -1,4 +1,5 @@
 import {createBrewDemo} from './immersive-brew-demo.js';
+import {highlightTargetForPhase, highlightTargetForText} from './immersive-stage-adapter.js';
 
 const $ = id => document.getElementById(id);
 
@@ -137,7 +138,7 @@ export async function createBrewGuide() {
   const preview = false;
   const response = await fetch('/static/brew-guide.json?v=2', {credentials: 'same-origin'});
   if (!response.ok) throw Error('教学内容暂时无法加载，请刷新重试。');
-  const {steps, recipe = {grams: 20, bloomSeconds: 20, pours: 2}} = await response.json();
+  const {steps, recipe = {grams: 15, bloomSeconds: 20, pours: 3}} = await response.json();
 
   let index = 0;
   let current = steps[0];
@@ -170,7 +171,7 @@ export async function createBrewGuide() {
     paper_open: {stepId: 'paper', mood: 'playful', tag: '🎙️ 撑开并贴合滤纸', paperCue: true},
     paper_wait: {stepId: 'paper', mood: 'warm', tag: '🎙️ 等待放入滤纸', paperCue: true},
     rinse: {stepId: 'rinse', mood: 'warm', tag: '🎙️ 第 3 步 · 热水润湿滤纸'},
-    rinse_wait: {stepId: 'rinse', mood: 'warm', tag: '🎙️ 绕圈润湿滤纸'},
+    rinse_wait: {stepId: 'rinse', mood: 'warm', tag: '🎙️ 均匀润湿滤纸'},
     paper_partial: {stepId: 'rinse', mood: 'alert', tag: '🚨 纠错 · 补淋干区滤纸', paperCue: true},
     paper_fit: {stepId: 'paper', mood: 'alert', tag: '🚨 纠错 · 整理内折滤纸', paperCue: true},
     paper_quality_check: {stepId: 'rinse', mood: 'playful', tag: '🎙️ 确认滤纸已贴合'},
@@ -178,7 +179,7 @@ export async function createBrewGuide() {
     discard_check: {stepId: 'discard', mood: 'alert', tag: '🚨 再次提醒 · 倒掉润纸水'},
     grounds: {stepId: 'grounds', mood: 'happy', tag: `🎙️ 第 5 步 · 加入 ${recipe.grams}g 咖啡粉`},
     grounds_wait: {stepId: 'grounds', mood: 'warm', tag: '🎙️ 倒入咖啡粉并晃平'},
-    first: {stepId: 'first_pour', mood: 'excited', tag: '🎙️ 第 6 步 · 甜感水位首次注水'},
+    first: {stepId: 'first_pour', mood: 'excited', tag: '🎙️ 第 6 步 · 90°C 大水流首次注水'},
     joined: {stepId: 'first_pour', mood: 'excited', tag: '🎙️ 开始第一次注水'},
     first_wait: {stepId: 'first_pour', mood: 'warm', tag: '🎙️ 准备第一次注水'},
     prepared_check: {stepId: 'first_pour', mood: 'playful', tag: '🎙️ 确认准备后开始注水'},
@@ -231,6 +232,15 @@ export async function createBrewGuide() {
     if (label) { label.textContent = descriptions[status]; label.title = descriptions[status]; }
   }
   onModelStatus({status: 'loading'});
+  let lastHighlightTarget = null, lastHighlightAt = 0;
+  function maybeHighlight(target) {
+    if (!target) return false;
+    const now = performance.now();
+    if (target === lastHighlightTarget && now - lastHighlightAt < 2500) return false;
+    lastHighlightTarget = target;
+    lastHighlightAt = now;
+    return Boolean(demo.highlight?.(target, {selection: true}));
+  }
   const demo = createBrewDemo($('brewDemo'), {
     preview,
     onStatus: onModelStatus,
@@ -563,9 +573,9 @@ export async function createBrewGuide() {
   }
 
   function motionContext(step, state) {
-    const rounds = preview ? recipe.pours : state.target_pours;
+    const rounds = preview ? recipe.pours : state.target_pours ?? recipe.pours;
     const round = preview ? 2 : state.phase === 'pouring'
-      ? state.pours : Math.min(rounds || 2, (state.pours || 1) + 1);
+      ? state.pours : Math.min(rounds || recipe.pours, (state.pours || 1) + 1);
     const waiting = !preview && (state.phase === 'intermediate_wait' || state.phase === 'drawdown'
       || Boolean(state.pending_actions?.includes('next_ready')));
     return {
@@ -846,8 +856,8 @@ export async function createBrewGuide() {
       $('guideState').textContent = '手冲演练完成 🏆';
       $('guideTitle').textContent = '这一杯，演练完成！';
       $('guideInstruction').textContent = location.pathname === '/static/index.html'
-        ? '你已跟着 Bearista 小熊走完 9 步甜感水位法。准备好器具后，可回到正式页面开启实时盯盘冲煮。'
-        : '你已跟着 Bearista 小熊走完 9 步甜感水位法。准备好器具后，可以退出演练，开启实时盯盘冲煮。';
+        ? '你已跟着 Bearista 小熊走完 9 步三段大水流配方。准备好器具后，可回到正式页面开启实时盯盘冲煮。'
+        : '你已跟着 Bearista 小熊走完 9 步三段大水流配方。准备好器具后，可以退出演练，开启实时盯盘冲煮。';
       $('guideNext').textContent = '↻ 再跟小熊冲一杯';
       $('voiceAnswer').textContent = finishLine;
       showBearToast(finishLine, 5200);
@@ -894,6 +904,10 @@ export async function createBrewGuide() {
         if (key && key !== lastMotionKey) playCurrent(state);
       }
       previousPhase = state.phase;lastState = state;lastMotionKey = key;
+      if (phaseChanged && active && !block && !checking && !state.choosing_bean) {
+        const phaseTarget = highlightTargetForPhase(state.phase);
+        if (phaseTarget) maybeHighlight(phaseTarget);
+      }
       const healthMessage = $('visualHealth');
       if (healthMessage) {
         healthMessage.textContent = visualHealthMessage(state.visual_health);
@@ -951,7 +965,14 @@ export async function createBrewGuide() {
         demo.setPaperCue?.(Boolean(cue?.paperCue));
         const avatar = $('coffeeAvatar'); if (avatar?.dataset) avatar.dataset.speaking = 'true';
         avatar?.style?.setProperty?.('--mouth-open', '.55');
-        if (event.text) showBearToast(event.text, null, cue?.tag || (event.kind === 'preview' ? 'RTC 预演语音' : 'RTC 实时回答'));
+        if (event.text) {
+          showBearToast(event.text, null, cue?.tag || (event.kind === 'preview' ? 'RTC 预演语音' : 'RTC 实时回答'));
+          const synced = demo.syncSpeechStage?.(event.text);
+          if (!synced) {
+            const textTarget = highlightTargetForText(event.text);
+            if (textTarget) maybeHighlight(textTarget);
+          }
+        }
       } else if (!playback || playback.id !== event.playbackId) return;
       if (event.type !== 'end') {
         const bar = $('bearSpeechBar'), elapsed = $('bearSpeechElapsed');
@@ -997,9 +1018,15 @@ export async function createBrewGuide() {
     setLipFrame52: values => demo.setLipFrame52?.(values),
     setLipWeights: vowels => demo.setLipWeights?.(vowels),
     highlight: (target, options) => demo.highlight?.(target, options),
+    highlightFromText: text => {
+      const target = highlightTargetForText(text);
+      return target ? maybeHighlight(target) : false;
+    },
+    setVoiceStatus: status => demo.applyVoiceStatus?.(status),
     prepareStageForStart: () => demo.prepareStart?.(),
     setStageState: (state, options) => demo.applyServerState?.(state, options),
     demonstrateStage: (stageId, options) => demo.demonstrateStage?.(stageId, options),
+    syncSpeechStage: text => demo.syncSpeechStage?.(text),
     setVoiceActivity: speaking => {
       const avatar = $('coffeeAvatar');
       if (avatar?.dataset) avatar.dataset.speaking = String(Boolean(speaking));

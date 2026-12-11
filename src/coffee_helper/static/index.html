@@ -38,7 +38,7 @@
     </div>
   </header>
   <section class="bean-order live-only" aria-labelledby="beanOrderTitle">
-    <div class="bean-order-heading"><h2 id="beanOrderTitle">今天想喝哪一款？</h2><p>点击开始体验，让小熊陪你选豆，再一起手冲。</p></div>
+    <div class="bean-order-heading"><h2 id="beanOrderTitle">今天想喝哪一款？<small class="authoritative-recipe">固定配方 · 15g · 90°C · 240g · 三段注水 · 闷蒸 20 秒 · 总时长 2:30</small></h2><p>点击开始体验，让小熊陪你选豆，再一起手冲。</p></div>
     <div id="beanOptions" class="bean-options" role="group" aria-label="本次咖啡豆"></div>
     <p id="beanSelection" role="status">可以直接告诉小熊你想喝哪支，也可以点选咖啡豆。</p>
     <p class="brew-preparation">选好豆后，把热水、滤纸、滤杯和分享壶放到手边，称好本次咖啡粉。小熊带你逐步操作。</p>
@@ -48,9 +48,9 @@
 
   <!-- 本次冲煮预设 -->
   <section class="preset-strip" aria-label="本次冲煮预设">
-    <div class="preset-chip"><span>🫘</span><strong>咖啡粉 20g</strong><small>已提前称好</small></div>
-    <div class="preset-chip"><span>⚙️</span><strong>绿色磨豆机 7.0</strong><small>刻度已调好</small></div>
-    <div class="preset-chip"><span>🌡️</span><strong>提前备好热水</strong><small>按实际配方准备</small></div>
+    <div class="preset-chip"><span>🫘</span><strong>咖啡粉 15g</strong><small>细研磨 · V60陶瓷滤杯</small></div>
+    <div class="preset-chip"><span>🌡️</span><strong>90°C 热水</strong><small>总水量 240g · Mola低速滤纸</small></div>
+    <div class="preset-chip"><span>💧</span><strong>三段注水</strong><small>闷蒸 20 秒 · 总时长 2:30</small></div>
     <div class="preset-chip preset-chip-accent"><span>🎙️</span><strong>免唤醒全双工语音</strong><small>器具用到再讲 · 全程卡秒</small></div>
   </section>
 
@@ -209,8 +209,8 @@
           </div>
         </div>
 
-        <!-- 甜感水位法进度条 -->
-        <div class="sweetness-meter-wrap" aria-label="甜感水位进度">
+        <!-- 三段注水进度条 -->
+        <div class="sweetness-meter-wrap" aria-label="三段注水进度">
           <div class="sweetness-meter-head">
             <span>☕ 手冲步骤进度</span>
             <strong id="sweetnessPercent">8%</strong>
@@ -257,7 +257,7 @@
           </div>
           <div class="telemetry-item">
             <span class="telemetry-label">注水与配方</span>
-            <strong id="pourCount">默认：两次注水 · 闷蒸 20 秒</strong>
+            <strong id="pourCount">固定：15g · 90°C · 240g · 三段注水 · 闷蒸 20 秒 · 2:30</strong>
           </div>
           <div class="telemetry-item telemetry-wide">
             <span class="telemetry-label">当前步态计时</span>
@@ -298,22 +298,16 @@
               </select>
             </label>
             <input id="file" type="file" accept="video/*" hidden>
-            <label>注水轮次
-              <select id="pours">
-                <option selected>2</option>
-                <option>3</option>
-                <option>4</option>
-                <option>5</option>
-              </select>
-            </label>
+            <span class="fixed-recipe-setting">固定配方：15g · 90°C · 240g · 三段注水 · 闷蒸 20 秒 · 总时长 2:30</span>
+            <input id="pours" type="hidden" value="3">
             <label><input type="checkbox" id="saveData" checked>保存音视频数据</label>
             <label><input type="checkbox" id="recordMic" checked>同时录入麦克风</label>
           </div>
         </div>
         <div id="roiControls" class="roi-controls">
-          <button id="chooseRoi" type="button" aria-pressed="false">框选冲煮区域</button>
-          <button id="autoRoi" type="button">恢复全景</button>
-          <small id="roiHint" aria-live="polite">保留完整录像，仅放大观察冲煮区域。</small>
+          <button id="chooseRoi" type="button" aria-pressed="false">锁定冲煮区域</button>
+          <button id="autoRoi" type="button">清除锁定框</button>
+          <small id="roiHint" aria-live="polite">完整录像保留全景；锁定后仅把框内画面发给视觉模型。</small>
         </div>
         <details id="manual" class="nested-drawer">
           <summary>手动确认进度</summary>

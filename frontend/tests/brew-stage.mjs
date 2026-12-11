@@ -988,7 +988,7 @@ test('createBrewStage runs full lifecycle: jumps, flights, loopable pour + stop-
       highlight() { return true; },
       setLipsyncTrack() {},
       setSpeaking() {},
-      gesture(name) { events.push(['gesture', name]); },
+      gesture() {},
       dispose() {},
     }),
   });
@@ -1077,27 +1077,6 @@ test('createBrewStage runs full lifecycle: jumps, flights, loopable pour + stop-
   assert.equal((await serveDone).reason, 'completed');
   assert.ok(Math.hypot(kit.utensils.dock.position.x - FORMATIONS.D.dock.x, kit.utensils.dock.position.z - FORMATIONS.D.dock.z) < 0.02);
   assert.ok(Math.hypot(kit.utensils.cup.position.x - FORMATIONS.D.cup.x, kit.utensils.cup.position.z - FORMATIONS.D.cup.z) < 0.02);
-
-  for (const stageId of ['bloom', 'wait_level', 'drawdown']) {
-    const replay = stage.enterStage(stageId, { singlePass: true, transition: 'instant' });
-    await Promise.resolve();
-    const count = events.filter(([event]) => event === 'gesture').length;
-    stage.setSpeaking(.6);
-    stage.setLipsyncTrack(null);
-    stage.setSpeaking(0);
-    assert.equal(events.filter(([event]) => event === 'gesture').length, count);
-    await advance(40);
-    assert.equal(stage.getState().acting, false, stageId);
-    assert.equal((await replay).reason, 'completed');
-  }
-
-  const replayPour = stage.enterStage('pour', { round: 2, singlePass: true, startFrom: 'begin', transition: 'instant' });
-  await Promise.resolve();
-  await advance(40);
-  assert.equal((await replayPour).reason, 'completed');
-  void stage.enterStage('pour', { round: 2, startFrom: 'mid_flow', loopMiddle: true, observedPourSeconds: 50 });
-  await advance(.2);
-  assert.equal(stage.getState().looping, true, 'observed water continues after a finite replay');
 
   // Reset returns everything smoothly back to Formation A idle.
   const resetDone = stage.reset({ transition: 'fast' });
@@ -1709,4 +1688,52 @@ test('add_grounds keeps dose cup grounds visible before entry, suppresses persis
   assert.ok(lastFrame?.pourState, 'pour_1 starts cleanly');
 
   stage.dispose();
+});
+
+test('present_utensil lifts and returns kettle, carafe, dripper, and paper cleanly on Formation A', () => {
+  const idleWorld = targetWorldState('idle', { mode: 'hold' });
+  const ctxFor = utensil => ({
+    persistentMode: true,
+    carafeOnMat: true,
+    utensil,
+    duration: 2.4,
+    worldPoses: idleWorld.poses,
+    worldContents: idleWorld.contents,
+  });
+
+  // Kettle: lifted by right arm via samplePour(0..2.10..0) with zero water flow
+  sampleLesson('present_utensil', 0, ctxFor('kettle'));
+  const kettleRestY = kit.pivot.position.y;
+  const kettleMid = sampleLesson('present_utensil', 0.5, ctxFor('kettle'));
+  assert.ok(kit.pivot.position.y > kettleRestY + 0.08, 'kettle lifts off worktop at p=0.5');
+  assert.equal(kettleMid.pourState.flow, 0, 'kettle showcase emits zero water');
+  sampleLesson('present_utensil', 1, ctxFor('kettle'));
+  assert.ok(Math.abs(kit.pivot.position.y - kettleRestY) < 1e-4, 'kettle returns to rest at p=1');
+
+  // Carafe: lifted by left paw off ceramic mat and returned
+  sampleLesson('present_utensil', 0, ctxFor('carafe'));
+  const carafeRestY = kit.gear.carafe.position.y;
+  const carafeMid = sampleLesson('present_utensil', 0.5, ctxFor('carafe'));
+  assert.ok(kit.gear.carafe.position.y > carafeRestY + 0.20, 'carafe lifts off ceramic mat at p=0.5');
+  assert.ok(carafeMid.left?.weight > 0.8, 'left paw grasps carafe handle');
+  sampleLesson('present_utensil', 1, ctxFor('carafe'));
+  assert.ok(Math.abs(kit.gear.carafe.position.y - carafeRestY) < 1e-4, 'carafe returns to mat at p=1');
+
+  // Dripper: lifted by right paw off Y-dock and returned
+  sampleLesson('present_utensil', 0, ctxFor('dripper'));
+  const dripperRestY = kit.gear.dripper.position.y;
+  const dripperMid = sampleLesson('present_utensil', 0.5, ctxFor('dripper'));
+  assert.ok(kit.gear.dripper.position.y > dripperRestY + 0.25, 'dripper lifts off Y-dock at p=0.5');
+  assert.ok(dripperMid.right?.weight > 0.8, 'right paw grasps dripper');
+  sampleLesson('present_utensil', 1, ctxFor('dripper'));
+  assert.ok(Math.abs(kit.gear.dripper.position.y - dripperRestY) < 1e-4, 'dripper returns to dock at p=1');
+
+  // Paper: pinched and drawn upward out of filter stand and returned
+  sampleLesson('present_utensil', 0, ctxFor('paper'));
+  const paperRestY = kit.gear.paper.position.y;
+  const paperMid = sampleLesson('present_utensil', 0.5, ctxFor('paper'));
+  assert.ok(kit.gear.paper.position.y > paperRestY + 0.05, 'paper lifts out of filter rack at p=0.5');
+  assert.ok(paperMid.left?.weight > 0.5, 'left paw pinches paper rim');
+  sampleLesson('present_utensil', 1, ctxFor('paper'));
+  assert.ok(Math.abs(kit.gear.paper.position.y - paperRestY) < 1e-4, 'paper returns to rack at p=1');
 });

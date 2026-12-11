@@ -1,4 +1,4 @@
-"""Synthetic operation replay checks the shorter default recipe's state path.
+"""Synthetic operation replay checks the authoritative recipe's state path.
 
 This is an operation-time fixture, not a measurement of a person or vision model.
 """
@@ -15,9 +15,9 @@ def observe(coach, t, apparatus='grounds', flow='no', **facts):
                               flow=flow, **facts))
 
 
-def test_two_pour_default_completes_with_explicit_preparation_and_finish_evidence():
+def test_three_pour_default_completes_with_explicit_preparation_and_finish_evidence():
     coach = Coach()
-    # Ready implements two pours even if the user entered with paper in place.
+    # The authoritative recipe remains three pours if the user entered with paper in place.
     for t in (1, 2):
         observe(coach, t, apparatus='paper', paper_wet='no')
     assert coach.phase is Phase.RINSE
@@ -45,7 +45,12 @@ def test_two_pour_default_completes_with_explicit_preparation_and_finish_evidenc
         observe(coach, t, flow='yes', bed='wet')
     for t in (132, 133, 134):
         observe(coach, t, bed='wet')
-    assert coach.phase is Phase.DRAIN and coach.pour_count == 2
+    assert coach.phase is Phase.NEXT and coach.pour_count == 2
+    for t in range(136, 150, 2):
+        observe(coach, t, flow='yes', bed='wet')
+    for t in (150, 151, 152):
+        observe(coach, t, bed='wet')
+    assert coach.phase is Phase.DRAIN and coach.pour_count == 3
     coach.tick(180)
     assert coach.phase is Phase.DRAIN  # elapsed time cannot assert physical completion
     for t in (181, 183):
@@ -54,9 +59,9 @@ def test_two_pour_default_completes_with_explicit_preparation_and_finish_evidenc
     assert coach.clock + 20 < 300  # includes a synthetic 20-second bean-selection budget
 
 
-def test_default_ui_matches_two_pour_recipe_and_preview_has_no_assumed_bean():
+def test_default_ui_matches_authoritative_recipe_and_preview_has_no_assumed_bean():
     preset = json.loads((Path(__file__).parents[1] / 'src/coffee_helper/static/brew-guide.json').read_text())
-    assert preset['recipe']['pours'] == Recipe().pours == 2
+    assert preset['recipe']['pours'] == Recipe().pours == 3
     assert preset['recipe']['bloomSeconds'] == Recipe().bloom_seconds == 20
     assert '肯尼亚' not in json.dumps(preset, ensure_ascii=False)
 
@@ -64,13 +69,13 @@ def test_default_ui_matches_two_pour_recipe_and_preview_has_no_assumed_bean():
     coach.phase = Phase.GROUNDS
     live = SimpleNamespace(coach=coach, choosing_bean=False, selected_bean=None, epoch=1,
                            omni_stage=True, rtc_observation=SimpleNamespace(read=lambda _: {}))
-    assert preset['recipe']['grams'] == coach.snapshot()['dose_grams'] == rtc_omni.state(live)['dose_grams'] == 20
-    assert '20克' in spoken_confirmation.next_instruction(coach)
+    assert preset['recipe']['grams'] == coach.snapshot()['dose_grams'] == rtc_omni.state(live)['dose_grams'] == 15
+    assert '15克' in spoken_confirmation.next_instruction(coach)
     session = rtc_omni.configuration(live)['session']
-    assert '20克咖啡粉' in session['system_prompt']
+    assert '15克咖啡粉' in session['system_prompt']
     brew = next(workflow for workflow in session['workflows'] if workflow['id'] == 'coffee-live-guide')
-    assert '20克咖啡粉' in brew['flow']['nodes']['grounds']['task_messages'][0]['content']
-    assert '20克咖啡粉' in rtc_omni.brew_instruction(live)
+    assert '15克咖啡粉' in brew['flow']['nodes']['grounds']['task_messages'][0]['content']
+    assert '15克咖啡粉' in rtc_omni.brew_instruction(live)
 
 
 def test_manual_grounds_confirmation_keeps_user_provenance_and_no_timer():

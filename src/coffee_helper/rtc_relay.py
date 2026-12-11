@@ -20,6 +20,7 @@ HANDLE_SECONDS = 60
 class Pending:
     digest: bytes = field(repr=False)
     secret: str = field(repr=False)
+    session_id: str | None
     endpoint: str
     expires_at: int
     deadline: float
@@ -35,6 +36,10 @@ class RelaySession:
         self.active = None
         self.active_task = None
         self.active_done = None
+        # Ticket minting crosses an await boundary.  Keep it on the per-live
+        # relay so two browser requests cannot mint two upstream credentials
+        # for the same cup at the same time.
+        self.minting = False
         self.closing = False
 
     def issue(self, secret, endpoint, epoch, provider='omni'):
@@ -42,10 +47,30 @@ class RelaySession:
         expires = min(secret['expires_at'], int(now) + HANDLE_SECONDS)
         if expires <= now:
             raise HTTPException(502, '实时语音连接暂不可用，请稍后重试')
+        session_id = secret.get('session_id')
+        if (provider == 'omni-platform'
+                and (not isinstance(session_id, str) or not 0 < len(session_id) <= 256
+                     or any(character.isspace() for character in session_id))):
+            raise HTTPException(502, '实时语音连接暂不可用，请稍后重试')
         handle = secrets.token_urlsafe(32)
         self.pending = Pending(hashlib.sha256(handle.encode()).digest(), secret['value'],
-                               endpoint, expires, time.monotonic() + expires - now, epoch, provider)
-        return {'client_secret': {'value': handle, 'expires_at': expires}}
+                               session_id, endpoint, expires,
+                               time.monotonic() + expires - now, epoch, provider)
+        issued = {'client_secret': {'value': handle, 'expires_at': expires}}
+        if session_id is not None:
+            issued['session_id'] = session_id
+        return issued
+
+    def has_pending(self, epoch=None):
+        """Return whether an unconsumed handle is still usable, clearing stale state."""
+        pending = self.pending
+        if pending is None:
+            return False
+        if (time.time() >= pending.expires_at or time.monotonic() >= pending.deadline
+                or epoch is not None and pending.epoch != epoch):
+            self.pending = None
+            return False
+        return True
 
     def consume(self, handle, endpoint, epoch, provider='omni'):
         # No await: validate and reserve the one active connection atomically.

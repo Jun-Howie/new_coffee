@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import math
 from . import __version__
+from .beans import BREW_RECIPE
 from .workflow import STEPS, PLAYBOOKS, EvidenceLedger, RinseWaterGuide
 
 class Phase(str, Enum):
@@ -28,7 +29,7 @@ LABELS = {Phase.ACQUIRE:'正在确认器具', Phase.DRIPPER:'放上滤杯', Phas
  Phase.POURING:'正在注水',Phase.WAIT:'闷蒸等待',Phase.NEXT:'准备继续注水',
  Phase.DRAIN:'等待滴滤',Phase.DONE:'冲煮完成',Phase.CONFIRM:'需要确认当前进度'}
 
-COFFEE_DOSE_GRAMS = 20
+COFFEE_DOSE_GRAMS = BREW_RECIPE['doseGrams']
 
 SAY = {
  'start':'一起冲杯好咖啡吧！我陪着你。',
@@ -63,7 +64,7 @@ SAY = {
  'setup_ready':'分享壶和滤杯已摆好，接下来检查滤纸是否放好。',
  'setup_wait':'先把滤杯稳稳架在分享壶上，准备好后我再带你继续。',
  'paper_wait':'接下来把滤纸放进滤杯，轻轻撑开。',
- 'rinse_wait':'可以开始润纸了，用细水流绕着纸面淋一圈。',
+ 'rinse_wait':'可以开始润纸了，用细水流将纸面均匀润湿。',
  'paper_partial':'滤纸上还有明显干的地方，沿着干的那一圈再淋一些水。',
  'paper_fit':'滤纸有明显内折或没有贴好，先整理纸面，再继续润湿。',
  'paper_quality_check':'先别加粉，请检查滤纸是否均匀润湿并贴好；看清后也可以点击确认。',
@@ -83,17 +84,71 @@ SAY = {
 
 @dataclass
 class Recipe:
-    pours: int = 2
-    bloom_seconds: float = 20.
+    pours: int = BREW_RECIPE['pourCount']
+    dose_grams: float = BREW_RECIPE['doseGrams']
+    water_temperature_c: float = BREW_RECIPE['waterTemperatureC']
+    total_water_grams: float = BREW_RECIPE['totalWaterGrams']
+    pour_water_grams: tuple[float, ...] | None = None
+    bloom_seconds: float = BREW_RECIPE['bloomSeconds']
+    total_duration_seconds: float = BREW_RECIPE['maxBrewSeconds']
+    grind: str = BREW_RECIPE['grind']
+    water_flow: str = BREW_RECIPE['waterFlow']
+    dripper: str = BREW_RECIPE['dripper']
+    filter_paper: str = BREW_RECIPE['filterPaper']
+    method: str = BREW_RECIPE['method']
+    # Old non-stage clients can explicitly retain the former water-level gate.
+    # The authoritative three-pour stage recipe proceeds directly from pour 2
+    # to pour 3.
+    wait_between_pours: bool = BREW_RECIPE['waitBetweenPours']
     join_gap: float = 2.
     drawdown_seconds: float = 30.
     idle_seconds: float = 45.
     observation_gap: float = 8.
 
     def __post_init__(self):
-        if not 2 <= self.pours <= 5: raise ValueError('pours must be 2..5')
+        if type(self.pours) is not int or not 2 <= self.pours <= 5: raise ValueError('pours must be 2..5')
+        source=tuple(step['waterGrams'] for step in BREW_RECIPE['pourSchedule'])
+        if self.pour_water_grams is None:
+            if self.pours==len(source):
+                self.pour_water_grams=source
+            elif self.pours<len(source):
+                # Compatibility recipes keep the early segments and merge the
+                # remaining authoritative water into the last requested pour.
+                self.pour_water_grams=source[:self.pours-1]+(sum(source[self.pours-1:]),)
+            else:
+                # Preserve the first authoritative segments and split the last
+                # one when an old 4/5-pour client explicitly asks for it.
+                extra=self.pours-len(source)+1
+                portion=source[-1]/extra
+                tail=(portion,)*(extra-1)+(source[-1]-portion*(extra-1),)
+                self.pour_water_grams=source[:-1]+tail
+        else:
+            self.pour_water_grams=tuple(self.pour_water_grams)
+        if len(self.pour_water_grams)!=self.pours:
+            raise ValueError('pour_water_grams must match pours')
+        if any(type(value) not in (int,float) or not math.isfinite(value) or value<=0
+               for value in self.pour_water_grams):
+            raise ValueError('pour_water_grams must contain positive finite numbers')
+        numeric=(self.dose_grams,self.water_temperature_c,self.total_water_grams,
+                 self.total_duration_seconds)
+        if any(type(value) not in (int,float) or not math.isfinite(value) or value<=0 for value in numeric):
+            raise ValueError('recipe measurements must be positive finite numbers')
+        if self.water_temperature_c>100: raise ValueError('water_temperature_c must be at most 100')
+        if not math.isclose(sum(self.pour_water_grams),self.total_water_grams,rel_tol=0,abs_tol=1e-6):
+            raise ValueError('pour_water_grams must sum to total_water_grams')
         if not 0 <= self.bloom_seconds <= 120: raise ValueError('bloom_seconds must be 0..120')
+        if self.total_duration_seconds<self.bloom_seconds:
+            raise ValueError('total_duration_seconds must include bloom_seconds')
         if not 1 <= self.drawdown_seconds <= 120: raise ValueError('drawdown_seconds must be 1..120')
+        for name in ('grind','water_flow','dripper','filter_paper','method'):
+            if not isinstance(getattr(self,name),str) or not getattr(self,name).strip():
+                raise ValueError(name+' must be non-empty')
+
+    def dict(self):
+        result=asdict(self)
+        result['pour_water_grams']=list(self.pour_water_grams)
+        result['pour_targets_grams']=[sum(self.pour_water_grams[:index+1]) for index in range(self.pours)]
+        return result
 
 @dataclass
 class Observation:
@@ -149,6 +204,7 @@ class Coach:
         self.events: list[Event] = []
         self.pour_count = 0
         self.pour_started: float | None = None
+        self.brew_started_at: float | None = None
         self.last_flow: float | None = None
         self.no_flow_since: float | None = None
         self.pour_end: float | None = None
@@ -189,6 +245,56 @@ class Coach:
         self.dripper_returned = False
         self.voice_preparation_pending = False
 
+    @staticmethod
+    def _amount(value):
+        value=float(value)
+        return str(int(value)) if value.is_integer() else ('%.2f' % value).rstrip('0').rstrip('.')
+
+    def _pour_guidance(self, number):
+        number=max(1,min(int(number),self.recipe.pours))
+        amount=self.recipe.pour_water_grams[number-1]
+        target=sum(self.recipe.pour_water_grams[:number])
+        ordinal=('一','二','三','四','五')[number-1]
+        return ordinal,self._amount(amount),self._amount(target)
+
+    def _pour_flow(self, number):
+        return ('让水流更大、更快地均匀注水' if number>=3 else
+                f'用{self.recipe.water_flow}均匀注水')
+
+    def speech_text(self, key):
+        """Resolve every recipe measurement from this session's Recipe."""
+        if key in ('grounds','grounds_wait'):
+            verb='倒入称好的' if key=='grounds' else '接下来把'
+            tail='克咖啡粉，轻晃滤杯整理平整。' if key=='grounds' else '克咖啡粉加入滤纸里，轻轻整理平整。'
+            return verb+self._amount(self.recipe.dose_grams)+tail
+        if key in ('first','joined','first_wait'):
+            ordinal,amount,target=self._pour_guidance(1)
+            return (f'咖啡粉已就位，使用{self._amount(self.recipe.water_temperature_c)}°C热水开始第{ordinal}段注水；'
+                    f'{self._pour_flow(1)}，'
+                    f'本段注入{amount}克水，电子秤累计到{target}克时停水。')
+        if key=='bloom':
+            return f'第一段停水后放下水壶，闷蒸{self._amount(self.recipe.bloom_seconds)}秒；到点我提醒你继续。'
+        if key in ('ready','next_ready','late'):
+            number=self.pour_count+1
+            ordinal,amount,target=self._pour_guidance(number)
+            return (f'开始第{ordinal}段注水；{self._pour_flow(number)}，'
+                    f'本段注入{amount}克水，电子秤累计到{target}克时停水。')
+        if key=='next':
+            number=self.pour_count+1
+            ordinal,amount,target=self._pour_guidance(number)
+            return (f'这一段注水结束，先等水面下降；随后第{ordinal}段{self._pour_flow(number)}，'
+                    f'本段注入{amount}克水，'
+                    f'电子秤累计到{target}克时停水。')
+        if key=='pour_long':
+            number=self.pour_count
+            ordinal,amount,target=self._pour_guidance(number)
+            return (f'第{ordinal}段{self._pour_flow(number)}，本段{amount}克，'
+                    f'电子秤累计到{target}克时停水。')
+        if key=='drain':
+            return (f'{self.recipe.pours}段共{self._amount(self.recipe.total_water_grams)}克水已完成，'
+                    '接下来等待咖啡滴滤。')
+        return SAY.get(key,'')
+
     def _event(self, kind, key, text='', priority=1, evidence_t=None, **payload):
         event=Event(round(self.clock,3),kind,key,self.phase.value,text,priority,evidence_t,payload)
         self.events.append(event)
@@ -203,7 +309,7 @@ class Coach:
             self.rinse_guidance.record_reminder(self.clock)
         self.last_said[key]=self.clock
         self.last_reminder_at=self.clock
-        self._event('speech',key,SAY.get(key,'') if text is None else text,priority,
+        self._event('speech',key,self.speech_text(key) if text is None else text,priority,
                     self.last_observed if evidence_t is None else evidence_t,**payload)
 
     def start(self, t=0.):
@@ -556,6 +662,8 @@ class Coach:
                         self.say('missing_grounds',cooldown=25,priority=3)
                     else:
                         began=self.history[-2].t
+                        if self.pour_count==0 and self.brew_started_at is None:
+                            self.brew_started_at=began
                         self.transition(Phase.POURING,'water_entering_coffee')
                         if self.pour_count==1 and self.deadline is not None and began+1<self.deadline:
                             self.say('early',cooldown=20,priority=3)
@@ -587,6 +695,10 @@ class Coach:
                     elif self.pour_count>=self.recipe.pours:
                         self.drain_deadline=self.pour_end+self.recipe.drawdown_seconds
                         self.transition(Phase.DRAIN,'recipe_pours_complete');self.say('drain',cooldown=5,evidence_t=self.pour_end)
+                    elif not self.recipe.wait_between_pours:
+                        self.pending_actions.discard('next_ready')
+                        self.transition(Phase.NEXT,'intermediate_pour_complete_direct')
+                        self.say(self.readiness_key('next_ready'),cooldown=5,evidence_t=self.pour_end)
                     else:
                         self.pending_actions.add('next_ready')
                         self.transition(Phase.BETWEEN,'intermediate_pour_complete')
@@ -907,12 +1019,16 @@ class Coach:
         elif action == 'pour_started':
             self.pour_count = round_number
             self.pour_started = self.clock
+            if round_number == 1 and self.brew_started_at is None:
+                self.brew_started_at = self.clock
             self.deadline = None
             self.observed_steps[f'start_pour_{round_number}'] = 'user_confirmed'
             self.transition(Phase.POURING, 'user_confirmed_pour_start')
         elif action == 'pour_ended':
             self.pour_count = round_number
             self.pour_end = self.clock
+            if round_number == 1 and self.brew_started_at is None:
+                self.brew_started_at = self.clock
             self.pour_started = self.no_flow_since = None
             self.pour_interval_unknown = False
             self.resume_pending = False
@@ -925,6 +1041,9 @@ class Coach:
                 self.drain_deadline = self.clock + self.recipe.drawdown_seconds
                 self.timed_completion = False
                 self.transition(Phase.DRAIN, 'user_confirmed_pour_end')
+            elif not self.recipe.wait_between_pours:
+                self.pending_actions.discard('next_ready')
+                self.transition(Phase.NEXT, 'user_confirmed_pour_end_direct')
             else:
                 self.pending_actions.add('next_ready')
                 self.transition(Phase.BETWEEN, 'user_confirmed_pour_end')
@@ -979,13 +1098,14 @@ class Coach:
             self.transition(Phase.DONE,'user_confirmed');self.say('done',priority=2)
         elif action=='first_done':
             self.powder_added=True;self._require_preparation()
+            if self.brew_started_at is None:self.brew_started_at=t
             self.pour_count=1;self.pour_started=None;self.pour_end=t;self.deadline=t+self.recipe.bloom_seconds
             self.transition(Phase.WAIT,'user_confirmed_first_end')
             if self.clock >= self.deadline:self.tick(self.clock)
             else:self.say('bloom')
         elif action=='prepared':
             self.powder_added=True;self._require_preparation()
-            self.pour_count=0;self.pour_started=None;self.history.clear();self.drain_deadline=None
+            self.pour_count=0;self.pour_started=None;self.brew_started_at=None;self.history.clear();self.drain_deadline=None
             self.transition(Phase.FIRST,'user_confirmed_prepared');self.say(self._rinse_message(),cooldown=0,priority=1);self.say('prepared_check' if 'paper_checked' in self.pending_actions else 'first')
         elif action=='second_done':
             self.powder_added=True;self._require_preparation()
@@ -1000,15 +1120,20 @@ class Coach:
         active_pour=self.pour_count if self.pour_started is not None else None
         unfinished=active_pour is not None or (self.phase==Phase.CONFIRM and self.pour_interval_unknown)
         completed_pours=max(0,self.pour_count-int(unfinished))
+        recipe=self.recipe.dict()
+        brew_remaining=(None if self.brew_started_at is None else
+                        max(0,round(self.brew_started_at+self.recipe.total_duration_seconds-self.clock,1)))
         timer=None
         if self.phase==Phase.WAIT and self.deadline is not None:
             key=self.readiness_key('ready')
-            timer={'key':key,'deadline':self.deadline,'phase':'next_pour','text':SAY[key]}
+            timer={'key':key,'deadline':self.deadline,'phase':'next_pour','text':self.speech_text(key)}
         elif self.phase==Phase.DRAIN and self.drain_deadline is not None and not self.timed_completion:
-            timer={'key':'done_timer','deadline':self.drain_deadline,'phase':'drawdown','text':SAY['done_timer']}
+            timer={'key':'done_timer','deadline':self.drain_deadline,'phase':'drawdown','text':self.speech_text('done_timer')}
         return {'phase':self.phase.value,'label':LABELS[self.phase], 'clock':round(self.clock,2),
                 'pours':self.pour_count,'target_pours':self.recipe.pours,'bloom_seconds':self.recipe.bloom_seconds,
-                'dose_grams':COFFEE_DOSE_GRAMS,
+                'dose_grams':self.recipe.dose_grams,'recipe':recipe,
+                'max_brew_seconds':self.recipe.total_duration_seconds,
+                'brew_started_at':self.brew_started_at,'brew_remaining_seconds':brew_remaining,
                 'completed_pours':completed_pours,'active_pour':active_pour,
                 'remaining':max(0,round(timer['deadline']-self.clock,1)) if timer else None,'timer':timer,
                 'last_observed':self.last_observed,'observed_steps':self.observed_steps,

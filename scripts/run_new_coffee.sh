@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
-# One-command launcher for the new_coffee FastAPI relay and optional .225 SSH tunnel.
+# One-command launcher for the new_coffee FastAPI relay.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
   cat <<EOF
-用法: ./scripts/run_new_coffee.sh [--tunnel | --restart] [--help]
+用法: ./scripts/run_new_coffee.sh [--restart] [--help]
 
 启动 new_coffee。本地舞台固定使用 18875。其余配置优先使用已导出的环境变量，再读取 .env。
 
-  --tunnel   后台打开到 pro6000d-225 的本地转发，退出时关闭
-             ssh -N -o ExitOnForwardFailure=yes \\
-               -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \\
-               -L 127.0.0.1:30015:127.0.0.1:30015 pro6000d-225
-  --restart  重启已由本脚本启动的服务，等待 18875 恢复，保留已有隧道
+  --restart  重启已由本脚本启动的服务，等待 18875 恢复
   --help     显示本说明
 
 默认:
@@ -22,7 +18,7 @@ usage() {
   COFFEE_PORT=18875
   COFFEE_ROOT=<仓库>/runtime
   COFFEE_RTC_PROVIDER=omni
-  COFFEE_OMNI_URL=ws://127.0.0.1:30015/v1/realtime
+  COFFEE_OMNI_API_KEY=<平台 API Key，仅保存在本机后端>
   COFFEE_OMNI_STAGE=1
   COFFEE_OMNI_VIDEO=1
   COFFEE_OMNI_LIP_SYNC=1
@@ -66,11 +62,9 @@ load_dotenv() {
   done < "$file"
 }
 
-TUNNEL=0
 RESTART=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --tunnel) TUNNEL=1; shift ;;
     --restart) RESTART=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *)
@@ -80,10 +74,6 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-if [[ "$TUNNEL" -eq 1 && "$RESTART" -eq 1 ]]; then
-  echo "--restart 会保留现有隧道，请单独使用。" >&2
-  exit 2
-fi
 
 load_dotenv "$REPO_ROOT/.env"
 
@@ -91,10 +81,28 @@ export COFFEE_HOST="${COFFEE_HOST:-127.0.0.1}"
 export COFFEE_PORT=18875
 export COFFEE_ROOT="${COFFEE_ROOT:-$REPO_ROOT/runtime}"
 export COFFEE_RTC_PROVIDER="${COFFEE_RTC_PROVIDER:-omni}"
-export COFFEE_OMNI_URL="${COFFEE_OMNI_URL:-ws://127.0.0.1:30015/v1/realtime}"
 export COFFEE_OMNI_STAGE="${COFFEE_OMNI_STAGE:-1}"
 export COFFEE_OMNI_VIDEO="${COFFEE_OMNI_VIDEO:-1}"
 export COFFEE_OMNI_LIP_SYNC="${COFFEE_OMNI_LIP_SYNC:-1}"
+export COFFEE_OMNI_SKIP_WARMUP="${COFFEE_OMNI_SKIP_WARMUP:-1}"
+
+# Ensure Lizi Omni platform traffic bypasses local HTTP/HTTPS proxy env vars.
+_LIZI_NO_PROXY="api.lizilizi.com,lizilizi.com,.lizilizi.com,127.0.0.1,localhost"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$_LIZI_NO_PROXY"
+export no_proxy="${no_proxy:+$no_proxy,}$_LIZI_NO_PROXY"
+
+# Production always uses the fixed HTTPS/WSS platform origins. Ignore stale
+# direct-WebSocket settings so an old shell or .env cannot silently restore a
+# tunnel on a normal launch.
+if [[ -n "${COFFEE_OMNI_URL+x}" || -n "${COFFEE_OMNI_TOKEN+x}" ]]; then
+  echo "提示: COFFEE_OMNI_URL / COFFEE_OMNI_TOKEN 已废弃，本次启动将忽略。" >&2
+fi
+unset COFFEE_OMNI_URL COFFEE_OMNI_TOKEN
+
+if [[ -z "${COFFEE_OMNI_API_KEY:-}" ]]; then
+  echo "警告: 未配置 COFFEE_OMNI_API_KEY。页面仍会启动，但无法获取 Lizi Omni 临时凭证。" >&2
+  echo "      请在 $REPO_ROOT/.env 中配置平台 API Key。" >&2
+fi
 
 if [[ "$COFFEE_ROOT" == /* ]]; then
   COFFEE_ROOT_ABS="$COFFEE_ROOT"
@@ -112,34 +120,6 @@ fi
 
 if [[ "$RESTART" -eq 1 ]]; then
   exec "$PYTHON" "$REPO_ROOT/scripts/start_server.py" --restart
-fi
-
-TUNNEL_PID=""
-cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
-  if [[ -n "$TUNNEL_PID" ]]; then
-    kill "$TUNNEL_PID" 2>/dev/null || true
-    wait "$TUNNEL_PID" 2>/dev/null || true
-    TUNNEL_PID=""
-  fi
-  exit "$status"
-}
-trap cleanup EXIT INT TERM
-
-if [[ "$TUNNEL" -eq 1 ]]; then
-  echo "打开 SSH 隧道: 127.0.0.1:30015 -> pro6000d-225:30015"
-  ssh -N -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
-    -L 127.0.0.1:30015:127.0.0.1:30015 pro6000d-225 &
-  TUNNEL_PID=$!
-  sleep 0.4
-  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-    echo "SSH 隧道没有留下来。检查到 pro6000d-225 的登录，以及本机 30015 是否空闲。" >&2
-    wait "$TUNNEL_PID" 2>/dev/null || true
-    TUNNEL_PID=""
-    exit 1
-  fi
 fi
 
 mkdir -p "$COFFEE_ROOT_ABS"
@@ -175,7 +155,7 @@ if [[ "${USER_COUNT:-0}" == "0" ]]; then
 fi
 
 echo "new_coffee  http://${COFFEE_HOST}:${COFFEE_PORT}/stage"
-echo "Omni       ${COFFEE_OMNI_URL}"
+echo "Omni       https://api.lizilizi.com (WMP2)"
 echo "数据目录   ${COFFEE_ROOT_ABS}"
 cd "$REPO_ROOT"
 "$PYTHON" "$REPO_ROOT/scripts/start_server.py"

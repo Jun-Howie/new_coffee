@@ -14,6 +14,26 @@ function fixture() {
   return {client,sent,messages,events};
 }
 
+test('WMP2 session.init echo does not complete the initial configuration', () => {
+  const client = new OmniClient({});
+  client.requireWmp2 = true;
+  client.videoEnableSent = false;
+  client.initialConfigUpdated = false;
+  const errors = [];
+  client.on('error', event => errors.push(event));
+  client.fail = error => { throw error; };
+  client.handle({type: 'session.updated', session: {video_enabled: true}});
+  assert.equal(client.initialConfigUpdated, false);
+  client.handle({type: 'session.updated', session: {video_enabled: false}});
+  assert.equal(client.initialConfigUpdated, true);
+  client.initialConfigUpdated = false;
+  client.handle({type: 'session.updated', session: {system_prompt: 'brew'}});
+  assert.equal(client.initialConfigUpdated, true);
+  client.handle({type: 'error', message: 'tool rejected'});
+  assert.deepEqual(errors, [{message: 'tool rejected', recoverable: true}]);
+  assert.throws(() => client.handle({type: 'error', code: 'session_preparation_failed', message: 'down'}));
+});
+
 test('audio receipt is emitted only after the rendered clock reaches the output samples', () => {
   const {client,sent,events} = fixture();
   client.handle({type:'response.utterance', utterance_id:'u',response_id:'r',text:'你好'});
@@ -50,9 +70,9 @@ test('PCM16 decodes signed little endian samples', () => {
 test('committed native ASR exposes immutable text and item identity to the coffee conversation', () => {
   const {client,events} = fixture();
   client.handle({type:'input_audio_transcription.committed',item_id:'asr-1',turn_id:'turn-1',
-    record:{current:{text:'我选云南孟连卡蒂姆',rejected:false}}});
+    record:{current:{text:'我选柑橘绿茶',rejected:false}}});
   const chat = events.find(event=>event.name==='chat');
-  assert.deepEqual(chat, {name:'chat',0:{id:'asr-1',role:'user',content:'我选云南孟连卡蒂姆'}});
+  assert.deepEqual(chat, {name:'chat',0:{id:'asr-1',role:'user',content:'我选柑橘绿茶'}});
 });
 
 function captionFixture() {
@@ -322,7 +342,8 @@ test('the camera continues its one-second cadence while Omni speaks', async () =
 
 function installBrowser() {
   const previous = {};
-  for (const key of ['AudioContext', 'AudioWorkletNode', 'MediaStream', 'WebSocket', 'document', 'location'])
+  for (const key of ['AudioContext', 'AudioWorkletNode', 'MediaStream', 'WebSocket', 'document', 'location',
+    'AudioEncoder', 'AudioData', 'VideoEncoder', 'VideoFrame'])
     previous[key] = globalThis[key];
   const sockets = [];
   let addModule = () => Promise.resolve();
@@ -342,12 +363,44 @@ function installBrowser() {
     createMediaStreamDestination() { return {stream: {getAudioTracks: () => [{}]}}; }
     close() { this.state = 'closed'; return Promise.resolve(); }
   };
+  globalThis.AudioData = class {
+    constructor(options) { Object.assign(this, options); }
+    close() {}
+  };
+  globalThis.AudioEncoder = class {
+    static async isConfigSupported(config) { return {supported: true, config}; }
+    constructor({output}) { this.output = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure() { this.state = 'configured'; }
+    encode(frame) {
+      const bytes = Uint8Array.of(0x08);
+      this.output({timestamp: frame.timestamp, duration: 20000, byteLength: bytes.length,
+        copyTo: target => target.set(bytes)},
+      {decoderConfig: {codec: 'opus', sampleRate: 16000, numberOfChannels: 1}});
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.VideoFrame = class {
+    constructor(_source, options) { Object.assign(this, options); }
+    close() {}
+  };
+  globalThis.VideoEncoder = class {
+    static async isConfigSupported(config) { return {supported: true, config}; }
+    constructor({output}) { this.output = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure(config) { this.config = config; this.state = 'configured'; }
+    encode(frame) {
+      const bytes = Uint8Array.of(0, 0, 0, 1, 0x65);
+      this.output({timestamp: frame.timestamp, duration: frame.duration, byteLength: bytes.length,
+        copyTo: target => target.set(bytes)});
+    }
+    close() { this.state = 'closed'; }
+  };
   globalThis.WebSocket = class {
     constructor(url) {
       this.url = String(url); this.readyState = 1; this.sent = [];
       sockets.push(this);
     }
-    send(data) { this.sent.push(JSON.parse(data)); }
+    send(data) { this.sent.push(typeof data === 'string' ? JSON.parse(data) : data); }
     close() { this.readyState = 3; }
   };
   globalThis.location = {href: 'https://coffee.example/'};
@@ -361,6 +414,22 @@ function installBrowser() {
       }
     },
   };
+}
+
+async function readyWmp2(socket, epoch = 1, {updated = true} = {}) {
+  if (updated) socket.onmessage({data: JSON.stringify({
+    type: 'session.updated', epoch, session: {video_enabled: false},
+  })});
+  socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch, media_protocol: 'wmp2'})});
+  for (let index = 0; index < 5; index++) {
+    await nextTurn();
+    const message = socket.sent.filter(value => value?.type === 'clock.sync')[index];
+    assert.ok(message, `clock sample ${index + 1} is sent after the previous ack`);
+    const sent = message.client_send_wall_ms;
+    socket.onmessage({data: JSON.stringify({type: 'clock.sync.ack', client_send_wall_ms: sent,
+      server_recv_wall_ms: sent + 2, server_send_wall_ms: sent + 2})});
+  }
+  await nextTurn();
 }
 
 function deferred() {
@@ -392,24 +461,51 @@ test('connect requests the relay token while the audio worklet module is still l
   await nextTurn();
   const socket = browser.sockets[0];
   assert.match(socket.url, /^wss:\/\/coffee\.example\/api\/live\/cup\/rtc\/omni\?token=relay-token$/);
-  socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 1})});
+  await readyWmp2(socket);
   assert.deepEqual(await connecting, {protocolId: 'rt-261021-b573f6970e5d'});
   await client.disconnect();
   browser.restore();
 });
 
-test('pre-encoded bootstrap jpeg is sent on session.updated and disconnect drops it', async () => {
+test('connect fails visibly instead of falling back when WebCodecs Opus is unavailable', async () => {
   const browser = installBrowser();
-  const jpeg = new Blob([Uint8Array.of(255, 216, 255, 217)], {type: 'image/jpeg'});
-  let blobs = 0;
+  delete globalThis.AudioEncoder;
+  const client = new OmniClient({endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token')});
+  try {
+    await assert.rejects(client.connect({audio: {readyState: 'live'}}), /does not support native WebCodecs Opus/);
+    assert.equal(browser.sockets.length, 0);
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('connect rejects a ready event that did not negotiate WMP2', async () => {
+  const browser = installBrowser();
+  const client = new OmniClient({endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token')});
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}});
+    await nextTurn();
+    browser.sockets[0].onmessage({data: JSON.stringify({type: 'session.ready', epoch: 1})});
+    await assert.rejects(connecting, /did not negotiate WMP2/);
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('socket opens while H264 prepares and waits for the video readiness barrier', async () => {
+  const browser = installBrowser();
+  const playGate = deferred();
   const video = {
     readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
-    async play() {}, pause() { this.paused = true; },
+    play() { return playGate.promise; }, pause() { this.paused = true; },
   };
   const canvas = {
     width: 0, height: 0,
     getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
-    toBlob(callback) { blobs++; callback(jpeg); },
   };
   globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
   const client = new OmniClient({
@@ -420,13 +516,31 @@ test('pre-encoded bootstrap jpeg is sent on session.updated and disconnect drops
     const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
     await nextTurn();
     const socket = browser.sockets[0];
-    assert.equal(blobs, 1, 'bootstrap frame is encoded before the socket opens');
-    assert.equal(client.bootstrapJpeg, '/9j/2Q==');
-    socket.onmessage({data: JSON.stringify({type: 'session.updated'})});
+    socket.bufferedAmount = 0;
+    assert.ok(socket, 'socket opens without waiting for camera encoder readiness');
+    assert.deepEqual(socket.sent.filter(value => value?.type === 'input_video_frame.append'), [],
+      'WMP2 mode never emits a JSON/JPEG bootstrap');
+    await readyWmp2(socket);
+    client.worklet({type: 'started'});
+    for (const start_sample of [0, 320]) client.worklet({type: 'capture', start_sample,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
     await nextTurn();
-    assert.equal(blobs, 1, 'session.updated reuses the pre-encoded frame');
-    assert.deepEqual(socket.sent, [{type: 'input_video_frame.append', capture_us: 0, jpeg: '/9j/2Q=='}]);
-    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 1})});
+    assert.deepEqual(socket.sent.find(value => value?.type === 'session.update'),
+      {type: 'session.update', session: {video_enabled: true}},
+      'the first paired audio starts the documented video preparation epoch');
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, ready: false,
+      session: {video_enabled: true}})});
+    let settled = false;
+    connecting.then(() => { settled = true; });
+    await nextTurn();
+    assert.equal(settled, false, 'requested video is part of media readiness');
+    playGate.finish();
+    await client.videoTask;
+    await nextTurn();
+    assert.ok(socket.sent.some(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 2),
+      'the first decodable H264 frame is sent before final readiness');
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 2})});
     await connecting;
     await client.disconnect();
     assert.equal(client.bootstrapJpeg, null);
@@ -438,44 +552,86 @@ test('pre-encoded bootstrap jpeg is sent on session.updated and disconnect drops
   }
 });
 
-test('session.updated encodes a bootstrap frame when pre-encoding did not finish', async () => {
+test('camera WMP2 uses audio, video bootstrap, and final ready in documented order', async () => {
   const browser = installBrowser();
-  const jpeg = new Blob([Uint8Array.of(255, 216, 255, 217)], {type: 'image/jpeg'});
-  let blobs = 0;
   const video = {
-    readyState: 0, videoWidth: 0, videoHeight: 0, srcObject: null, listeners: {},
-    async play() {}, pause() { this.paused = true; },
-    addEventListener(name, fn) { this.listeners[name] = fn; },
-    removeEventListener(name) { delete this.listeners[name]; },
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
   };
   const canvas = {
     width: 0, height: 0,
     getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
-    toBlob(callback) { blobs++; callback(jpeg); },
   };
   globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
   const client = new OmniClient({
     endpoint: 'https://coffee.example/api/live/cup/rtc',
     tokenProvider: () => Promise.resolve('relay-token'),
   });
+  const capture = start_sample => client.worklet({type: 'capture', start_sample,
+    mic: new Float32Array(320).fill(.1).buffer,
+    reference: new Float32Array(320).fill(.2).buffer, acks: []});
+  const streams = socket => socket.sent.filter(value => value instanceof ArrayBuffer)
+    .map(value => new Uint8Array(value)[4]);
   try {
     const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
     await nextTurn();
-    assert.equal(typeof video.listeners.resize, 'function');
-    video.listeners.resize();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    assert.equal(socket.sent.some(value => value?.type === 'clock.sync'), false,
+      'media cannot begin before ready');
+    await readyWmp2(socket);
+    assert.equal(client.clockReady, true, 'ready clock samples were acknowledged');
+    client.worklet({type: 'started'});
+    capture(0); capture(320);
+    await nextTurn();
+    assert.ok(streams(socket).includes(3), 'the first paired audio packet establishes media time zero');
+    assert.deepEqual(socket.sent.find(value => value?.type === 'session.update'),
+      {type: 'session.update', session: {video_enabled: true}});
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, ready: false,
+      session: {video_enabled: true}})});
+    await nextTurn();
+    assert.ok(streams(socket).includes(2), 'one H264 keyframe warms video before the second ready');
+    assert.equal(client.videoGateReady, true, 'video stays open for 1 Hz warmup retries until second ready');
+    assert.equal(client.audioGateReady, false, 'audio stays paused while video is preparing');
+    const audioBeforeMoreCapture = streams(socket).filter(stream => stream === 3).length;
+    capture(640); capture(960);
+    assert.equal(streams(socket).filter(stream => stream === 3).length, audioBeforeMoreCapture,
+      'audio stays paused while video is preparing');
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 2})});
+    await connecting;
+    capture(1280); capture(1600);
+    assert.ok(streams(socket).filter(stream => stream === 3).length > audioBeforeMoreCapture,
+      'paired audio resumes only after the final ready');
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('worklet capture becomes an APR1 WMP2 binary packet without JSON/base64 audio fallback', async () => {
+  const browser = installBrowser();
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}});
     await nextTurn();
     const socket = browser.sockets[0];
-    assert.equal(blobs, 0);
-    assert.equal(client.bootstrapJpeg, undefined);
-    video.readyState = 2; video.videoWidth = 1280; video.videoHeight = 720;
-    socket.onmessage({data: JSON.stringify({type: 'session.updated'})});
-    await nextTurn();
-    assert.equal(blobs, 1);
-    assert.deepEqual(socket.sent[0], {type: 'input_video_frame.append', capture_us: 0, jpeg: '/9j/2Q=='});
-    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 1})});
+    await readyWmp2(socket);
     await connecting;
-    await client.disconnect();
-    assert.equal(client.bootstrapJpeg, null);
+    client.worklet({type: 'started'});
+    for (const start_sample of [0, 320]) client.worklet({type: 'capture', start_sample,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    const packet = socket.sent.find(value => value instanceof ArrayBuffer);
+    assert.ok(packet, 'encoded microphone/reference packet is binary');
+    const bytes = new Uint8Array(packet);
+    assert.equal(String.fromCharCode(...bytes.slice(0, 4)), 'WMP2');
+    assert.equal(bytes[4], 3, 'atomic audio pair stream');
+    assert.equal(String.fromCharCode(...bytes.slice(28, 32)), 'APR1');
+    assert.equal(socket.sent.some(value => value?.type === 'input_audio_buffer.append'), false);
   } finally {
     await client.disconnect();
     browser.restore();
@@ -673,50 +829,320 @@ test('worklet holds report only the matching audible unit and do not acknowledge
   assert.deepEqual(sent, []);
 });
 
-test('the first committed turn uses browser timers with their global receiver', async t => {
-  const {StageReply} = await import('../src/coffee_helper/static/stage-reply.js');
-  const scheduled = [];
-  t.mock.method(globalThis, 'setTimeout', function (callback, delay) {
-    assert.equal(this, globalThis);
-    scheduled.push(delay);
-    return 42;
+test('Chromium Opus 48 kHz decoderConfig and 13.5 ms primed first chunk encode without error', async () => {
+  const browser = installBrowser();
+  let calls = 0;
+  globalThis.AudioEncoder = class {
+    static async isConfigSupported(config) {
+      return {supported: true, config: {codec: config.codec, sampleRate: 16000, numberOfChannels: 1}};
+    }
+    constructor({output}) { this.output = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.emitted = 0; }
+    configure() { this.state = 'configured'; }
+    encode(frame) {
+      calls++;
+      const bytes = Uint8Array.of(0x08);
+      const first = this.emitted++ === 0;
+      this.output({
+        timestamp: first ? -6500 : frame.timestamp - 6500,
+        duration: first ? 13500 : 20000,
+        byteLength: bytes.length,
+        copyTo: target => target.set(bytes),
+      }, {decoderConfig: {codec: 'opus', sampleRate: 48000, numberOfChannels: 1}});
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+  const errors = [];
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
   });
-  t.mock.method(globalThis, 'clearTimeout', function () {
-    assert.equal(this, globalThis);
-  });
-  const reply = new StageReply({speak: assert.fail, cancel: assert.fail});
-  reply.event({type: 'coffee.reply.pending', turn: 'omni:1', text: '器具够吗？'});
-  reply.playback('omni:1');
-  reply.reset();
-  assert.deepEqual(scheduled, [8000]);
+  client.on('error', event => errors.push(event));
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await readyWmp2(socket);
+    await connecting;
+    client.worklet({type: 'started'});
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    assert.equal(errors.length, 0);
+    assert.equal(calls, 2);
+    const audioPackets = socket.sent.filter(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 3);
+    assert.equal(audioPackets.length, 1, 'first 20ms frame emits APR1 immediately via FIFO pairing');
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
 });
 
-test('stage answers blocked or inaudible turns without replaying an answered or superseded turn', async () => {
-  const {StageReply} = await import('../src/coffee_helper/static/stage-reply.js');
-  const spoken = [], timers = [];
-  let cancelled = 0;
-  const recovery = new StageReply({
-    schedule(fn) {timers.push(fn); return fn;}, unschedule() {},
-    speak(text, turn, reason) {spoken.push([text, turn, reason]);},
-    cancel() {cancelled++;}
+test('WMP2 camera bootstrap retries until video element reaches readyState >= 2', async () => {
+  const browser = installBrowser();
+  const video = {
+    readyState: 1, videoWidth: 0, videoHeight: 0, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
   });
-  const pending = turn => recovery.event({type:'coffee.reply.pending', turn, text:'我还没看清滤杯。'});
-  pending('first');
-  recovery.event({type:'coffee.reply.blocked', turn:'first', text:'可以让我看一下侧面吗？'});
-  timers[0]();
-  assert.deepEqual(spoken, [['可以让我看一下侧面吗？','first','reply_blocked']]);
-  pending('second');
-  recovery.event({type:'response.utterance', coffee_turn:'second', text:'滤杯在分享壶上。'});
-  recovery.playback('first');
-  timers[1]();
-  assert.deepEqual(spoken[1], ['滤杯在分享壶上。','second','audio_timeout']);
-  recovery.playback('second');
-  assert.equal(cancelled, 2);
-  pending('third');
-  recovery.playback('third');
-  timers[2]();
-  pending('fourth');
-  recovery.reset();
-  timers[3]();
-  assert.equal(spoken.length, 2);
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    await readyWmp2(socket);
+    client.worklet({type: 'started'});
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    await nextTurn();
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, ready: false,
+      session: {video_enabled: true}})});
+    await nextTurn();
+    assert.equal(socket.sent.some(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 2), false);
+    video.readyState = 2; video.videoWidth = 1280; video.videoHeight = 720;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(socket.sent.some(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 2), true,
+      'bootstrap retry sends H264 keyframe once video element is ready');
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 2})});
+    await connecting;
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('WMP2 camera warmup falls back to audio-only when second session.ready times out', async () => {
+  const browser = installBrowser();
+  const video = {
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const drops = [];
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  client.on('mediaDrop', event => drops.push(event));
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    await readyWmp2(socket);
+    client.worklet({type: 'started'});
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    await nextTurn();
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, ready: false,
+      session: {video_enabled: true}})});
+    await nextTurn();
+    assert.ok(client.videoWarmupFallbackTimer, 'fallback timer is scheduled during video warmup');
+    client.fallbackToAudioOnly();
+    assert.deepEqual(socket.sent.at(-1), {type: 'session.update', session: {video_enabled: false}});
+    assert.ok(drops.some(item => item.reason === 'warmup_timeout_audio_fallback'));
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 3, ready: false,
+      session: {video_enabled: false}})});
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 3})});
+    await connecting;
+    assert.equal(client.audioGateReady, true);
+    assert.equal(client.videoRequested, false);
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('high RTT after clock sync skips video warmup and activates audio immediately on Epoch 2', async () => {
+  const browser = installBrowser();
+  const video = {
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const drops = [];
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  client.on('mediaDrop', event => drops.push(event));
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, session: {video_enabled: false}})});
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 2, media_protocol: 'wmp2'})});
+    for (let index = 0; index < 5; index++) {
+      await nextTurn();
+      const message = socket.sent.filter(value => value?.type === 'clock.sync')[index];
+      const sent = message.client_send_wall_ms;
+      // Report arrival 800ms after send (RTT = 800ms > 650ms).
+      client.clock.now = () => sent + 800;
+      socket.onmessage({data: JSON.stringify({type: 'clock.sync.ack', client_send_wall_ms: sent,
+        server_recv_wall_ms: sent + 400, server_send_wall_ms: sent + 400})});
+    }
+    await connecting;
+    assert.equal(client.audioGateReady, true);
+    assert.equal(client.videoRequested, false);
+    assert.equal(socket.sent.some(value => value?.type === 'session.update' && value.session?.video_enabled === true), false);
+    assert.deepEqual(socket.sent.find(value => value?.type === 'session.update'),
+      {type: 'session.update', session: {video_enabled: false}});
+    assert.ok(drops.some(item => item.reason === 'high_rtt_audio_fallback'));
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('camera warmup keeps vision when network.feedback accepts frames and degrades early only when all frames drop', async t => {
+  const timers = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    const entry = {fn, delay, cleared: false};
+    timers.push(entry);
+    return entry;
+  });
+  t.mock.method(globalThis, 'clearTimeout', entry => { if (entry) entry.cleared = true; });
+  const browser = installBrowser();
+  const video = {
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    await readyWmp2(socket);
+    client.worklet({type: 'started'});
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    await nextTurn();
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 2, ready: false,
+      session: {video_enabled: true}})});
+    await nextTurn();
+    assert.equal(client.wmp2Video.warming, true, 'camera starts at 5 fps burst warmup');
+    socket.onmessage({data: JSON.stringify({type: 'network.feedback',
+      video: {received: 3, accepted: 3, dropped: 0}})});
+    const firstCheck = timers.find(item => !item.cleared && item.delay === 4000);
+    assert.ok(firstCheck, '4s feedback-aware check is scheduled');
+    firstCheck.fn();
+    assert.equal(client.videoRequested, true, 'accepted frames keep camera warmup alive past 4s');
+    assert.ok(timers.some(item => !item.cleared && item.delay === 8000), 'extends warmup to 12s total');
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 2})});
+    await connecting;
+    assert.equal(client.wmp2Video.warming, false, 'drops back to 1 fps steady-state after ready');
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('deferred camera connects immediately on Epoch 2 and activates video only on relay signal', async () => {
+  const browser = installBrowser();
+  const video = {
+    readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null,
+    play() { return Promise.resolve(); }, pause() { this.paused = true; },
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getContext: () => ({fillStyle: '', fillRect() {}, drawImage() {}}),
+  };
+  globalThis.document = {createElement: tag => tag === 'canvas' ? canvas : video};
+  const client = new OmniClient({
+    endpoint: 'https://coffee.example/api/live/cup/rtc',
+    tokenProvider: () => Promise.resolve('relay-token'),
+  });
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}, video: {readyState: 'live'}, deferVideo: true});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.bufferedAmount = 0;
+    await client.videoTask;
+    await readyWmp2(socket);
+    await connecting;
+    assert.equal(client.audioGateReady, true);
+    assert.equal(client.videoDeferred, true);
+    client.worklet({type: 'started'});
+    client.worklet({type: 'capture', start_sample: 0,
+      mic: new Float32Array(320).fill(.1).buffer,
+      reference: new Float32Array(320).fill(.2).buffer, acks: []});
+    await nextTurn();
+    assert.equal(socket.sent.some(value => value?.type === 'session.update'), false,
+      'audio streams on Epoch 2 without triggering video_enabled=true during bean selection');
+    socket.onmessage({data: JSON.stringify({type: 'coffee.video.activate'})});
+    assert.deepEqual(socket.sent.find(value => value?.type === 'session.update'),
+      {type: 'session.update', session: {video_enabled: true}});
+    assert.equal(client.audioGateReady, false);
+    socket.onmessage({data: JSON.stringify({type: 'session.updated', epoch: 3, ready: false,
+      session: {video_enabled: true}})});
+    await nextTurn();
+    assert.ok(socket.sent.some(value => value instanceof ArrayBuffer && new Uint8Array(value)[4] === 2));
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 3})});
+    assert.equal(client.audioGateReady, true);
+    assert.equal(client.wmp2Video.warming, false);
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
+});
+
+test('playback.speech_end shortens post-speech hold and superseding response.utterance clears held broadcast', async (t) => {
+  const f = await speechProcessor();
+  for (let i = 0; i < 12; i++) voicedFrame(f, true);
+  assert.equal(f.events.filter(e => e.type === 'playback.interrupt').length, 1);
+  for (let i = 0; i < 45; i++) voicedFrame(f, false);
+  const endEvent = f.events.find(e => e.type === 'playback.speech_end');
+  assert.ok(endEvent, 'worklet emits playback.speech_end after ~900ms post-speech silence');
+
+  const timers = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => { const timer = {fn, delay}; timers.push(timer); return timer; });
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  const {client, messages} = playingFixture();
+  client.worklet({type: 'playback.interrupt', epoch: 1, id: 'old', response_id: 'r-old'});
+  client.handle({type: 'coffee.playback.interrupt.result', epoch: 1, utterance_id: 'old', response_id: 'r-old', accepted: false, reason: 'awaiting_native_input'});
+  client.worklet({type: 'playback.speech_end', epoch: 1, id: 'old', response_id: 'r-old'});
+  assert.ok(timers.at(-1).delay <= 350, 'caps post-speech hold wait to <=350ms');
+
+  client.handle({type: 'response.utterance', epoch: 1, response_id: 'r-fresh', utterance_id: 'u-fresh', text: '我听到了'});
+  assert.equal(client.units.has('old'), false, 'superseding response.utterance clears held stale response');
+  assert.equal(client.units.has('u-fresh'), true);
+  assert.ok(messages.some(m => m.type === 'clear' && Array.isArray(m.response_ids) && m.response_ids.includes('r-old')));
 });

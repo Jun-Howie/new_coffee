@@ -3,8 +3,6 @@ import hashlib
 import math
 import re
 
-from .domain import COFFEE_DOSE_GRAMS
-
 _ENVELOPE = re.compile(
     r'(?:<current_time>[^<>]{1,160}</current_time>\s*)?'
     r'(?:<platform_message>[^<>]{1,12000}</platform_message>\s*)*'
@@ -48,6 +46,7 @@ _FOLLOWUP_TAIL = re.compile(
     r'[，,、。！!\s]*'
     r'(?:'
     r'(?:然后|现在|下一步|接下来)呢'
+    r'|(?:下一步|接下来)(?:是什么)?'
     r'|(?:你)?教我下一步(?:该)?怎么做'
     r'|(?:下一步|接下来)(?:该)?怎么(?:做|弄|操作)'
     r'|(?:直接)?(?:告诉我|说说|讲讲)?(?:现在|下一步|接下来)(?:该|要)?(?:干什么|做什么|干啥|做啥)'
@@ -76,12 +75,28 @@ def _strip_address(text):
     return text
 
 
+_ASR_HOMOPHONES = (
+    ('绿杯', '滤杯'), ('率杯', '滤杯'), ('铝杯', '滤杯'),
+    ('绿纸水', '滤纸水'), ('滤脂水', '滤纸水'), ('润脂水', '滤纸水'),
+    ('润湿水', '滤纸水'), ('冲湿水', '滤纸水'),
+    ('绿纸', '滤纸'),
+    ('分香壶', '分享壶'), ('分享湖', '分享壶'),
+)
+
+
+def _normalize_asr_homophones(text):
+    for wrong, right in _ASR_HOMOPHONES:
+        if wrong in text:
+            text = text.replace(wrong, right)
+    return text
+
+
 def report(text, phase=None):
     if hasattr(phase, 'value'):
         phase = phase.value
     if not text or _WHOLE_REJECT.search(text):
         return None
-    text = _strip_address(text)
+    text = _normalize_asr_homophones(_strip_address(text))
     if not text or _WHOLE_REJECT.search(text):
         return None
     # "我已经倒掉滤纸水了，现在呢？" and "架好滤杯了，你教我下一步怎么做吧" are
@@ -108,7 +123,10 @@ def report(text, phase=None):
         # An uncertain step question ("贴好了吗？") does not unlock the words after it.
         parts = re.split(r'(?<=[？?。！!；;\n])', text)
         questions = [part.strip() for part in parts if part.strip() and re.search(r'[?？]', part)]
-        inspection = re.compile(r'^(?:你)?(?:看到没有|看到了吗|看见了吗|看见没有)[？?]+$')
+        inspection = re.compile(
+            r'^(?:(?:你)?(?:看到没有|看到了吗|看见了吗|看见没有)'
+            r'|(?:然后|现在|下一步|接下来)(?:呢|怎么做|干什么|做什么)?)[？?]+$'
+        )
         if questions and all(inspection.fullmatch(part) for part in questions):
             for part in parts:
                 part = part.strip()
@@ -142,7 +160,7 @@ def report(text, phase=None):
     completed = bool(re.search(r'已经|(?:了|啦|完|好)[。！!]*$', text))
     text = re.sub(r'[\s，,。！!；;]', '', text)
     text = re.sub(
-        r'^(?:(?:好了|好的|好|嗯|喂|哎|对|是的|行|我现在|现在|我们|我|都已经|已经|都|也|OK|ok|Ok|啊|其实)+)',
+        r'^(?:(?:好了|好的|好|那|嗯|喂|哎|对|是的|行|我现在|现在|我们|我|都已经|已经|都|也|OK|ok|Ok|啊|其实)+)',
         '', text)
     if re.fullmatch(r'(?:把)?(?:加入好|加好|倒好|放好)咖啡粉(?:了|啦)?', text):
         return 'grounds_added', None
@@ -160,19 +178,33 @@ def report(text, phase=None):
         ('rinse_discarded', r'(?:(?:把)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水)(?:已经)?倒(?:掉|完|干净)|(?:把)?倒(?:掉|完|干净)(?:了|啦)?(?:滤纸水|润纸水|润脂水|分享壶里的水|壶里的水))(?:了|啦)?'),
         ('grounds_added', r'(?:把)?(?:咖啡粉|粉)(?:已经)?(?:加好|加完|加入|倒好|倒完|放好|放入|放进去)(?:滤杯|了)?了?'),
         ('surface_low', r'(?:水面|水位)(?:已经)?(?:降下来了|降下去|降下|回落|下降)(?:了)?'),
-        ('brew_finished', r'(?:最后一滴|咖啡|滴滤)(?:已经)?(?:滴完|滴完了|完成|结束)(?:了)?'),
+        ('brew_finished', r'(?:(?:最后一滴|咖啡|滴滤)(?:已经)?(?:滴完|滴滤完成|滴完了|完成|结束)(?:可以出杯|出杯)?|(?:已经)?(?:滴滤完成|全部滴完|全都滴完|滴完了)(?:可以出杯|出杯)?)(?:了|啦|呢)?'),
     )
     for action, pattern in patterns:
         if re.fullmatch(pattern, text):
             return action, None
+    pour_start_numbered = re.fullmatch(
+        r'(?:(?:已经)?开始第([一二三四五12345])(?:轮|次|段)(?:注水|做水|水)?|第([一二三四五12345])(?:轮|次|段)(?:注水|做水|水)?(?:已经)?开始)(?:了|啦)?',
+        text)
+    if pour_start_numbered:
+        token = pour_start_numbered.group(1) or pour_start_numbered.group(2)
+        return 'pour_started', int(token) if token.isdigit() else '一二三四五'.index(token) + 1
+    if phase in ('first_pour', 'next_pour', 'intermediate_wait') and re.fullmatch(
+            r'(?:(?:已经)?(?:开始注水|起水|注水开始)|正在注水)(?:了|啦)?', text):
+        return 'pour_started', (1 if phase == 'first_pour' else None)
     verb_first = re.fullmatch(
-        r'(?:注完|住完|倒完|做完|做做完)第([一二三四五12345])(?:轮|次)(?:水|注水|做水)?(?:了|啦)?', text)
+        r'(?:完成|冲完|注好|注完|住完|倒完|做完|做做完)(?:了)?第([一二三四五12345])(?:轮|次|段)(?:水|注水|做水)?(?:了|啦)?', text)
     pouring = verb_first or re.fullmatch(
-        r'第([一二三四五12345])(?:轮|次)(?:注水|做水|水)(?:已经)?(?:注完|住完|倒完|做完|完成|结束|停下|停水|停了|完了|完)(?:了|啦)?',
+        r'第([一二三四五12345])(?:轮|次|段)(?:注水|做水|水)(?:已经)?(?:注完|住完|倒完|做完|完成|结束|停下|停水|停了|完了|完)(?:了|啦)?',
         text)
     if pouring:
         number = pouring.group(1)
         return 'pour_ended', int(number) if number.isdigit() else '一二三四五'.index(number) + 1
+    if phase in ('first_pour', 'next_pour', 'pouring', 'confirm', 'intermediate_wait') and re.fullmatch(
+            r'(?:(?:这些|全部|所有|三段|三轮)(?:的)?(?:注水|做水|水)(?:已经|都|全都|全部)?'
+            r'|(?:注水|做水)(?:已经)?(?:都|全都|全部))'
+            r'(?:做完|注完|住完|倒完|冲完|完成|结束)(?:了|啦)?', text):
+        return 'all_pours_ended', None
     # Bare "架好了/加好了/放好了" is the dripper only while that step is current.
     # The same "加好了" later must not be read as placing the dripper.
     if phase in ('acquire', 'dripper') and re.fullmatch(r'(?:架好|加好|放好|放稳)(?:了|啦)?', text):
@@ -244,6 +276,21 @@ def reliable_evidence(live, state):
 
 
 def next_instruction(coach):
+    def amount(value):
+        value=float(value)
+        return str(int(value)) if value.is_integer() else ('%.2f' % value).rstrip('0').rstrip('.')
+
+    def pour(number):
+        number=max(1,min(int(number),coach.recipe.pours))
+        ordinal=('一','二','三','四','五')[number-1]
+        grams=amount(coach.recipe.pour_water_grams[number-1])
+        target=amount(sum(coach.recipe.pour_water_grams[:number]))
+        return ordinal,grams,target
+
+    def flow(number):
+        return ('让水流更大、更快地均匀注水' if number>=3 else
+                f'用{coach.recipe.water_flow}均匀注水')
+
     phase = coach.phase.value
     pending = coach.pending_actions
     if getattr(coach, 'voice_preparation_pending', False):
@@ -263,19 +310,34 @@ def next_instruction(coach):
             return '润纸水已倒掉，把滤杯放回分享壶口后告诉我。'
         return '倒掉润纸水并把滤杯放回壶口，完成后告诉我。'
     if phase == 'grounds':
-        return f'接着加入{COFFEE_DOSE_GRAMS}克咖啡粉，整理平整后告诉我“咖啡粉加好了”。'
+        return f'接着加入{amount(coach.recipe.dose_grams)}克咖啡粉，整理平整后告诉我“咖啡粉加好了”。'
     if phase == 'first_pour':
-        return '从粉床中心开始第一轮注水，停水后告诉我“第一轮注水完成了”。'
+        ordinal,grams,target=pour(1)
+        return (f'使用{amount(coach.recipe.water_temperature_c)}°C热水，从粉床中心开始第{ordinal}段注水，'
+                f'{flow(1)}；'
+                f'本段注入{grams}克水，电子秤累计到{target}克时停水，再告诉我。')
     if phase == 'wait':
-        return '放下水壶，等屏幕上的闷蒸倒计时结束。'
+        return f'放下水壶，等屏幕上的{amount(coach.recipe.bloom_seconds)}秒闷蒸倒计时结束。'
     if phase == 'intermediate_wait':
-        return '等水位回落后告诉我“水位降下来了”。'
+        number=coach.pour_count+1
+        ordinal,grams,target=pour(number)
+        return (f'兼容模式下先等水位回落；然后第{ordinal}段{flow(number)}，'
+                f'本段注入{grams}克水，'
+                f'电子秤累计到{target}克时停水。')
     if phase == 'next_pour':
-        return f'接着进行第{("一", "二", "三", "四", "五")[min(coach.pour_count, 4)]}轮注水，结束后告诉我。'
+        number=coach.pour_count+1
+        ordinal,grams,target=pour(number)
+        return (f'接着进行第{ordinal}段注水，{flow(number)}；'
+                f'本段注入{grams}克水，电子秤累计到{target}克时停水，再告诉我。')
     if phase == 'pouring':
-        return '请继续留意水位，停水后告诉我本轮注水完成。'
+        number=coach.pour_count
+        ordinal,grams,target=pour(number)
+        return (f'第{ordinal}段{flow(number)}，本段注入{grams}克水，'
+                f'电子秤累计到{target}克时停水，再告诉我。')
     if phase in ('drawdown', 'confirm'):
-        return '等最后一滴落完，告诉我“最后一滴滴完了”。'
+        return (f'本杯共注入{amount(coach.recipe.total_water_grams)}克水，'
+                f'总冲煮时间以{amount(coach.recipe.total_duration_seconds)}秒为目标；'
+                '等最后一滴落完，告诉我“最后一滴滴完了”。')
     if phase == 'done':
         return '可以移开滤杯，把咖啡倒入杯中品尝了。'
     return '请告诉我你刚刚完成了哪一步。'

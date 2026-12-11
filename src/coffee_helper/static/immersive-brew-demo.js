@@ -9,7 +9,7 @@ export function createBrewDemo(host, options = {}) {
 
   let stage = null, adapter = null, loading = null, generation = 0;
   let state = null, stateOptions = {}, track = null, speaking = 0, mood = null;
-  let lastPlayback = null, held = false;
+  let lastPlayback = null, voiceStatus = null, held = false;
   let lipMode = null, lipFrame = null, lipWeights = null;
   let motionContext = {}, displayedOptions = {}, replayContext = null;
   let pendingStage = null;
@@ -65,6 +65,7 @@ export function createBrewDemo(host, options = {}) {
           options.onMotion?.({step, context, label, camera: 'wide'});
         });
         if (state) adapter.applyServerState(state, stateOptions);
+        if (voiceStatus) adapter.applyVoiceStatus?.(voiceStatus);
         if (pendingStageDemo) {
           const queued = pendingStageDemo;
           pendingStageDemo = null;
@@ -125,6 +126,10 @@ export function createBrewDemo(host, options = {}) {
         if (held) clearLipFrame();
       } else if (event.type === 'end' && !lastPlayback) held = false;
     },
+    applyVoiceStatus(value) {
+      voiceStatus = value ?? null;
+      adapter?.applyVoiceStatus?.(voiceStatus);
+    },
     show() {
       if (unavailable) return;
       if (!state?.phase && stateOptions.active !== false) void ensure();
@@ -138,6 +143,12 @@ export function createBrewDemo(host, options = {}) {
       if (adapter?.demonstrate) return adapter.demonstrate(stageId, stageOptions);
       pendingStageDemo = {stageId, options: stageOptions};
       if (stateOptions.active !== false) void ensure();
+    },
+    syncSpeechStage(text) {
+      return adapter?.syncSpeechStage?.(text) ?? false;
+    },
+    presentUtensils(items) {
+      return adapter?.presentUtensils?.(items) ?? false;
     },
     highlight(target, highlightOptions) {
       if (stage?.highlight) return stage.highlight(target, highlightOptions);
@@ -180,7 +191,7 @@ export function createBrewDemo(host, options = {}) {
       adapter?.dispose?.(); stage?.dispose();
       stage = adapter = loading = null;
       pendingStageDemo = null;
-      state = lastPlayback = track = null;
+      state = lastPlayback = voiceStatus = track = null;
       motionContext = {}; speaking = 0; held = false;
       delete host.dataset.rigRenderer;
       delete host.dataset.stage;

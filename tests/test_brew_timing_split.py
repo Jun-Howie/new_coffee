@@ -22,7 +22,7 @@ def live():
     records=[]
     obj=SimpleNamespace(first_pour_source_t=None,brew_timing_recorded=False,
         coach=SimpleNamespace(clock=40,phase=SimpleNamespace(value='done')),
-        selected_bean={'id':'ethiopia_74110'},
+        selected_bean={'id':'ethiopia_bensa_washed_74158'},
         log=lambda filename,row: records.append(row))
     return obj,records
 
@@ -54,7 +54,7 @@ def test_only_supported_split_is_recorded_and_total_always_survives(source,prepa
     fn=methods()['record_brew_timing']
     obj,records=live()
     obj.first_pour_source_t=first
-    value={'bean_id':'ethiopia_74110','seconds':250,'source':source,'preparation_seconds':preparation}
+    value={'bean_id':'ethiopia_bensa_washed_74158','seconds':250,'source':source,'preparation_seconds':preparation}
     fn(obj,value)
     fn(obj,value)
     assert len(records)==1
