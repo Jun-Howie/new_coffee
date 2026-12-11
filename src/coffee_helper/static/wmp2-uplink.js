@@ -366,7 +366,7 @@ function fit(sourceWidth, sourceHeight, width = 960, height = 540) {
 /** Captures a MediaStreamTrack as H.264 Annex-B on a fixed 960x540 canvas. */
 export class Wmp2VideoUplink {
   constructor({writer, onError = () => {}, onDrop = () => {}, shouldCapture = () => true,
-    maxFps = 1, warmupFps = 5, bitrateBps = 400000}) {
+    maxFps = 2, warmupFps = 5, bitrateBps = 500000}) {
     if (!(writer instanceof Wmp2PacketWriter)) throw new TypeError('WMP2 writer is required');
     Object.assign(this, {writer, onError, onDrop, shouldCapture, maxFps, warmupFps, bitrateBps});
     this.pending = new Map(); this.closed = false; this.lastKey = -Infinity; this.needsKeyframe = true;

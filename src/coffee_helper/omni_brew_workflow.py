@@ -243,8 +243,8 @@ def workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
 
 
 SINGLE_NODE_MIN_CONFIDENCE = {
-    'dripper_seated': 0.62,
-    'paper_seated': 0.93,
+    'dripper_seated': 0.72,
+    'paper_seated': 0.90,
     'rinsing': 0.50,
     'paper_wet': 0.50,
     'rinse_discarded': 0.56,
@@ -354,6 +354,9 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
         definition['flow']['initial_node'] = name
         node = deepcopy(full['flow']['nodes'][name])
         node.pop('functions', None)
+        if name.startswith('pour_'):
+            # start_pour_* already announced the pour target; pour_* silently watches for stop.
+            node['respond_immediately'] = False
         definition['flow']['nodes'] = {name: node}
         definition['finish_when'] = {'done': name}
         binding = deepcopy(full['bindings'][name])
@@ -369,15 +372,38 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
             else:
                 binding[field] = expression
         if interactive_prep and name in ('paper', 'rinse', 'discard'):
-            # Filter paper placement, rinsing, and rinse-water discard use conversational
-            # user confirmation rather than mandatory camera validation; visual monitoring
-            # only watches for coffee grounds added (grounds_present) to advance straight
-            # into the three-pour sequence.
-            binding = {
-                'enter': {'seen': 'grounds_present'},
-                'complete': {'seen': 'grounds_present'},
-            }
-            definition.pop('confirm_ms', None)
+            # Enable multi-frame debounced visual confirmation for every prep step
+            # (with 2fps video) while keeping conversational confirm_brew_step fallback.
+            # Never bind grounds_present on paper/rinse/discard so single-frame shadows
+            # cannot cascade-skip multiple steps.
+            if name in ('rinse', 'discard'):
+                # Conversational confirm_brew_step reply already announces rinse/discard.
+                node['respond_immediately'] = False
+            if name == 'paper':
+                binding = {'enter': {'seen': 'paper_seated'}, 'complete': {'seen': 'paper_seated'}}
+                definition['confirm_ms'] = 2000
+            elif name == 'rinse':
+                binding = {
+                    'enter': {'seen': 'rinsing'},
+                    'complete': {'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}]},
+                }
+                definition['confirm_ms'] = 1500
+            elif name == 'discard':
+                binding = {
+                    'enter': {'any': [{'seen': 'rinse_discarded'}, {'seen': 'vessel_open'}]},
+                    'complete': {'any': [
+                        {'seen': 'rinse_discarded'},
+                        {'all': [{'seen': 'dripper_seated'}, {'not': {'seen': 'vessel_open'}}]},
+                    ]},
+                }
+                definition['confirm_ms'] = 1500
+            definition['interval_ms'] = 500
+        elif interactive_prep and name == 'grounds':
+            # Conversational confirm_brew_step(rinse_discarded) reply already announces grounds;
+            # silent visual monitoring watches grounds_present with 2s debounce before first pour.
+            node['respond_immediately'] = False
+            definition['confirm_ms'] = 2000
+            definition['interval_ms'] = 500
         elif name == 'rinse':
             # Historical replay showed paper_wet contrast on white paper is often
             # unreadable; once rinsing/wetness enters running, lifting the kettle
@@ -400,6 +426,11 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
                 {'all': [{'seen': 'dripper_seated'}, {'not': {'seen': 'vessel_open'}}]},
                 {'seen': 'grounds_present'},
             ]}
+        elif name == 'setup':
+            # Require 1.5 consecutive seconds of high-confidence dripper_seated=yes so
+            # resting apparatus on the table never false-triggers during utensil intro.
+            definition['confirm_ms'] = 1500
+            definition['interval_ms'] = 500
         elif name == 'paper':
             # Require 2 consecutive seconds of high-confidence paper_seated=yes so an
             # empty white ceramic V60 dripper never false-triggers on a single frame.
@@ -409,13 +440,15 @@ def single_node_workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=
             # hand/kettle occlusion cutting a pour short into bloom.
             definition['confirm_ms'] = 2000
         elif name == 'finish':
-            # Avoid dual-all deadlock when overhead angle hides either liquid or rim;
-            # pair relaxed any-binding with 2-second confirmation debounce.
-            binding['enter'] = {'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}]}
-            binding['complete'] = {'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}]}
+            # Require the dripper to actually be lifted off the server (2-second confirmation
+            # debounce); coffee_visible alone is already true throughout pouring/drawdown.
+            binding['enter'] = {'seen': 'vessel_open'}
+            binding['complete'] = {'seen': 'vessel_open'}
             definition['confirm_ms'] = 2000
         definition['bindings'] = {name: binding}
         _prune_observations(definition)
+        if not definition.get('observations'):
+            definition['observations'] = {'unused': 'No physical observation completes this conversational step.'}
         for obs_name, obs_spec in (definition.get('observations') or {}).items():
             if obs_name in SINGLE_NODE_MIN_CONFIDENCE:
                 obs_spec['min_confidence'] = SINGLE_NODE_MIN_CONFIDENCE[obs_name]
@@ -490,6 +523,10 @@ class BrewWorkflow:
         self.guidance_fallbacks = set()
         self.deferred_quiet_nodes = set()
         self.input_speaking = False
+        self.input_speaking_at = None
+        self.output_active = False
+        self.playback_active = False
+        self._setup_wait_started_at = None
         self.last_voice_busy_at = 0.0
         self.first_camera_t = None
         self.last_camera_t = None
@@ -500,6 +537,8 @@ class BrewWorkflow:
         self.checkin_paused_ready = False
         self.checkin_pause_request = None
         self.checkin_resume_request = None
+        self.cancel_started_at = None
+        self.request_started_at = None
         self._rinsing_seen = False
         self._discard_unseated_seen = False
         self._finish_yes_streak = 0
@@ -564,6 +603,8 @@ class BrewWorkflow:
         self.native_paused = False
         self.checkin_pause_request = None
         self.checkin_resume_request = None
+        self.cancel_started_at = None
+        self.request_started_at = None
         self._rinsing_seen = False
         self._discard_unseated_seen = False
         self._finish_yes_streak = 0
@@ -574,7 +615,14 @@ class BrewWorkflow:
             raise WorkflowRegistryRefresh(self.definition['id'])
         if retired_run and cancel_remote:
             self.cancel_request = self._request('cancel')
+            self.cancel_started_at = time.monotonic()
             await self.send({'type': 'workflow.cancel', 'run_id': retired_run, 'request_id': self.cancel_request})
+        elif not cancel_remote and self.single_node and getattr(self.live, 'stage_live', False) and phase in ('discard_rinse', 'grounds'):
+            action = next_visual_action(self.cup)
+            if action and action.get('instruction'):
+                self.live._omni_pending_workflow_reminder = (
+                    getattr(self.live, 'epoch', 0), phase, action['instruction'],
+                )
 
     def _preparation_override_restarts(self, override):
         """Restart when a rollback or pour-round advance targets a stage entry."""
@@ -629,6 +677,16 @@ class BrewWorkflow:
     async def tick(self, *, greeting_done=False, camera_t=None):
         if self.closed or not self.live.active:
             return
+        if self.input_speaking and self.input_speaking_at is not None and (time.monotonic() - self.input_speaking_at) >= 5.0:
+            self.input_speaking = False
+            self.input_speaking_at = None
+        now_guard = time.monotonic()
+        if self.cancel_request and self.cancel_started_at is not None and (now_guard - self.cancel_started_at) >= 5.0:
+            self.cancel_request = None
+            self.cancel_started_at = None
+        if self.request_id and self.request_started_at is not None and (now_guard - self.request_started_at) >= 8.0:
+            self.request_id = None
+            self.request_started_at = None
         if isinstance(camera_t, (int, float)) and math.isfinite(camera_t) and camera_t > 0:
             self.last_camera_t = max(self.last_camera_t or 0.0, float(camera_t))
         if self.checkin_paused:
@@ -693,20 +751,64 @@ class BrewWorkflow:
             return
         if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
             return
+        initial_node = self.definition['flow']['initial_node']
+        now_mono = time.monotonic()
+        if initial_node == 'setup' and getattr(self.live, 'stage_live', False):
+            if self._setup_wait_started_at is None:
+                self._setup_wait_started_at = now_mono
+            waited = now_mono - self._setup_wait_started_at
+            # Wait for Bearista's post-selection utensil intro to finish playing before
+            # enabling setup visual confirmation so the 3D demo never jumps ahead mid-intro.
+            if waited < 25.0 and (waited < 2.0 or self.output_active or self.playback_active):
+                return
+        if (self.input_speaking
+                and self.definition['flow']['nodes'].get(initial_node, {}).get('respond_immediately')
+                and (now_mono - self.last_voice_busy_at) < 2.0):
+            return
         self.request_id = self._request('start')
+        self.request_started_at = time.monotonic()
         await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
 
     async def observe(self, event):
         if self.closed or self.live.coach is not self.cup:
             return
         kind = event.get('type')
-        if kind == 'chat.state' and 'input' in event:
-            self.input_speaking = event['input'] == 'speaking'
-            if self.input_speaking:
-                self.last_voice_busy_at = time.monotonic()
+        if kind == 'chat.state':
+            if 'input' in event:
+                self.input_speaking = event['input'] == 'speaking'
+                if self.input_speaking:
+                    now_mono = time.monotonic()
+                    self.input_speaking_at = now_mono
+                    self.last_voice_busy_at = now_mono
+                else:
+                    self.input_speaking_at = None
+            if isinstance(event.get('output'), str):
+                self.output_active = event['output'] != 'idle'
             return
-        if kind == 'input_audio_transcription.finalized':
-            self.last_voice_busy_at = time.monotonic()
+        if kind == 'playback.started':
+            self.playback_active = True
+            return
+        if kind in ('playback.completed', 'playback.clear'):
+            self.playback_active = False
+            return
+        if kind in ('input_audio_transcription.finalized', 'input_audio_transcription.updated'):
+            text = (event.get('provisional_text') or event.get('text')
+                    or ((event.get('record') or {}).get('current') or {}).get('text')
+                    if isinstance(event.get('record'), dict)
+                    else (event.get('provisional_text') or event.get('text')))
+            rejected = event.get('rejected') is True or (
+                isinstance(event.get('record'), dict)
+                and (event['record'].get('current') or {}).get('rejected') is True
+            )
+            if isinstance(text, str) and text.strip() and not rejected:
+                now_mono = time.monotonic()
+                self.last_voice_busy_at = now_mono
+                if self.input_speaking:
+                    self.input_speaking_at = now_mono
+            return
+        if kind == 'input_audio_transcription.committed':
+            self.input_speaking = False
+            self.input_speaking_at = None
             return
         if kind == 'session.ready':
             self.ready = True
@@ -972,7 +1074,10 @@ class BrewWorkflow:
                   and facts.get('vessel_open') != 'yes'):
                 self.nodes['discard'] = {'status': 'completed', 'source_t': stamp}
         elif active == 'finish':
-            if facts.get('vessel_open') == 'yes' or facts.get('coffee_visible') == 'yes':
+            vessel_conf = confs.get('vessel_open')
+            if facts.get('vessel_open') == 'yes' and (
+                vessel_conf is None or (isinstance(vessel_conf, (int, float)) and vessel_conf >= 0.58)
+            ):
                 self._finish_yes_streak += 1
                 if self._finish_yes_streak >= 2:
                     self.nodes['finish'] = {'status': 'completed', 'source_t': stamp}
@@ -1060,7 +1165,12 @@ class BrewWorkflow:
             return False
         next_phase = projection['phase']
         await self._switch(next_phase, cancel_remote=False, keep_bloom=(next_phase == 'wait'))
+        next_node = self.definition['flow']['initial_node']
+        user_busy = (self.input_speaking
+                     and self.definition['flow']['nodes'].get(next_node, {}).get('respond_immediately')
+                     and (time.monotonic() - self.last_voice_busy_at) < 2.0)
         if (not self.hold and not self.paused and not self.checkin_paused and self.ready
+                and not user_busy
                 and not self.cancel_request and not self.request_id
                 and not self.live.choosing_bean and self.live.selected_bean):
             self.request_id = self._request('start')

@@ -637,7 +637,8 @@ def test_single_node_workflow_definitions_isolate_each_step_observations():
     assert WORKFLOW_ID + '-bloom' not in defs
     assert set(defs[WORKFLOW_ID]['flow']['nodes']) == {'setup'}
     assert set(defs[WORKFLOW_ID]['observations']) == {'dripper_seated'}
-    assert defs[WORKFLOW_ID]['observations']['dripper_seated']['min_confidence'] == 0.62
+    assert defs[WORKFLOW_ID]['observations']['dripper_seated']['min_confidence'] == 0.72
+    assert defs[WORKFLOW_ID]['confirm_ms'] == 1500
     assert 'overhead' in defs[WORKFLOW_ID]['observations']['dripper_seated']['yes']
     assert set(defs[WORKFLOW_ID + '-paper']['observations']) == {'paper_seated'}
     assert set(defs[WORKFLOW_ID + '-rinse']['observations']) == {'rinsing', 'paper_wet', 'grounds_present'}
@@ -647,21 +648,28 @@ def test_single_node_workflow_definitions_isolate_each_step_observations():
     assert defs[WORKFLOW_ID + '-rinse']['bindings']['rinse']['complete'] == {
         'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}, {'seen': 'grounds_present'}],
     }
-    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.93
+    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.90
     assert defs[WORKFLOW_ID + '-paper']['confirm_ms'] == 2000
     assert 'bare spiral ribs' in defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['no']
     assert defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['min_confidence'] == 0.56
     assert 'An empty jug alone' not in defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['unknown']
     assert defs[WORKFLOW_ID + '-pour_1']['confirm_ms'] == 2000
     assert defs[WORKFLOW_ID + '-pour_2']['confirm_ms'] == 2000
+    assert defs[WORKFLOW_ID + '-pour_1']['flow']['nodes']['pour_1']['respond_immediately'] is False
+    assert defs[WORKFLOW_ID + '-pour_2']['flow']['nodes']['pour_2']['respond_immediately'] is False
+    assert defs[WORKFLOW_ID + '-start_pour_1']['flow']['nodes']['start_pour_1']['respond_immediately'] is True
+    assert defs[WORKFLOW_ID + '-start_pour_2']['flow']['nodes']['start_pour_2']['respond_immediately'] is True
+    defs3 = {item['id']: item for item in single_node_workflow_definitions(rounds=3)}
+    assert defs3[WORKFLOW_ID + '-pour_3']['flow']['nodes']['pour_3']['respond_immediately'] is False
+    assert defs3[WORKFLOW_ID + '-start_pour_3']['flow']['nodes']['start_pour_3']['respond_immediately'] is True
     assert defs[WORKFLOW_ID + '-finish']['confirm_ms'] == 2000
     assert defs[WORKFLOW_ID + '-finish']['observations']['vessel_open']['min_confidence'] == 0.58
     assert defs[WORKFLOW_ID + '-finish']['bindings']['finish']['complete'] == {
-        'any': [{'seen': 'vessel_open'}, {'seen': 'coffee_visible'}],
+        'seen': 'vessel_open',
     }
     assert set(defs[WORKFLOW_ID + '-grounds']['observations']) == {'grounds_present'}
     assert set(defs[WORKFLOW_ID + '-start_pour_1']['observations']) == {'pouring'}
-    assert set(defs[WORKFLOW_ID + '-finish']['observations']) == {'coffee_visible', 'vessel_open'}
+    assert set(defs[WORKFLOW_ID + '-finish']['observations']) == {'vessel_open'}
     for item in defs.values():
         sole = item['flow']['initial_node']
         assert set(item['bindings']) == {sole}
@@ -930,3 +938,44 @@ def test_deferred_quiet_resume_respeaks_after_ambient_silence_fallback():
         assert 'start_pour_2' not in flow.deferred_quiet_nodes
 
     asyncio.run(run())
+
+
+def test_single_node_finish_does_not_complete_on_coffee_visible_while_dripper_on_server():
+    live, _, sent, updates, now = setup()
+
+    async def send(message):
+        sent.append(message)
+
+    flow = BrewWorkflow(live, send, clock=lambda: now[0], strict_registry=True, single_node=True)
+
+    async def run():
+        from coffee_helper.domain import Phase
+        live.choosing_bean = False
+        live.selected_bean = {'id': 'ethiopia_bensa_washed_74158'}
+        live.coach.phase = Phase('drawdown')
+        live.coach.pour_count = live.coach.recipe.pours
+        await flow.observe({'type': 'session.ready'})
+        await flow._switch('drawdown', cancel_remote=False)
+        await flow.tick(greeting_done=True, camera_t=200.0)
+        assert sent[-1]['workflow_id'] == WORKFLOW_ID + '-finish'
+        await flow.observe({'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+                            'result': {'workflow_id': WORKFLOW_ID + '-finish', 'run_id': 'run-finish'}})
+        # Dripper still on server (vessel_open='no') with brewed coffee visible must NOT advance to done
+        for idx, ts in enumerate((201_000_000, 202_000_000, 203_000_000), start=1):
+            await flow.observe({'type': 'workflow.observation', 'seq': idx, 'workflow_id': WORKFLOW_ID + '-finish',
+                                'run_id': 'run-finish', 'source': {'frame_capture_us': [ts]},
+                                'facts': {'vessel_open': 'no', 'coffee_visible': 'yes'},
+                                'confidence': {'vessel_open': 0.86, 'coffee_visible': 0.65}})
+        assert live.coach.phase.value == 'drawdown'
+        # Once dripper is actually lifted off for 2 consecutive frames, finish completes -> done
+        await flow.observe({'type': 'workflow.observation', 'seq': 4, 'workflow_id': WORKFLOW_ID + '-finish',
+                            'run_id': 'run-finish', 'source': {'frame_capture_us': [204_000_000]},
+                            'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.72}})
+        assert live.coach.phase.value == 'drawdown'
+        await flow.observe({'type': 'workflow.observation', 'seq': 5, 'workflow_id': WORKFLOW_ID + '-finish',
+                            'run_id': 'run-finish', 'source': {'frame_capture_us': [205_000_000]},
+                            'facts': {'vessel_open': 'yes'}, 'confidence': {'vessel_open': 0.75}})
+        assert updates[-1]['phase'] == 'done'
+
+    asyncio.run(run())
+

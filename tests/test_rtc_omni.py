@@ -2305,15 +2305,19 @@ def test_interactive_paper_rinse_discard_until_visual_grounds_starts_three_pours
     from coffee_helper import omni_brew_workflow
     from coffee_helper.domain import Coach, Phase, Recipe
 
-    # 1. On stage_live=True, paper/rinse/discard cancel mandatory visual checks and only watch grounds_present
+    # 1. On stage_live=True, paper/rinse/discard/grounds all use multi-frame debounced visual confirmation
+    #    at 2Hz (interval_ms=500) without grounds_present cascade-skipping on paper/rinse/discard.
     defs = {
         d['id']: d
         for d in omni_brew_workflow.single_node_workflow_definitions(recipe=Recipe(), interactive_prep=True)
     }
-    for step in ('paper', 'rinse', 'discard'):
-        wf_def = defs[f'coffee-live-guide-{step}']
-        assert set(wf_def['observations']) == {'grounds_present'}
-        assert wf_def['bindings'][step]['complete'] == {'seen': 'grounds_present'}
+    assert defs['coffee-live-guide-paper']['confirm_ms'] == 2000
+    assert set(defs['coffee-live-guide-paper']['observations']) == {'paper_seated'}
+    assert defs['coffee-live-guide-rinse']['confirm_ms'] == 1500
+    assert 'grounds_present' not in defs['coffee-live-guide-rinse']['observations']
+    assert defs['coffee-live-guide-discard']['confirm_ms'] == 1500
+    assert 'grounds_present' not in defs['coffee-live-guide-discard']['observations']
+    assert defs['coffee-live-guide-grounds']['confirm_ms'] == 2000
 
     # 2. Conversational replies ("好了" / "下一步" / multi-step catchup) advance paper -> rinse -> discard -> grounds
     coach = Coach(Recipe())
@@ -2404,3 +2408,321 @@ def test_interactive_paper_rinse_discard_until_visual_grounds_starts_three_pours
         assert sent[-1]['workflow_id'] == 'coffee-live-guide-start_pour_1'
 
     asyncio.run(run_flow())
+
+
+def test_uncommitted_bloom_question_recovers_and_stale_input_speaking_unlocks_brew_done():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [150.0]
+    sent = []
+    logs = []
+
+    async def send(event):
+        sent.append(event)
+
+    coach = Coach(Recipe())
+    coach.phase = Phase.WAIT
+    coach.pour_count = 1
+    marker = object()
+    live = SimpleNamespace(
+        id='cup-sync', epoch=3, active=True, choosing_bean=False, omni_stage=True,
+        stage_live=True, omni_video=True,
+        selected_bean={'id': 'ethiopia_bensa_washed_74158', 'name': '水洗埃塞俄比亚'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda name, payload: logs.append((name, payload)),
+    )
+    checkin = rtc_omni.IdleCheckin(live, marker, send, brew=None, clock=lambda: now[0])
+    gate = rtc_omni.GuidanceGate()
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+        # User asks softly during bloom; upstream emits input='speaking' + updated provisional text, then hangs
+        now[0] = 158.0
+        await checkin.observe({'type': 'chat.state', 'input': 'speaking'})
+        await checkin.observe({
+            'type': 'input_audio_transcription.updated',
+            'epoch': 3,
+            'provisional_text': '为什么要闷蒸呢？',
+        })
+        assert live._omni_pending_user_question['text'] == '为什么要闷蒸呢？'
+        # After 5.0s with no new ASR packets, stuck input_speaking automatically unlocks and triggers unanswered question reply!
+        now[0] = 163.2
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.input_speaking is False
+        assert len(sent) == 1
+        assert sent[0]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert any(row[1].get('type') == 'coffee.unanswered_question.triggered' for row in logs)
+
+        # When coffee_state is called for that workflow turn, it surfaces pending_user_question & reply_instruction
+        gate.allow(live, {'type': 'response.created', 'epoch': 3, 'response_id': 'workflow-ans-1'})
+        tool_res = await gate.dispatch_tool(
+            live,
+            {'type': 'response.tool.call', 'epoch': 3, 'response_id': 'workflow-ans-1', 'name': 'coffee_state', 'arguments': {}},
+            connection=marker,
+        )
+        assert tool_res['pending_user_question'] == '为什么要闷蒸呢？'
+        assert '为什么要闷蒸呢？' in tool_res['reply_instruction']
+
+        # Retire that checkin
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[0]['request_id'],
+            'result': {'run_id': 'wf-q1', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-q1', 'status': 'delivered', 'response_id': 'workflow-ans-1'})
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'run_id': 'wf-q1', 'status': 'cancelled'},
+        })
+
+        # Also verify GuidanceGate blocks a stale previous-step guess during first_pour when model skips coffee_state
+        coach.phase = Phase.FIRST
+        coach.observed_steps['grounds'] = 'observed'
+        live._omni_checkin_running = True
+        live._omni_checkin_responses = {'workflow-stale-1'}
+        gate.allow(live, {'type': 'response.created', 'epoch': 3, 'response_id': 'workflow-stale-1'})
+        allowed = gate.allow(live, {
+            'type': 'response.utterance', 'epoch': 3,
+            'response_id': 'workflow-stale-1', 'utterance_id': 'workflow-stale-1-0',
+            'text': '咖啡粉加好了吗？加好就可以开始第一段注水了。',
+        })
+        assert allowed is False
+        assert live._omni_pending_workflow_reminder is not None
+        assert '第一段注水' in live._omni_pending_workflow_reminder[2]
+        live._omni_checkin_running = False
+        live._omni_pending_workflow_reminder = None
+
+        # Finally, even if input='speaking' got stuck again right before phase=DONE, done announcement still unlocks and fires!
+        now[0] = 200.0
+        await checkin.observe({'type': 'chat.state', 'input': 'speaking'})
+        coach.phase = Phase.DONE
+        now[0] = 205.5
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 206.5
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert any(row[1].get('type') == 'coffee.brew_done.announced' for row in logs)
+
+    asyncio.run(run())
+
+
+def test_trailing_asr_and_decoder_boundary_neither_double_trigger_nor_cut_off_answer():
+    from coffee_helper.domain import Coach, Recipe
+
+    now = [6.0]
+    sent = []
+    logs = []
+
+    async def send(event):
+        sent.append(event)
+
+    live = SimpleNamespace(
+        id='cup-ddeb', epoch=3, active=True, choosing_bean=True, omni_stage=True,
+        stage_live=True, omni_video=True, selected_bean=None, bean_proposal=None,
+        coach=Coach(Recipe()), _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda name, payload: logs.append((name, payload)),
+    )
+    checkin = rtc_omni.IdleCheckin(live, object(), send, brew=None, clock=lambda: now[0])
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+
+        # 1. User asks "今天有什么咖啡啊？" and it commits; 72ms later a trailing updated("你今天有什么咖啡啊？") arrives
+        now[0] = 7.9
+        await checkin.observe({
+            'type': 'input_audio_transcription.committed',
+            'record': {'current': {'text': '今天有什么咖啡啊？', 'rejected': False}},
+        })
+        now[0] = 8.25
+        await checkin.observe({'type': 'response.utterance', 'response_id': 'r1', 'utterance_id': 'r1-0'})
+        now[0] = 8.33
+        await checkin.observe({'type': 'input_audio_transcription.updated', 'provisional_text': '你今天有什么咖啡啊？'})
+        assert live._omni_pending_user_question is None
+        now[0] = 8.58
+        await checkin.observe({'type': 'playback.started', 'response_id': 'r1', 'utterance_id': 'r1-0'})
+        now[0] = 16.92
+        await checkin.observe({'type': 'playback.completed', 'response_id': 'r1', 'utterance_id': 'r1-0'})
+        # 0.12s after playback ends -> must NOT prematurely fire unanswered_question!
+        now[0] = 17.04
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sent == []
+
+        # 2. User asks "这几款有什么区别？这几款有什么区别？" without commit -> answered once, not cut off by decoder_boundary
+        now[0] = 23.77
+        await checkin.observe({
+            'type': 'input_audio_transcription.updated',
+            'provisional_text': '这几款有什么区别？这几款有什么区别？',
+        })
+        now[0] = 26.2
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert len(sent) == 1
+        assert sent[0]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[0]['request_id'],
+            'result': {'run_id': 'wf-diff', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-diff',
+            'response_id': 'workflow-diff-1', 'status': 'published',
+        })
+        now[0] = 28.3
+        await checkin.observe({
+            'type': 'playback.started', 'response_id': 'workflow-diff-1', 'utterance_id': 'workflow-diff-1-0',
+        })
+        # Late 5.25s decoder_boundary + unverified input='speaking' arrives mid-answer: must NOT cancel or re-queue!
+        now[0] = 29.02
+        await checkin.observe({
+            'type': 'input_audio_transcription.finalized',
+            'reason': 'decoder_boundary', 'recipient_verified': False, 'rejected': False,
+            'text': '这几款有什么区别？这几款有什么区别？',
+        })
+        await checkin.observe({'type': 'chat.state', 'input': 'speaking'})
+        assert checkin.state == 'running'
+        assert not any(m.get('type') == 'workflow.cancel' for m in sent)
+        assert live._omni_pending_user_question['triggered'] is True
+
+        # Answer finishes cleanly, and does NOT re-trigger unanswered_question for the same text
+        now[0] = 32.0
+        await checkin.observe({'type': 'chat.state', 'input': 'idle'})
+        await checkin.observe({
+            'type': 'playback.completed', 'response_id': 'workflow-diff-1', 'utterance_id': 'workflow-diff-1-0',
+        })
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'run_id': 'wf-diff', 'status': 'cancelled'},
+        })
+        triggered_count = sum(1 for _, p in logs if p.get('type') == 'coffee.unanswered_question.triggered')
+        now[0] = 34.5
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sum(1 for _, p in logs if p.get('type') == 'coffee.unanswered_question.triggered') == triggered_count
+
+    asyncio.run(run())
+
+
+def test_stage_streamlined_flow_no_pouring_pause_no_double_prep_speech_and_fuzzy_bean_rescue():
+    from coffee_helper import omni_brew_workflow
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    # 1. Interactive prep disables respond_immediately on rinse/discard/grounds to eliminate double broadcasts
+    defs = {
+        item['id']: item
+        for item in omni_brew_workflow.single_node_workflow_definitions(rounds=3, interactive_prep=True)
+    }
+    assert defs['coffee-live-guide-paper']['flow']['nodes']['paper']['respond_immediately'] is True
+    for silent_node in ('rinse', 'discard', 'grounds', 'pour_1', 'pour_2', 'pour_3'):
+        assert defs[f'coffee-live-guide-{silent_node}']['flow']['nodes'][silent_node]['respond_immediately'] is False
+    for spoken_node in ('start_pour_1', 'start_pour_2', 'start_pour_3', 'finish'):
+        assert defs[f'coffee-live-guide-{spoken_node}']['flow']['nodes'][spoken_node]['respond_immediately'] is True
+
+    # 2. Homophone normalization rescues real-world mishearings ("地处与巴西", "必处理巴西", "在伦比啊", "塞内加尔")
+    assert rtc_omni.bean_ids_in('地处与巴西') == ['brazil_daterra_honey_yellow_catuai']
+    assert rtc_omni.bean_ids_in('必处理巴西') == ['brazil_daterra_honey_yellow_catuai']
+    assert len(rtc_omni.bean_ids_in('在伦比啊')) == 2
+    assert rtc_omni.bean_ids_in('水洗哥伦比亚') == ['ethiopia_bensa_washed_74158']
+
+    now = [10.0]
+    sent = []
+    logs = []
+    chosen = []
+
+    async def send(event):
+        sent.append(event)
+
+    coach = Coach(Recipe())
+    marker = object()
+
+    async def choose_bean(bean_id, *, epoch, turn, version=0):
+        chosen.append(bean_id)
+        live.choosing_bean = False
+        live.selected_bean = {'id': bean_id, 'name': '蜜处理巴西'}
+        coach.phase = Phase.DRIPPER
+        return True
+
+    live = SimpleNamespace(
+        id='cup-smooth', epoch=3, active=True, choosing_bean=True, omni_stage=True,
+        stage_live=True, omni_video=True, selected_bean=None, bean_proposal=None,
+        choose_bean=choose_bean, coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda name, payload: logs.append((name, payload)),
+    )
+    checkin = rtc_omni.IdleCheckin(live, marker, send, brew=None, clock=lambda: now[0])
+    gate = rtc_omni.GuidanceGate()
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+
+        # Streaming partial prefixes without a bean name (hitting bean_dialogue.interpret 3-tuple)
+        # must NEVER raise ValueError or leave stale pending choices if followed by a question!
+        now[0] = 20.5
+        for partial in ('一。', '我想', '我想喝', '水洗'):
+            await checkin.observe({
+                'type': 'input_audio_transcription.updated',
+                'provisional_text': partial, 'rejected': False,
+            })
+        assert getattr(live, '_omni_pending_uncommitted_bean', None) is None
+        await checkin.observe({
+            'type': 'input_audio_transcription.updated',
+            'provisional_text': '水洗埃塞', 'rejected': False,
+        })
+        assert live._omni_pending_uncommitted_bean['ids'] == ['ethiopia_bensa_washed_74158']
+        await checkin.observe({
+            'type': 'input_audio_transcription.updated',
+            'provisional_text': '水洗埃塞和日晒埃塞有什么区别？', 'rejected': False,
+        })
+        assert live._omni_pending_uncommitted_bean is None
+        live._omni_pending_user_question = None
+
+        # Uncommitted finalized("地处与巴西") with recipient_verified=False rescues bean selection after 1.4s!
+        now[0] = 22.4
+        await checkin.observe({
+            'type': 'input_audio_transcription.finalized',
+            'reason': 'local_agreement', 'recipient_verified': False, 'rejected': False,
+            'text': '地处与巴西',
+        })
+        now[0] = 24.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert chosen == ['brazil_daterra_honey_yellow_catuai']
+        assert live.choosing_bean is False
+        assert any(p.get('type') == 'coffee.bean.provisional_rescued' for _, p in logs)
+        assert len(sent) == 1 and sent[0]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+
+        # Retire the bean rescue reminder
+        await checkin.retire('done')
+        sent.clear()
+
+        # 3. During POURING, IdleCheckin NEVER triggers or pauses vision even after 25s of silence!
+        coach.phase = Phase.POURING
+        coach.pour_count = 2
+        now[0] = 100.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        for t_val in (104.0, 108.0, 115.0, 125.0):
+            now[0] = t_val
+            await checkin.tick(ready=True, greeting_clear=True)
+        assert sent == []
+
+        # 4. Knowledge question ("不放滤纸会怎么样？") and sequential preview ("现在把润纸水倒掉，然后我们加咖啡粉。") are NOT blocked!
+        coach.phase = Phase.PAPER
+        src1 = {'epoch': 3, 'configuration_revision': 1, 'input_revision': 10}
+        ev_commit = {
+            'type': 'input_audio_transcription.committed', 'item_id': 'q-paper',
+            'source_identity': src1,
+            'record': {'current': {'text': '不放滤纸会怎么样？', 'rejected': False}},
+        }
+        live._omni_latest_input = {'key': rtc_omni.source_key(ev_commit), 'epoch': 3, 'text': '不放滤纸会怎么样？', 'connection': marker}
+        gate.note_input(live, ev_commit)
+        gate.allow(live, {'type': 'response.created', 'epoch': 3, 'response_id': 'r-why', 'source_identity': src1})
+        assert gate.allow(live, {
+            'type': 'response.utterance', 'epoch': 3, 'response_id': 'r-why', 'utterance_id': 'r-why-0',
+            'source_identity': src1, 'text': '所以滤纸还是得放，放好了跟我说。',
+        }) is True
+
+        coach.phase = Phase.DISCARD
+        assert rtc_omni._native_step_mismatch(live, '现在把润纸水倒掉，然后我们加咖啡粉。') is False
+
+    asyncio.run(run())
+
+
+

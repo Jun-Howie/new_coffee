@@ -9,7 +9,7 @@
     "grams": 15,
     "waterTemperatureC": 90,
     "totalWaterGrams": 240,
-    "bloomSeconds": 20,
+    "bloomSeconds": 12,
     "pours": 3,
     "maxBrewSeconds": 150
   },

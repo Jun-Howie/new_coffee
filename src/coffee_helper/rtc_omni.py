@@ -458,7 +458,7 @@ STEP_REJECTION = '这一步现在还不能确认。不要说已经完成或跳�
 # dilutes speech_present under the default 0.5 gate. The session also sends the
 # assistant name and two aliases; the service accepts at most 50 words.
 CUSTOM_WORDS = [
-    '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
+    '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸', '滴滤',
     '这支', '第一款', '第二款', '第三款', '水洗埃塞', '日晒埃塞',
     '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
     '蜜处理', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
@@ -652,16 +652,16 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
         # Wait briefly after apparent end-of-speech before committing a final
         # response so natural pauses and final syllables are not split in two.
         'reply_release_hold_ms': 300,
-        # Native d1 speech_present gate. Keep at service default (0.5) so trailing
-        # syllables or first-word echo do not trigger duplicate_asr_commit self-interrupts.
-        'decision_speech_threshold': 0.5,
+        # Native d1 speech_present gate. 0.4 balances responsiveness with echo
+        # immunity so first-word playback does not trigger duplicate_asr_commit.
+        'decision_speech_threshold': 0.4,
         'reasoning_effort': 'low', 'video_enabled': bool(getattr(live, 'omni_video', False)),
         'camera_view': 'device',
         'assistant_name': '', 'assistant_aliases': [],
         'custom_words': list(CUSTOM_WORDS),
         'system_prompt': (
-            '你是小熊（咖啡大师小熊），一位自然亲切的手冲咖啡师。屏幕上正在做手冲动作的3D小熊就是你自己。'
-            '说话务必极简干脆、节奏轻快：每次只用一两句短口语直说重点，绝不啰嗦、不客套、不展开科普、不重复说过的内容。'
+            '你是小熊（咖啡大师小熊），一位自然亲切、像朋友在吧台边聊天的手冲咖啡师。屏幕上正在做手冲动作的3D小熊就是你自己。'
+            '说话自然有温度、口语化、节奏轻快：每次用自己自然的一句口语把重点说明白，不要机械照念模板或重复同一套词，也不要啰嗦说教；说完当前引导后严禁单独追加第二句“放好了跟我说。”“冲好了跟我说。”“加好了跟我说。”“弄好了跟我说。”或“开始吧。”！'
             '每个已听清的用户话轮都要开口回应。'
             '这是一对一实时手冲对话，用户的插话、提问、确认或闲聊都在直接对你说话；'
             '只要你在播报时听到用户开口说话，立刻停止当前播报、让出发言倾听并直接回应用户，不要自顾自把旧指引播完。'
@@ -731,6 +731,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '每个用户回合每种工具最多调用一次；工具返回terminal=true就停止工具调用，'
             '只按reply_instruction简短回答一次然后等待。拒绝提交不等于选豆成功，不能进入摆器具教学。'
             '静默调用工具，绝对禁止在调用任何工具前说出“好的，我来确认”“好的，我来确认一下”“我来帮你选上这支豆子”“我帮你确认一下这杯的状态”“让我检查一下”或其他确认前奏；直接静默调工具，拿到回执后再一口气说出下一步。'
+            '当用户报告已完成某步并追问下一步（如“我已经倒掉润纸水了，接下来做什么”）时，必须先静默调用confirm_brew_step拿到accepted回执后再直接说下一步，严禁在调工具前先反问上一步做没做。'
             '同一轮不重复风味介绍或确认问句。'
             '明确选豆时先静默调用工具，成功后才开口；若本轮已经回应过豆名，成功后不要再说豆名或已选好，直接说返回的下一步。'
             '本杯配方以coffee_state和下列实时recipe为准。' + recipe_brief
@@ -754,7 +755,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
                 '等待下一步操作期间也可以回答问题。用户插话后回答新问题，不重播上一段介绍。'
                 '只有用户明确报告已经完成时才调用confirm_brew_step。单纯询问不要提交步骤。'
                 '用coffee_state查询当前进度，按工具回执回答；根据明确意图选豆、换豆、退回或演示步骤。'
-                '每次收到进度检查引导工作流时，先静默调用一次coffee_state读取最新进度和checkin_prompt，拿到结果后严禁保持沉默，必须立刻开口用简短一句话引导用户做当前下一步操作。'
+                '每次收到进度检查引导工作流时，摄像头可能刚刚在后台自动推进了阶段，严禁凭旧对话记忆猜测上一步，必须先静默调用一次coffee_state读取最新phase、checkin_prompt和pending_user_question，拿到结果后严禁保持沉默，严格按返回的reply_instruction立刻开口回应。'
                 '选好豆后简短引导当前动作，用户询问器具时再介绍。本杯配方：'
                 + recipe_prompt + '。豆单：' + menu
             ),
@@ -786,9 +787,168 @@ def greeting_workflow():
 IDLE_CHECKIN_WORKFLOW_ID = 'coffee-idle-checkin'
 IDLE_CHECKIN_REPEAT_WORKFLOW_ID = 'coffee-idle-checkin-repeat'
 IDLE_CHECKIN_SECONDS = 3.0
+STAGE_IDLE_CHECKIN_SECONDS = 6.0
+DRAWDOWN_FIRST_CHECKIN_SECONDS = 20.0
 IDLE_CHECKIN_REPEAT_SECONDS = 3.0
 IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 3.0
 IDLE_DONE_ANNOUNCE_DELAY_SECONDS = 0.8
+IDLE_INPUT_SPEAKING_TIMEOUT_SECONDS = 5.0
+IDLE_OUTPUT_STALE_TIMEOUT_SECONDS = 6.0
+IDLE_PLAYBACK_STALE_TIMEOUT_SECONDS = 45.0
+UNANSWERED_QUESTION_DELAY_SECONDS = 2.2
+UNANSWERED_QUESTION_MAX_AGE_SECONDS = 18.0
+UNCOMMITTED_BEAN_RESCUE_DELAY_SECONDS = 1.4
+_BEAN_QUERY_OR_NEGATION = re.compile(
+    r'有什么|有哪些|哪几款|几款|区别|不同|介绍|风味|口感|推荐|比较|对比|不喝|不要|别选|不是|[?？]'
+)
+_PROVISIONAL_QUESTION_CUE = re.compile(
+    r'[?？]|为什么|为啥|怎么|如何|多少|多久|几秒|几克|什么|哪|要不要|能不能|可以吗|吗[。！!？?\s]*$|呢[。！!？?\s]*$'
+)
+_STALE_CHECKIN_STEP_PATTERNS = {
+    'paper': re.compile(r'滤杯.{0,8}(?:架好|放好|放稳|架上).{0,6}[吗了？?]'),
+    'rinse': re.compile(r'(?:滤杯.{0,8}(?:架好|放好|放稳)|滤纸.{0,8}(?:放进|放好|折好|铺好)).{0,6}[吗了？?]'),
+    'discard_rinse': re.compile(r'滤纸.{0,8}(?:放进|放好|润好|润湿|冲湿).{0,6}[吗了？?]'),
+    'grounds': re.compile(r'(?:滤纸.{0,8}(?:放进|放好|润好|润湿)|润纸水.{0,8}(?:倒好|倒掉|倒了)).{0,6}[吗了？?]'),
+}
+_STALE_POST_GROUNDS_PATTERN = re.compile(
+    r'(?:滤杯.{0,8}(?:架好|放好|放稳)|滤纸.{0,8}(?:放进|放好|润好|润湿|冲湿)|'
+    r'润纸水.{0,8}(?:倒好|倒掉|倒了)|咖啡粉.{0,8}(?:加好|倒好|放好|倒进)).{0,8}[吗了？?]'
+)
+
+
+def _normalize_question_key(text):
+    if not isinstance(text, str):
+        return ''
+    s = re.sub(r'[。，、！？,.!?\s“”"「」『』《》]+', '', text.strip())
+    s = re.sub(r'^(?:小熊|麦麦|咖啡师|你好|您好|请问|嗯+|啊+|呃+|哦+|那|那个|你)+', '', s)
+    s = re.sub(r'(?:啊|呀|呢|吧|哦|嘛)+$', '', s)
+    half = len(s) // 2
+    if half >= 3 and len(s) % 2 == 0 and s[:half] == s[half:]:
+        s = s[:half]
+    s = re.sub(r'^(?:小熊|麦麦|咖啡师|你好|您好|请问|嗯+|啊+|呃+|哦+|那|那个|你)+', '', s)
+    s = re.sub(r'(?:啊|呀|呢|吧|哦|嘛)+$', '', s)
+    return s
+
+
+def _remember_handled_question(live, text, now):
+    key = _normalize_question_key(text)
+    if len(key) < 2:
+        return
+    live._omni_last_handled_question = {
+        'key': key,
+        'raw': str(text).strip()[:200],
+        'at': now,
+        'epoch': getattr(live, 'epoch', 0),
+    }
+
+
+def _is_recently_handled_question(live, text, now):
+    handled = getattr(live, '_omni_last_handled_question', None)
+    if not isinstance(handled, dict):
+        return False
+    if handled.get('epoch') != getattr(live, 'epoch', 0):
+        return False
+    age = now - handled.get('at', 0.0)
+    if not (0.0 <= age <= 20.0):
+        return False
+    k1 = _normalize_question_key(text)
+    k2 = handled.get('key') or ''
+    if not k1 or not k2:
+        return False
+    return (
+        k1 == k2
+        or (len(k1) >= 4 and k1 in k2)
+        or (len(k2) >= 4 and k2 in k1)
+    )
+
+
+def _record_uncommitted_bean_choice(live, text, now):
+    if not getattr(live, 'choosing_bean', False) or not isinstance(text, str):
+        return
+    cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
+    if len(cleaned) < 2 or is_custom_words_hallucination(text):
+        return
+    prev = getattr(live, '_omni_pending_uncommitted_bean', None)
+    if _BEAN_QUERY_OR_NEGATION.search(text):
+        if isinstance(prev, dict) and not prev.get('handled'):
+            live._omni_pending_uncommitted_bean = None
+        return
+    normalized = bean_language(text)
+    ids = bean_ids_in(normalized)
+    if not ids:
+        order_id = bean_dialogue.interpret(
+            addressed_main_clause(normalized),
+            getattr(live, 'bean_proposal', None),
+        )[0]
+        if order_id:
+            ids = [order_id]
+    if not ids:
+        if isinstance(prev, dict) and not prev.get('handled'):
+            live._omni_pending_uncommitted_bean = None
+        return
+    same = (
+        isinstance(prev, dict)
+        and prev.get('epoch') == getattr(live, 'epoch', 0)
+        and prev.get('ids') == ids
+        and prev.get('handled') is True
+        and (now - prev.get('updated_at', 0.0)) <= 12.0
+    )
+    if same:
+        return
+    live._omni_pending_uncommitted_bean = {
+        'text': text.strip()[:120],
+        'ids': list(ids),
+        'updated_at': now,
+        'epoch': getattr(live, 'epoch', 0),
+        'handled': False,
+    }
+
+
+def _record_provisional_user_question(live, text, now):
+    if not isinstance(text, str):
+        return
+    cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
+    if len(cleaned) < 3 or is_custom_words_hallucination(text):
+        return
+    if not _PROVISIONAL_QUESTION_CUE.search(text):
+        return
+    if _is_recently_handled_question(live, text, now):
+        return
+    prev = getattr(live, '_omni_pending_user_question', None)
+    same = isinstance(prev, dict) and prev.get('epoch') == getattr(live, 'epoch', 0) and not prev.get('answered')
+    prev_key = _normalize_question_key(prev.get('text', '')) if same else ''
+    new_key = _normalize_question_key(text)
+    live._omni_pending_user_question = {
+        'text': text.strip()[:200],
+        'first_at': prev['first_at'] if same else now,
+        'updated_at': now,
+        'epoch': getattr(live, 'epoch', 0),
+        'phase': _coach_phase_name(live),
+        'triggered': prev.get('triggered', False) if (same and prev_key and prev_key == new_key) else False,
+        'answered': False,
+    }
+
+
+def _pending_user_question(live, now=None):
+    pending = getattr(live, '_omni_pending_user_question', None)
+    if not isinstance(pending, dict) or pending.get('answered'):
+        return None
+    if pending.get('epoch') != getattr(live, 'epoch', 0):
+        return None
+    if now is not None and (now - pending.get('updated_at', now)) > UNANSWERED_QUESTION_MAX_AGE_SECONDS:
+        return None
+    text = pending.get('text')
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def _stale_checkin_utterance(live, text):
+    if getattr(live, 'choosing_bean', False) or not isinstance(text, str):
+        return False
+    phase = _coach_phase_name(live)
+    if phase in ('first_pour', 'pouring', 'wait', 'next_pour', 'intermediate_wait', 'drawdown', 'done'):
+        return bool(_STALE_POST_GROUNDS_PATTERN.search(text))
+    pattern = _STALE_CHECKIN_STEP_PATTERNS.get(phase)
+    return bool(pattern and pattern.search(text))
 _VISUAL_UNCERTAIN_PHASES = frozenset({'paper', 'rinse'})
 _CHECKIN_PREP_ACTIONS = {
     'acquire': 'dripper_placed',
@@ -830,8 +990,9 @@ def idle_checkin_workflow():
         'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度推进A',
         'flow': {'initial_node': 'ask', 'nodes': {'ask': {
             'task_messages': [{'role': 'developer', 'content':
-                '【每3秒进度推进-强制开口】用户又静默了3秒仍未完成当前节点！请勿在工具返回前抢先说话，立即静默调用一次coffee_state读取当前最新阶段和checkin_prompt，'
-                '拿到结果后严禁因为刚才问过或等待画面而保持沉默（绝对禁止输出空回复），必须立刻开口按照checkin_prompt用一句简短、自然、亲切的中文直接引导用户推进当前步骤（只说这一句，绝不追加第二句补充）。'}],
+                '【进度同步与自然引导-强制先调coffee_state】摄像头或计时器可能刚在后台自动推进了阶段（如已确认加粉进入注水、或刚有用户提问未答），'
+                '严禁在工具返回前抢先开口或凭旧对话记忆询问已完成的上一步！请立即静默调用一次coffee_state读取最新phase、checkin_prompt和pending_user_question，'
+                '拿到最新阶段目标后严禁保持沉默（绝对禁止输出空回复），不要机械照念原文，请用你自己自然、亲切、像在吧台边陪朋友聊天的一句口语直接回应（只说一句，绝不追加第二句）。'}],
             'respond_immediately': True}}},
         'observations': {'unused': 'No physical observation completes this check-in.'},
         'bindings': {'ask': {'complete': {'done': 'ask'}}},
@@ -847,8 +1008,8 @@ def idle_checkin_repeat_workflow():
         'id': IDLE_CHECKIN_REPEAT_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度推进B',
         'flow': {'initial_node': 'ask', 'nodes': {'ask': {
             'task_messages': [{'role': 'developer', 'content':
-                '【持续3秒催促推进-必须再次开口】距离上一次提醒又过了3秒，当前节点仍未完成且用户未回应！请立即静默调用一次coffee_state获取新一轮checkin_prompt，'
-                '换一种自然简短的说法再次开口提醒用户完成当前操作（只说一句，绝对禁止输出静默）！'}],
+                '【换个说法自然提醒-强制先调coffee_state再开口】严禁凭旧记忆猜测进度！请立即静默调用一次coffee_state读取最新phase与checkin_prompt，'
+                '不要重复刚才用过的句式或机械照念，换一种轻松自然、像朋友聊天的一句口语提醒用户当前这一步（只说一句，绝对禁止输出静默）！'}],
             'respond_immediately': True}}},
         'observations': {'unused': 'No physical observation completes this check-in.'},
         'bindings': {'ask': {'complete': {'done': 'ask'}}},
@@ -893,38 +1054,38 @@ def checkin_prompt_for(live, attempt=1):
     pouring_target = _format_recipe_number(sum(pours[:current_index + 1]))
     if phase in ('acquire', 'dripper'):
         if attempt == 1:
-            return '滤杯架在分享壶上了吗？放稳告诉我。'
+            return '滤杯架在分享壶上了吗？放稳后可以说一句“我架好滤杯了”。'
         if attempt == 2:
-            return '滤杯架稳了吗？放好说一声。'
-        return '把滤杯架到分享壶上就行，放好了告诉我一声。'
+            return '滤杯架稳了吗？放好直接说“我架好滤杯了”就行。'
+        return '把滤杯架到分享壶上就行，放好告诉我“我架好滤杯了”。'
     if phase == 'paper':
         variants = (
-            '滤纸放进滤杯了吗？放好告诉我一声。',
-            '滤纸放好了吗？说一声放好了就行。',
-            '把滤纸折边撑开放进滤杯贴住杯壁，好了跟我说一声。',
-            '还没放滤纸哦，先把滤纸放进滤杯咱们再继续下一步。',
+            '滤纸放进滤杯了吗？放好跟我说一句“我放好滤纸了”。',
+            '滤纸放好了吗？直接说“我放好滤纸了”就行。',
+            '把滤纸折边撑开放进滤杯贴住杯壁，放好说一句“我放好滤纸了”。',
+            '还没确认滤纸哦，放好滤纸后跟我说“我放好滤纸了”，咱们马上继续。',
         )
         return variants[0] if attempt == 1 else variants[1 + (attempt - 2) % (len(variants) - 1)]
     if phase == 'rinse':
         variants = (
-            '滤纸润湿好了吗？润好告诉我一声。',
-            '滤纸润湿完成了吗？说一声润湿好了就行。',
-            '沿杯壁绕圈把滤纸冲湿贴合，润好了告诉我一声。',
-            '先把滤纸冲湿贴住杯壁哦，弄好了跟我说一声。',
+            '滤纸润湿好了吗？润好跟我说一句“我润湿好滤纸了”。',
+            '滤纸润湿好了吗？说一句“我润湿好滤纸了”就行。',
+            '沿杯壁绕圈把滤纸冲湿贴合，润好告诉我“我润湿好滤纸了”。',
+            '先把滤纸冲湿贴住杯壁哦，弄好直接说“我润湿好滤纸了”。',
         )
         return variants[0] if attempt == 1 else variants[1 + (attempt - 2) % (len(variants) - 1)]
     if phase == 'discard_rinse':
         if attempt == 1:
-            return '润纸水倒掉，滤杯放回去了吗？'
+            return '润纸水倒掉了吗？倒完放回滤杯后说一句“我倒掉滤纸水了”。'
         if attempt == 2:
-            return '润纸水倒掉放好滤杯了吗？'
-        return '记得把分享壶里的润纸水倒掉再架回滤杯，好了说一声。'
+            return '润纸水倒掉放好滤杯了吗？直接说“我倒掉滤纸水了”就行。'
+        return '记得把分享壶里的润纸水倒掉再架回滤杯，好了跟我说“我倒掉滤纸水了”。'
     if phase == 'grounds':
         if attempt == 1:
-            return f'把{dose}克咖啡粉倒进滤杯了吗？'
+            return f'把{dose}克咖啡粉倒进滤杯了吗？加好可以说“我加好咖啡粉了”。'
         if attempt == 2:
-            return '咖啡粉倒好了吗？倒好说一声。'
-        return f'把{dose}克咖啡粉倒进滤杯轻轻拍平，倒好告诉我。'
+            return '咖啡粉倒好了吗？倒好跟我说一句“我加好咖啡粉了”。'
+        return f'把{dose}克咖啡粉倒进滤杯轻轻拍平，倒好说一句“我加好咖啡粉了”。'
     if phase == 'first_pour':
         first_target = _format_recipe_number(pours[0])
         if attempt == 1:
@@ -941,8 +1102,8 @@ def checkin_prompt_for(live, attempt=1):
     if phase == 'pouring':
         return f'正在注水吗？到累计{pouring_target}克停水。'
     if phase == 'drawdown':
-        return ('快滴滤完了吗？滴完移开滤杯就能喝啦。'
-                if attempt == 1 else '滤杯滴干了吗？移开滤杯跟我说一声就出杯啦。')
+        return ('应该滴滤好了，移开滤杯，享用咖啡吧！'
+                if attempt == 1 else '滴滤倒计时已经到了，现在可以移开滤杯，享用这杯咖啡啦！移开后跟我说一声。')
     return None
 
 
@@ -1232,8 +1393,11 @@ class IdleCheckin:
         self.current_kind = 'checkin'
         self.reminder_due_at = None
         self.input_speaking = False
+        self.input_speaking_at = None
         self.output_state = 'idle'
+        self.output_busy_at = None
         self.playback_active = False
+        self.playback_started_at = None
 
     def schedule_workflow_reminder(self, prompt=None, delay=0.5):
         """Schedule an immediate spoken reminder of the workflow's next action."""
@@ -1351,16 +1515,50 @@ class IdleCheckin:
                 speaking = event['input'] == 'speaking'
                 self.input_speaking = speaking
                 if speaking:
+                    self.input_speaking_at = now
                     self.last_activity_at = now
                     self.phase_attempts = 0
                     self.live._omni_checkin_attempts = 0
                     self.reminder_due_at = None
                     self.live._omni_checkin_override = None
-                    await self.retire('user_speaking')
+                    protect_active_reply = (
+                        self.state in ('starting', 'running')
+                        and self.current_kind in ('unanswered_question', 'done')
+                        and (self.response_id is not None or self.playback_active)
+                    )
+                    if not protect_active_reply:
+                        await self.retire('user_speaking')
+                else:
+                    self.input_speaking_at = None
             if isinstance(event.get('output'), str):
                 self.output_state = event['output']
                 if event['output'] != 'idle':
+                    self.output_busy_at = now
                     self.last_activity_at = now
+                else:
+                    self.output_busy_at = None
+            return
+        if kind == 'input_audio_transcription.updated':
+            row = ((event.get('record') or {}).get('current')
+                   if isinstance(event.get('record'), dict) else None)
+            text = (event.get('provisional_text') or event.get('text')
+                    or (row.get('text') if isinstance(row, dict) else '') or '')
+            text = str(text).strip()
+            cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
+            rejected = (isinstance(row, dict) and row.get('rejected') is True) or event.get('rejected') is True
+            if cleaned and not rejected and not is_custom_words_hallucination(text):
+                if self.input_speaking:
+                    self.input_speaking_at = now
+                _record_uncommitted_bean_choice(self.live, text, now)
+                if not _is_recently_handled_question(self.live, text, now):
+                    self.last_activity_at = now
+                    _record_provisional_user_question(self.live, text, now)
+                    if (self.state in ('starting', 'running')
+                            and self.current_kind in ('unanswered_question', 'done')
+                            and self.started_at is not None
+                            and now - self.started_at >= 0.5
+                            and len(cleaned) >= 4):
+                        await self.retire('user_interrupted')
             return
         if kind == 'input_audio_transcription.finalized':
             row = ((event.get('record') or {}).get('current')
@@ -1369,18 +1567,33 @@ class IdleCheckin:
             cleaned = re.sub(r'[。，、！？,.!?\s]+', '', text)
             rejected = (isinstance(row, dict) and row.get('rejected') is True) or event.get('rejected') is True
             unverified = (isinstance(row, dict) and row.get('recipient_verified') is False) or event.get('recipient_verified') is False
-            if cleaned and not rejected and not unverified:
+            is_decoder_boundary = event.get('reason') == 'decoder_boundary'
+            if cleaned and not rejected:
+                _record_uncommitted_bean_choice(self.live, text, now)
+            if cleaned and not rejected and not unverified and not is_decoder_boundary:
+                if self.input_speaking:
+                    self.input_speaking_at = now
                 self.last_activity_at = now
                 self.phase_attempts = 0
                 self.live._omni_checkin_attempts = 0
+                _record_provisional_user_question(self.live, text, now)
+                if (self.state in ('starting', 'running')
+                        and self.current_kind in ('unanswered_question', 'done')
+                        and not _is_recently_handled_question(self.live, text, now)):
+                    await self.retire('user_interrupted')
             return
         if kind == 'input_audio_transcription.committed':
+            self.input_speaking = False
+            self.input_speaking_at = None
             record = event.get('record')
             current = record.get('current') if isinstance(record, dict) else None
             text = ((current.get('text') if isinstance(current, dict) else None)
                     or event.get('text') or event.get('transcript') or '')
             rejected = isinstance(current, dict) and current.get('rejected') is True
             if isinstance(text, str) and text.strip() and not rejected:
+                _remember_handled_question(self.live, text, now)
+                self.live._omni_pending_user_question = None
+                self.live._omni_pending_uncommitted_bean = None
                 self.last_activity_at = now
                 self.phase_attempts = 0
                 self.live._omni_checkin_attempts = 0
@@ -1390,10 +1603,12 @@ class IdleCheckin:
             return
         if kind == 'playback.started':
             self.playback_active = True
+            self.playback_started_at = now
             self.last_activity_at = now
             return
         if kind == 'playback.completed':
             self.playback_active = False
+            self.playback_started_at = None
             self.last_activity_at = now
             uid = event.get('utterance_id')
             rid = event.get('response_id')
@@ -1408,6 +1623,7 @@ class IdleCheckin:
             return
         if kind == 'playback.clear':
             self.playback_active = False
+            self.playback_started_at = None
             self.last_activity_at = now
             if self.state == 'running' and self.response_id:
                 ids = event.get('response_ids')
@@ -1418,8 +1634,12 @@ class IdleCheckin:
             return
         if kind == 'response.utterance':
             self.last_activity_at = now
+            if self.output_state != 'idle':
+                self.output_busy_at = now
             rid = event.get('response_id')
             uid = event.get('utterance_id')
+            if isinstance(rid, str) and not rid.startswith('workflow-'):
+                self.live._omni_pending_user_question = None
             if isinstance(rid, str) and (
                 not rid.startswith('workflow-')
                 or (self.state == 'idle' and self.response_id is None)
@@ -1434,6 +1654,8 @@ class IdleCheckin:
                 self.utterance_id = uid
             return
         if kind in ('response.audio.delta', 'response.audio.done'):
+            if self.output_state != 'idle':
+                self.output_busy_at = now
             rid = event.get('response_id')
             if isinstance(rid, str):
                 self.seen_audio.add(rid)
@@ -1527,6 +1749,19 @@ class IdleCheckin:
                    defer_video_waiting=False, interruption_active=False):
         now = self.clock()
         phase = self._phase_key()
+        if (self.input_speaking and self.input_speaking_at is not None
+                and now - self.input_speaking_at >= IDLE_INPUT_SPEAKING_TIMEOUT_SECONDS):
+            self.input_speaking = False
+            self.input_speaking_at = None
+        if (self.playback_active and self.playback_started_at is not None
+                and now - self.playback_started_at >= IDLE_PLAYBACK_STALE_TIMEOUT_SECONDS):
+            self.playback_active = False
+            self.playback_started_at = None
+        if (self.output_state != 'idle' and not self.playback_active
+                and self.output_busy_at is not None
+                and now - self.output_busy_at >= IDLE_OUTPUT_STALE_TIMEOUT_SECONDS):
+            self.output_state = 'idle'
+            self.output_busy_at = None
         if phase != 'done' and getattr(self.live, '_omni_done_announced', False) and not self._done_announced():
             self.live._omni_done_announced = False
         if phase != self.last_phase:
@@ -1580,7 +1815,84 @@ class IdleCheckin:
         if self.input_speaking or self.output_state != 'idle' or self.playback_active:
             self.last_activity_at = now
             return
-        if phase in (None, 'wait'):
+        pending_bean = getattr(self.live, '_omni_pending_uncommitted_bean', None)
+        if (getattr(self.live, 'choosing_bean', False)
+                and isinstance(pending_bean, dict)
+                and not pending_bean.get('handled')
+                and pending_bean.get('epoch') == getattr(self.live, 'epoch', 0)
+                and UNCOMMITTED_BEAN_RESCUE_DELAY_SECONDS <= now - pending_bean.get('updated_at', now) <= 12.0):
+            pending_bean['handled'] = True
+            ids = pending_bean.get('ids') or []
+            choose_fn = getattr(self.live, 'choose_bean', None)
+            log = getattr(self.live, 'log', None)
+            if len(ids) == 1 and callable(choose_fn):
+                accepted = await choose_fn(
+                    ids[0],
+                    epoch=getattr(self.live, 'epoch', 0),
+                    turn='omni:provisional-rescue',
+                )
+                if accepted:
+                    bean_name = (getattr(self.live, 'selected_bean', None) or {}).get('name') or ids[0]
+                    if callable(log):
+                        log('omni-events.jsonl', {
+                            'type': 'coffee.bean.provisional_rescued',
+                            'bean_id': ids[0],
+                            'text': pending_bean.get('text'),
+                            'at': time.time(),
+                        })
+                    self.last_phase = self._phase_key()
+                    self.live._omni_checkin_override = (
+                        f'已选上{bean_name}。请先用一句确认“好，选上{bean_name}。”，'
+                        '接着分成四句独立短句依次介绍：“这是手冲壶，用来稳定控制水流。”“这是分享壶，用来承接咖啡液。”“这是滤杯。”“这是滤纸，用来过滤细粉。”，'
+                        '最后再说一句：“放好分享壶，然后架上滤杯，我们马上开始冲煮。”'
+                    )
+                    self.current_kind = 'workflow_reminder'
+                    await self._start_checkin(now)
+                    return
+            elif len(ids) > 1:
+                if callable(log):
+                    log('omni-events.jsonl', {
+                        'type': 'coffee.bean.provisional_disambiguate',
+                        'ids': ids,
+                        'text': pending_bean.get('text'),
+                        'at': time.time(),
+                    })
+                self.live._omni_checkin_override = '埃塞俄比亚有水洗埃塞俄比亚和日晒埃塞俄比亚两款，你想喝哪一款？'
+                self.current_kind = 'workflow_reminder'
+                await self._start_checkin(now)
+                return
+        pending_q = getattr(self.live, '_omni_pending_user_question', None)
+        if (isinstance(pending_q, dict)
+                and not pending_q.get('answered')
+                and not pending_q.get('triggered')
+                and pending_q.get('epoch') == getattr(self.live, 'epoch', 0)
+                and UNANSWERED_QUESTION_DELAY_SECONDS <= now - pending_q.get('updated_at', now) <= UNANSWERED_QUESTION_MAX_AGE_SECONDS):
+            pending_q['triggered'] = True
+            _remember_handled_question(self.live, pending_q.get('text', ''), now)
+            self.current_kind = 'unanswered_question'
+            log = getattr(self.live, 'log', None)
+            if callable(log):
+                log('omni-events.jsonl', {
+                    'type': 'coffee.unanswered_question.triggered',
+                    'phase': phase,
+                    'question': pending_q.get('text'),
+                    'waited_s': round(now - pending_q.get('updated_at', now), 2),
+                    'at': time.time(),
+                })
+            if self.brew is not None and not getattr(self.live, 'choosing_bean', False):
+                paused = await self.brew.pause_for_checkin()
+                if paused is None:
+                    pending_q['triggered'] = False
+                    return
+                if paused is False:
+                    self.state = 'pausing_brew'
+                    self.pause_started_at = now
+                    return
+            await self._start_checkin(now)
+            return
+        # Never interrupt active water pouring with a check-in pause so visual
+        # pouring=no stop detection runs continuously without blind windows.
+        if phase in (None, 'wait', 'pouring'):
             return
         if phase == 'done':
             if self._done_announced():
@@ -1632,12 +1944,19 @@ class IdleCheckin:
         if self.last_activity_at is None:
             self.last_activity_at = now
             return
+        stage_cadence = (
+            STAGE_IDLE_CHECKIN_SECONDS
+            if getattr(self.live, 'stage_live', False) and self.idle_seconds == IDLE_CHECKIN_SECONDS
+            else None
+        )
         if self.phase_attempts == 0:
-            threshold = self.idle_seconds
+            threshold = stage_cadence if stage_cadence is not None else self.idle_seconds
+            if phase == 'drawdown':
+                threshold = max(threshold, DRAWDOWN_FIRST_CHECKIN_SECONDS)
         elif phase in _VISUAL_UNCERTAIN_PHASES:
-            threshold = self.repeat_seconds
+            threshold = max(self.repeat_seconds, stage_cadence or 0.0)
         else:
-            threshold = self.other_repeat_seconds
+            threshold = max(self.other_repeat_seconds, stage_cadence or 0.0)
         if now - self.last_activity_at < threshold:
             return
         self.current_kind = 'checkin'
@@ -1868,6 +2187,12 @@ def state(live):
             'last_operation': latest_operation(live)}
     if checkin_prompt is not None:
         payload['checkin_prompt'] = checkin_prompt
+    if not live.choosing_bean and getattr(live, 'coach', None) is not None:
+        payload['completed_steps'] = dict(getattr(live.coach, 'observed_steps', {}) or {})
+        payload['pour_count'] = int(getattr(live.coach, 'pour_count', 0) or 0)
+    pending_question = _pending_user_question(live)
+    if pending_question:
+        payload['pending_user_question'] = pending_question
     return payload
 
 
@@ -1972,9 +2297,20 @@ def bean_language(text):
             .replace('水洗爱塞', '水洗埃塞').replace('水洗艾塞', '水洗埃塞').replace('水喜埃塞', '水洗埃塞')
             .replace('日晒爱塞', '日晒埃塞').replace('日晒艾塞', '日晒埃塞').replace('日哂埃塞', '日晒埃塞')
             .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理').replace('秘鲁里', '蜜处理')
+            .replace('必处理', '蜜处理').replace('地处理', '蜜处理').replace('地处与', '蜜处理').replace('地处于', '蜜处理')
+            .replace('蜜处与', '蜜处理').replace('密处与', '蜜处理').replace('秘处与', '蜜处理')
             .replace('第一碗', '第一款').replace('第一罐', '第一款')
             .replace('第二碗', '第二款').replace('第二罐', '第二款')
             .replace('第三碗', '第三款').replace('第三罐', '第三款'))
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)(?:水洗|随喜|水系|谁洗|水喜)(?:的)?(?:塞赫里亚|塞内加尔|塞舌尔|哥伦比亚|厄比亚|厄比啊|伦比亚|伦比啊)',
+        '水洗埃塞俄比亚', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)(?:日晒|日赛|热晒|日哂)(?:的)?(?:塞赫里亚|塞内加尔|塞舌尔|哥伦比亚|厄比亚|厄比啊|伦比亚|伦比啊)',
+        '日晒埃塞俄比亚', text)
+    text = re.sub(
+        r'(?:塞赫里亚|塞内加尔|塞舌尔|(?:(?<=[在选要喝来])|^)(?:哥伦比亚|厄比亚|厄比啊|伦比亚|伦比啊))',
+        '埃塞俄比亚', text)
     text = re.sub(r'帮比(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '邦比', text)
     text = re.sub(r'吉拉卡(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '基拉卡', text)
     text = re.sub(
@@ -3122,10 +3458,11 @@ def _natural_completion(text, phase):
             return action, None
     stripped = re.sub(r'^(?:(?:好的|好|嗯|对|是的|行|确认好了呀|确认好了|我|现在|都已经|已经|都|全)[，,、\s]*)+', '', text.strip())
     bare = re.fullmatch(r'(?:弄好|搞好|做好|放好|摆好|架好|倒好|加好)(?:啦|了)?[。！!]*', stripped)
-    if not bare and phase in ('paper', 'rinse', 'discard_rinse'):
+    if not bare and phase in ('paper', 'rinse', 'discard_rinse', 'drawdown'):
         bare = re.fullmatch(
             r'(?:好(?:了|啦)|可以(?:了|啦)?|行(?:了|啦)?|完成(?:了|啦)?|搞定(?:了|啦)?|'
-            r'冲好(?:了|啦)?|润好(?:了|啦)?|倒掉(?:了|啦)?|下一步|继续(?:吧)?|OK|ok)[。！!]*',
+            r'冲好(?:了|啦)?|润好(?:了|啦)?|倒掉(?:了|啦)?|滴好(?:了|啦)?|滴完(?:了|啦)?|'
+            r'滴干(?:了|啦)?|移开(?:了|啦)?|下一步|继续(?:吧)?|OK|ok)[。！!]*',
             stripped,
         ) or re.fullmatch(r'(?:好(?:了|啦)|嗯+[，,\s]*好(?:了|啦)?|可以(?:了|啦)|OK|ok)[。！!]*', text.strip())
     action = _PHASE_GENERIC.get(phase) if bare else None
@@ -3187,11 +3524,26 @@ _ACTIVE_SKIP_COMMAND = re.compile(
 )
 
 
+_KNOWLEDGE_OR_WHY_QUESTION = re.compile(
+    r'为什么|为啥|怎么会|会怎么样|会怎样|有什么(?:用|作用|区别|不同|影响)|'
+    r'是什么(?:意思|原理)|如果(?:不|没)|假如|不放|不润|不冲|不倒|不闷蒸'
+)
+_SEQUENTIAL_PREVIEW = re.compile(r'然后|再|接着|之后|随后|完了再|好后')
+
+
 def _native_step_mismatch(live, text, demo_phase=None):
     phase = demo_phase or _coach_phase_name(live)
     current_stage = _PHASE_DEMONSTRATION.get(phase)
     if current_stage is None:
         return False
+    if demo_phase is None and getattr(live, 'stage_live', False):
+        current_input = getattr(live, '_omni_latest_input', None) or {}
+        if current_input.get('confirmed_action') or (
+            isinstance(current_input.get('text'), str)
+            and controlled_completion(current_input['text'], phase)
+        ):
+            return False
+    current_pattern = dict(_STAGE_ACTIONS).get(current_stage)
     paragraphs = re.split(r'(?<=[。！？!?；;\n])|[，,](?=但|不过|现在|接下来|下一步|先)', text)
     completion = _CURRENT_COMPLETION.get(phase)
     for paragraph in paragraphs:
@@ -3203,7 +3555,11 @@ def _native_step_mismatch(live, text, demo_phase=None):
             continue
         if phase in ('wait', 'intermediate_wait', 'drawdown') and _WAIT_THEN_NEXT.search(clause):
             continue
-        if completion and not question and completion.search(clause):
+        if (demo_phase is None and current_pattern is not None
+                and current_pattern.search(clause) and _SEQUENTIAL_PREVIEW.search(clause)):
+            continue
+        if (completion and not question and completion.search(clause)
+                and not re.search(r'(?:好了|好啦|湿了|掉了|完了)(?:之后|以后)?[，,、\s]*(?:跟我说|告诉我|说一声|叫我|再)', clause)):
             return True
         if not _STEP_DIRECTIVE.search(clause):
             continue
@@ -3248,6 +3604,8 @@ def _stage_question(text):
         return None
     if _BREW_POWDER_DOSE.search(text):
         return 'dose'
+    if _KNOWLEDGE_OR_WHY_QUESTION.search(text) and not _BREW_VISUAL_QUERY.search(text):
+        return None
     if focused_question.topic(text) or _BREW_VISUAL_QUERY.search(text):
         return 'evidence'
     if re.search(r'接下来怎么做|下一步(?:做什么|怎么做|是什么|呢)|现在要做什么', text):
@@ -3718,12 +4076,22 @@ async def _confirm_from_tool(live, event, connection):
         return remember_operation(live, current, result)
     current['confirmed_action'] = action
     instruction = brew_instruction(live)
+    new_phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
+    if getattr(live, 'stage_live', False) and new_phase in ('first_pour', 'next_pour', 'drawdown'):
+        reply_inst = (
+            '这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
+            '只用极简两三个字确认已完成（如“好，完成。”），不要提前复述下一步注水或滴滤指引，系统会紧接着播报下一步。'
+        )
+    else:
+        reply_inst = (
+            '这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
+            '不要复述已完成的动作，顺着用户的话用自己自然亲切的一句口语引出下面这个下一步目标（保留关键数字，不要机械照念，也不要拆成两句或在句尾追加“放好了跟我说”）：' + instruction
+        )
     result = operation_receipt(
         live, accepted=True, reason='confirmed', operation='confirm_step',
         bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
         confirmed_action=action, confirmation_source='user',
-        reply_instruction=('这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
-                           '不要复述已完成的动作，只说当前下一步：' + instruction))
+        reply_instruction=reply_inst)
     remember_operation(live, current, result)
     publish = getattr(live, 'publish', None)
     if callable(publish):
@@ -3907,10 +4275,9 @@ class VideoInput:
         # rejecting zero/duplicate timestamps once a live frame was accepted.
         if self.last_arrival is not None and stamp <= self.last_capture:
             return False
-        # A 1 Hz sender can arrive just before the wall-clock boundary because
-        # encoding and transport delay change between frames. Keep a bounded
-        # allowance instead of discarding every other otherwise fresh frame.
-        if self.last_arrival is not None and now - self.last_arrival < .9:
+        # Allow 2 Hz (0.42s) for WMP2 live video and 1 Hz (0.9s) for legacy JSON frames.
+        min_gap = 0.42 if wmp2 else 0.9
+        if self.last_arrival is not None and now - self.last_arrival < min_gap:
             return False
         self.last_arrival, self.last_capture = now, stamp
         return True
@@ -4135,10 +4502,29 @@ class GuidanceGate:
                     or (isinstance(response_key, str)
                         and response_key in getattr(live, '_omni_checkin_responses', ()))
                 )
-                if is_checkin and result.get('checkin_prompt'):
+                pending_q = result.get('pending_user_question')
+                if pending_q:
+                    stored_q = getattr(live, '_omni_pending_user_question', None)
+                    if isinstance(stored_q, dict):
+                        stored_q['answered'] = True
+                        _remember_handled_question(live, pending_q, stored_q.get('updated_at', time.monotonic()))
+                    if result.get('phase') == 'wait':
+                        reply_inst = (
+                            f'用户刚才问了「{pending_q}」尚未得到回答。严禁保持沉默，现在直接开口用一句简短自然的话回答该问题，'
+                            '并顺带提示继续等待闷蒸倒计时结束。'
+                        )
+                    elif result.get('checkin_prompt'):
+                        reply_inst = (
+                            f'用户刚才问了「{pending_q}」尚未得到回答。严禁保持沉默，请先用半句话简短回答该问题，'
+                            f'紧接着顺势引导当前步骤：{result["checkin_prompt"]}'
+                        )
+                    else:
+                        reply_inst = f'用户刚才问了「{pending_q}」尚未得到回答。严禁保持沉默，现在直接开口用一句简短自然的话回答该问题。'
+                    result = {**result, 'reply_instruction': reply_inst}
+                elif is_checkin and result.get('checkin_prompt'):
                     result = {
                         **result,
-                        'reply_instruction': '已获取当前最新进度，严禁保持沉默，现在直接开口用一句简短自然的话引导用户：' + result['checkin_prompt'],
+                        'reply_instruction': '已获取当前最新进度，严禁询问completed_steps里已完成的旧步骤，也严禁保持沉默。请把下面这个阶段目标转化成你自己轻松自然、口语化的一句话来引导用户，不要机械照念：' + result['checkin_prompt'],
                     }
                 return result
             self.note_tool(live, event)
@@ -4216,9 +4602,11 @@ class GuidanceGate:
                 getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
         restarted = isinstance(receipt, dict) and receipt.get('operation') == 'restart_cup' and receipt.get('accepted') is True
         change_request = bool(replacement_command(text) or replacement_target_id(text) or restart_command(text))
+        knowledge_qa = bool(_KNOWLEDGE_OR_WHY_QUESTION.search(text) and not _BREW_VISUAL_QUERY.search(text))
         native_question = getattr(live, 'omni_stage', False) and _stage_question(text)
         required = (not restarted and not live.choosing_bean and (
-            bool(spoken_confirmation.report(text, heard_phase)) or change_request or bool(focused_question.topic(text))
+            bool(spoken_confirmation.report(text, heard_phase)) or change_request
+            or (bool(focused_question.topic(text)) and not knowledge_qa)
             or native_question
             or bool(re.search(r'接下来|下一步|现在.*(?:做|步骤|进度)|(?:看一下|看看)(?:当前|现在|进度|状态)?[？?。]*$', text))))
         if len(self.inputs) >= 128:
@@ -4300,7 +4688,20 @@ class GuidanceGate:
                                text.strip() == _native_question_reply(live, request_text, question, display=True))
             skipped = (not grounded_answer and not workflow_guidance and not checkin_turn
                        and unverified_skip(live, text, demo_phase=demo_phase, dose_reply=question == 'dose'))
-            policy_violation = preamble or false_setup or wrong_change or failed_claim or skipped
+            stale_checkin = False
+            if (checkin_turn or (workflow_guidance and getattr(live, '_omni_checkin_running', False))):
+                called_state = any(
+                    isinstance(k, tuple) and len(k) == 3 and k[0] == 'workflow' and k[1] == identifier
+                    and TOOL_NAME in tool_map
+                    for k, tool_map in self.tools.items()
+                )
+                if not called_state and _stale_checkin_utterance(live, text):
+                    stale_checkin = True
+                    cur_phase = _coach_phase_name(live)
+                    prompt = checkin_prompt_for(live, attempt=1)
+                    if cur_phase and prompt:
+                        live._omni_pending_workflow_reminder = (getattr(live, 'epoch', 0), cur_phase, prompt)
+            policy_violation = preamble or false_setup or wrong_change or failed_claim or skipped or stale_checkin
             duplicate_clause = any(clause in seen for clause in clauses)
             if policy_violation or duplicate_clause:
                 if isinstance(identifier, str):
@@ -4860,6 +5261,31 @@ async def serve(ws, live, check):
                     event = json.loads(raw)
                     kind = event.get('type')
                     if kind == 'input_audio_transcription.updated':
+                        if brew is not None:
+                            await brew.observe(event)
+                        await idle_checkin.observe(event)
+                        prov_row = ((event.get('record') or {}).get('current')
+                                    if isinstance(event.get('record'), dict) else None)
+                        prov_text = str(
+                            event.get('provisional_text') or event.get('text')
+                            or (prov_row.get('text') if isinstance(prov_row, dict) else '') or ''
+                        ).strip()
+                        prov_rejected = (
+                            (isinstance(prov_row, dict) and prov_row.get('rejected') is True)
+                            or event.get('rejected') is True
+                        )
+                        if (prov_text and not prov_rejected
+                                and not is_custom_words_hallucination(prov_text)
+                                and prov_text != getattr(live, '_omni_last_logged_provisional', None)):
+                            live._omni_last_logged_provisional = prov_text
+                            live.log('omni-events.jsonl', {
+                                'type': 'coffee.asr.provisional',
+                                'epoch': event.get('epoch'),
+                                'item_id': event.get('item_id'),
+                                'text': prov_text[:120],
+                                'at': time.time(),
+                                'received_after_open_ms': elapsed(received, started),
+                            })
                         await send_browser(raw)
                         last_seen = received
                         continue

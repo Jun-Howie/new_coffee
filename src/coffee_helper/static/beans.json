@@ -30,7 +30,7 @@
       "dripper": "V60陶瓷滤杯",
       "filterPaper": "Mola低速滤纸",
       "pourCount": 3,
-      "bloomSeconds": 20,
+      "bloomSeconds": 12,
       "waitBetweenPours": false,
       "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
       "pourSchedule": [
@@ -89,7 +89,7 @@
       "dripper": "V60陶瓷滤杯",
       "filterPaper": "Mola低速滤纸",
       "pourCount": 3,
-      "bloomSeconds": 20,
+      "bloomSeconds": 12,
       "waitBetweenPours": false,
       "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
       "pourSchedule": [
@@ -149,7 +149,7 @@
       "dripper": "V60陶瓷滤杯",
       "filterPaper": "Mola低速滤纸",
       "pourCount": 3,
-      "bloomSeconds": 20,
+      "bloomSeconds": 12,
       "waitBetweenPours": false,
       "method": "我们手冲的冲煮方案是一个以细研磨，大水流的冲煮方式，同时搭配V60的陶瓷滤杯&Mola的低速滤纸。使得尽可能喝起来更圆润的酸，更为平衡一点的感受。",
       "pourSchedule": [

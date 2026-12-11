@@ -101,7 +101,7 @@ class Recipe:
     # to pour 3.
     wait_between_pours: bool = BREW_RECIPE['waitBetweenPours']
     join_gap: float = 2.
-    drawdown_seconds: float = 30.
+    drawdown_seconds: float = 20.
     idle_seconds: float = 45.
     observation_gap: float = 8.
 
