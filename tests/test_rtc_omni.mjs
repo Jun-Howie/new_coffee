@@ -89,6 +89,19 @@ function finalized(text, start, end, {seq = 1, revision = 3, epoch = 1} = {}) {
     source_identity:{epoch, input_revision: revision}, record:{current}};
 }
 
+test('updated previews replace one another before finalization without committing a turn', () => {
+  const {client, captions, events} = captionFixture();
+  const update = {type: 'input_audio_transcription.updated'};
+  client.handle({...update, text: '我选'});
+  client.handle({...update, provisional_text: '我选杏子', text: '旧候选'});
+  client.handle({...update, provisional_text: '被拒绝', rejected: true});
+  client.handle({...update, provisional_text: '  '});
+  assert.deepEqual(captions.map(event => event.text), ['我选', '我选杏子']);
+  client.handle(finalized('我选杏子红茶', 0, 640));
+  assert.equal(captions.at(-1).text, '我选杏子红茶');
+  assert.equal(events.some(event => event.name === 'chat'), false);
+});
+
 test('finalized fragments stitch, then a covering span replaces them, and commit clears the buffer', () => {
   const {client, captions, events} = captionFixture();
   client.handle(finalized('我今天想喝', 353408, 420000, {seq:1}));
@@ -465,6 +478,27 @@ test('connect requests the relay token while the audio worklet module is still l
   assert.deepEqual(await connecting, {protocolId: 'rt-261021-b573f6970e5d'});
   await client.disconnect();
   browser.restore();
+});
+
+test('direct JSON capture starts on the first ready barrier without Opus or a second session update', async () => {
+  const browser = installBrowser();
+  delete globalThis.AudioEncoder;
+  const client = new OmniClient({endpoint: 'https://coffee.example/api/live/cup/rtc',
+    sessionProvider: () => ({sessionConfig: {mediaProtocol: 'json'}}),
+    tokenProvider: () => Promise.resolve('relay-token')});
+  try {
+    const connecting = client.connect({audio: {readyState: 'live'}});
+    await nextTurn();
+    const socket = browser.sockets[0];
+    socket.onmessage({data: JSON.stringify({type: 'session.ready', epoch: 1})});
+    await connecting;
+    assert.equal(client.requireWmp2, false);
+    assert.equal(client.mediaStarted, true);
+    assert.equal(client.videoEnableSent, false);
+  } finally {
+    await client.disconnect();
+    browser.restore();
+  }
 });
 
 test('connect fails visibly instead of falling back when WebCodecs Opus is unavailable', async () => {

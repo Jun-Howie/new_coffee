@@ -156,7 +156,7 @@ fi
 
 echo "new_coffee  http://${COFFEE_HOST}:${COFFEE_PORT}/stage"
 if [[ -n "${COFFEE_OMNI_URL:-}" ]]; then
-  echo "Omni       ${COFFEE_OMNI_URL} (WMP2 direct)"
+  echo "Omni       ${COFFEE_OMNI_URL} (${COFFEE_DIRECT_MEDIA:-wmp2} direct)"
 else
   echo "Omni       https://api.lizilizi.com (WMP2)"
 fi

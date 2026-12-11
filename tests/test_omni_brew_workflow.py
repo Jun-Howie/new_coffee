@@ -303,7 +303,7 @@ def test_empty_resumed_guidance_retries_then_falls_back_once():
         await flow.observe({'type': 'response.done', 'response_id': 'workflow-empty-second'})
         assert notices == [{
             'type': 'workflow_voice_fallback',
-            'id': '1:paper',
+            'id': 'native-run:paper', 'session':'cup', 'epoch':1, 'phase':'paper',
             'text': '把滤纸撑开，放进滤杯并贴住杯壁。',
         }]
         await flow.observe({'type': 'response.done', 'response_id': 'workflow-empty-third'})
