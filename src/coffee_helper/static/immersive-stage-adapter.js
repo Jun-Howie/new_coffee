@@ -35,7 +35,7 @@ const ACTION_STAGES = new Set([
   'place_dripper', 'place_paper', 'rinse', 'discard_rinse', 'add_grounds', 'pour', 'serve',
 ]);
 const SPEECH_STAGE_PATTERNS = {
-  place_dripper: /(?:分享壶|下壶).*(?:放稳|放好|摆好)|滤杯.*(?:架|放稳|放好|摆好)|(?:架好|放好|摆好).*滤杯/,
+  place_dripper: /(?:分享壶|下壶).*(?:放稳|放好|摆好)|(?:放好|放稳|摆好).*(?:分享壶|下壶)|滤杯.*(?:架|放稳|放好|摆好)|(?:架上|架好|架稳|放好|放稳|摆好).*滤杯/,
   place_paper: /滤纸.*(?:撑开|放进|放入|放好|贴合|贴住|折)|(?:撑开|放进|放入|折好).*滤纸/,
   rinse: /(?:润湿|冲湿|打湿|淋湿|绕圈冲).*滤纸|(?:细水流|热水).*(?:润湿|滤纸)/,
   discard_rinse: /倒掉.*(?:润纸水|滤纸水|洗纸水|分享壶里的水)|(?:润纸水|滤纸水|洗纸水).*倒掉/,
@@ -64,7 +64,7 @@ export function introUtensilsForSpeech(text) {
   if (/如果不|如果没|不放|不要|不能|先别|[?？]/.test(text)) return [];
   if (speechMentionsStage(text, 'place_dripper') && !/这是/.test(text)) return [];
   if (!INTRO_CUE.test(text)) return [];
-  const cutoff = text.search(/(?:现在|接下来|准备\d+|准备九十).*(?:先把|把).*(?:分享壶|滤杯)/);
+  const cutoff = text.search(/(?:现在|接下来|准备\d+|准备九十).*(?:先把|把).*(?:分享壶|滤杯)|(?:放好|放稳|摆好)(?:玻璃)?分享壶/);
   const scope = cutoff >= 0 ? text.slice(0, cutoff) : text;
   const found = [];
   for (const [id, pattern] of INTRO_UTENSIL_PATTERNS) {

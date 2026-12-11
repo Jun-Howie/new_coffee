@@ -5,10 +5,12 @@ import secrets
 from .beans import BEANS
 
 OPENING = '今天想喝什么咖啡啊？'
-CATALOG = '今天有三支：' + '、'.join(
-    f"{bean['name']}（{bean['productName']}）" for bean in BEANS) + '。'
+CATALOG = '今天有三支：' + '、'.join(bean['name'] for bean in BEANS) + '。'
 ALIASES = tuple(tuple(dict.fromkeys((
-    bean['name'], bean['productName'], bean.get('productNameEn', ''), *(bean.get('aliases') or ())
+    bean['name'], bean['productName'], bean.get('productNameEn', ''), *(bean.get('aliases') or ()),
+    *(('柑橘绿茶',) if bean['id'] == 'ethiopia_bensa_washed_74158'
+      else ('杏子红茶',) if bean['id'] == 'ethiopia_bensa_natural_74158'
+      else ('平衡坚果',) if bean['id'] == 'brazil_daterra_honey_yellow_catuai' else ())
 ))) for bean in BEANS)
 PREFERENCES = (
     (0, ('柑橘', '柚子', '绿茶', '明亮', '清爽', '水洗')),
@@ -16,7 +18,7 @@ PREFERENCES = (
     (2, ('果脯', '坚果', '红糖', '低酸', '平衡', '蜜处理')),
 )
 ETHIOPIA_CLARIFICATION = (
-    '有水洗埃塞俄比亚（柑橘绿茶）和日晒埃塞俄比亚（杏子红茶），请选择水洗或日晒。'
+    '有水洗埃塞俄比亚和日晒埃塞俄比亚，请选择水洗或日晒。'
 )
 
 
@@ -27,6 +29,25 @@ def interpret(text, proposed=None):
     text = text.strip()
     if re.search(r'[“”"「」《》]|他说|她说|你说|如果|假如|以后|等会|明天|先别|不要|不想|不喝|不选|不需要|没选|还没', text):
         return None, None, fallback(text)
+    text = (text.replace('埃塞阿比亚', '埃塞俄比亚').replace('爱塞俄比亚', '埃塞俄比亚').replace('艾塞俄比亚', '埃塞俄比亚')
+            .replace('水洗爱塞', '水洗埃塞').replace('水洗艾塞', '水洗埃塞').replace('水喜埃塞', '水洗埃塞')
+            .replace('日晒爱塞', '日晒埃塞').replace('日晒艾塞', '日晒埃塞').replace('日哂埃塞', '日晒埃塞')
+            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理')
+            .replace('第一碗', '第一款').replace('第一罐', '第一款')
+            .replace('第二碗', '第二款').replace('第二罐', '第二款')
+            .replace('第三碗', '第三款').replace('第三罐', '第三款'))
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)水洗(?:处理)?(?:的|那[支只款个]|这[支只款个])?埃塞(?:俄比亚)?',
+        '水洗埃塞俄比亚', text)
+    text = re.sub(r'埃塞(?:俄比亚)?(?:的)?水洗(?:处理)?', '水洗埃塞俄比亚', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)日晒(?:处理)?(?:的|那[支只款个]|这[支只款个])?埃塞(?:俄比亚)?',
+        '日晒埃塞俄比亚', text)
+    text = re.sub(r'埃塞(?:俄比亚)?(?:的)?日晒(?:处理)?', '日晒埃塞俄比亚', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)蜜处理(?:的|那[支只款个]|这[支只款个])?巴西',
+        '蜜处理巴西', text)
+    text = re.sub(r'巴西(?:的)?蜜处理', '蜜处理巴西', text)
     folded = text.casefold()
     ids = [index for index, names in enumerate(ALIASES)
            if any(name and name.casefold() in folded for name in names)]
@@ -38,11 +59,12 @@ def interpret(text, proposed=None):
     if len(ids) == 1 and not question:
         index = ids[0]
         aliases = '|'.join(re.escape(name) for name in sorted(ALIASES[index], key=len, reverse=True))
-        direct = (r'(?:那|好[的啊]?[,，]?)?(?:我们|咱们|我)?(?:今天|这次|这回|现在)?(?:就)?'
-                  r'(?:想喝|想选|想要|想试试|想尝尝|想试一下|想尝一下|选择|选用|要|选|来|喝|试试|试一下|尝尝|尝一下)?'
+        direct = (r'(?:(?:嗯|啊|哦|噢|诶|欸|呃|哈|好(?:的|呀|啊|嘞)?|对(?:的)?|是(?:的)?|行(?:的)?|可以|那么|那)[，,、\s]*)*'
+                  r'(?:我们|咱们|我)?(?:今天|这次|这回|现在)?(?:就)?'
+                  r'(?:想喝|想选|想要|想试试|想尝尝|想试一下|想尝一下|选择|选用|要|选|来|喝|冲|试试|试一下|尝尝|尝一下)?'
                   r'(?:这个|这支|这款|一杯|一支|一款|一包)?'
                   r'(?:' + aliases + r')(?:(?:吧|啊|呀)?[，,、的\s]*(?:' + aliases + r'))?'
-                  r'(?:这支|这款|这个)?(?:的)?(?:咖啡豆|豆子|咖啡|这支|这款)?(?:吧|啊|呀|就好|好了|了)?[。！!]*')
+                  r'(?:这支|这款|这个)?(?:的)?(?:咖啡豆|豆子|咖啡|这支|这款)?(?:吧|啊|呀|啦|嘞|就好|好了|了)?[。！!]*')
         if re.fullmatch(direct, text, re.IGNORECASE):
             return BEANS[index]['id'], None, None
     if proposed and re.fullmatch(r'(?:好[的啊]?[,，]?)?(?:就)?(?:这支|这款|这个|它)(?:吧|了|可以)?[。！!]*|(?:好|好的|可以|就这样)[。！!]*', text):
@@ -94,8 +116,8 @@ def safe_fallback_proposal(text, proposal):
 PLAYFUL_REFUSAL = '你他妈故意来找茬是不是？信不信我找一车牛来弄你丫的！'
 
 
-BREW_OPENING = '别管桌上其他家伙事儿，先把玻璃分享壶放稳，再把白色滤杯稳稳架在壶口，咱们马上开冲！'
-SETUP_OPENING = '先把玻璃分享壶放稳，再把白色滤杯稳稳架在壶口，咱们马上开冲！'
+BREW_OPENING = '放好分享壶，然后架上滤杯，我们马上开始冲煮。'
+SETUP_OPENING = '放好分享壶，然后架上滤杯，我们马上开始冲煮。'
 
 
 def bean_opening(bean):

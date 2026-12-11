@@ -120,7 +120,19 @@ export function createStageLiveView(document, location, options = {}) {
   const spotlight = createBeanSpotlight(document, {
     durationMs: options.spotlightDurationMs ?? 3000,
   });
-  shell.append(fullscreen, fullscreenNotice, spotlight.element);
+  const newCup = document.createElement('button');
+  newCup.id = 'stageNewCup';
+  newCup.type = 'button';
+  newCup.className = 'stage-new-cup';
+  newCup.textContent = '开始新的一杯';
+  newCup.setAttribute('type', 'button');
+  newCup.hidden = true;
+  let newCupHandler = typeof options.onNewCup === 'function' ? options.onNewCup : null;
+  newCup.addEventListener?.('click', () => {
+    if (newCup.disabled || newCup.hidden) return;
+    newCupHandler?.();
+  });
+  shell.append(fullscreen, fullscreenNotice, spotlight.element, newCup);
   document.addEventListener?.('fullscreenchange', () => {
     fullscreen.textContent = document.fullscreenElement === shell ? '退出全屏' : '全屏';
     fullscreenNotice.hidden = true;
@@ -181,16 +193,20 @@ export function createStageLiveView(document, location, options = {}) {
     const ready = modelStatus === 'ready';
     shell.dataset.ready = String(ready);
     shell.dataset.modelStatus = modelStatus;
-    const running = state.active || state.starting;
+    const running = Boolean(state.active || state.starting || state.restarting);
     if (roiControls) roiControls.hidden = !state.active;
     recordOption.hidden = Boolean(running);
     recordingLink.hidden = Boolean(running);
-    const showBeanMenu = Boolean(beans?.children.length && (!state.active || state.choosingBean));
+    const showBeanMenu = Boolean(beans?.children.length && ((!state.active && !state.restarting) || state.choosingBean));
     if (showBeanMenu !== !beanMenu.hidden) {
       beanMenu.hidden = !showBeanMenu;
       if (showBeanMenu) beanMenu.append(beans);
       else panel.insertBefore(beans, progress.section);
     }
+    const showNewCup = Boolean((state.active && !state.choosingBean) || state.restarting);
+    newCup.hidden = !showNewCup;
+    newCup.disabled = Boolean(state.restarting || state.stopping || state.starting);
+    newCup.textContent = state.restarting ? '正在重新开始…' : '开始新的一杯';
     const paused = state.active && state.workflowPaused && !needsRecovery();
     controls.hidden = running && !needsRecovery() && !paused;
     button.hidden = paused;
@@ -233,6 +249,9 @@ export function createStageLiveView(document, location, options = {}) {
     },
     hideBeanSpotlight() {
       spotlight.hide();
+    },
+    onNewCup(handler) {
+      newCupHandler = typeof handler === 'function' ? handler : null;
     },
     needsRecovery,
     modelReady: () => host.dataset.modelStatus === 'ready',
@@ -310,9 +329,10 @@ function createBeanSpotlight(document, {durationMs = 3000} = {}) {
     if (!bean || typeof bean.name !== 'string' || !bean.name.trim()) return;
     clearTimer();
     element.dataset.beanId = clean(bean.id);
-    title.textContent = clean(bean.name);
+    const primaryName = clean(bean.name);
+    title.textContent = primaryName;
 
-    const sub = bilingual(bean.productName, bean.productNameEn);
+    const sub = bilingual(clean(bean.productName) !== primaryName ? bean.productName : '', bean.productNameEn);
     subtitle.textContent = sub;
     subtitle.hidden = !sub;
 

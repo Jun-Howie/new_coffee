@@ -12,13 +12,15 @@ import {createStageLiveView} from './stage-live.js';
 import {normalizedVisualFocus, restoreStageVisualFocus, saveStageVisualFocus} from './visual-focus.js';
 const $=id=>document.getElementById(id),video=$('video');
 const stageLive=createStageLiveView(document,location);
-let manualRoi=null;
+let manualRoi=null,cameraHardwareZoomActive=false;
+const DEFAULT_CAMERA_ZOOM=2;
+const DEFAULT_DIGITAL_ZOOM_ROI=[0.25,0.25,0.5,0.5];
 let guide,liveGuide=false;
 let ws,worker,stream,active=false,starting=false,epoch=0,pending=0,callback,clockTimer,sourceKind,startAt,lastCapture=-1;
 let currentState={},objectURL=null,generation=0,audioContext,audioBus,audioDestination,zeroSource;
 let displayed=new Set(),latestRoi=null,lastClockSent=-1;
 let framePending=null,latestPreview=null,latestOverview=null,lastOverviewSent=-100,overviewRequested=false,sessionId=null;
-let identity,library,recording=null,stopping=null,uploading=false,deleting=false,previewURL=null,previewRecordId=null;
+let identity,library,recording=null,stopping=null,restartingCup=false,uploading=false,deleting=false,previewURL=null,previewRecordId=null;
 let lastStateReceived=0,connectionInterrupted=false,lastHeartbeat=0;
 const visualAlertTerminals=new Set();
 let rtcSettings=null,voiceTransport='rtc',rtcPrepared=null,rtcResumeClock=null;
@@ -54,7 +56,7 @@ const rtc=new RTCVoice({request:api,
     const text=event.text.trim();
     if(event.type!=='coffee.reply.pending'){
       $('voiceAnswer').textContent=text;
-      if(event.type!=='coffee.reply.blocked')guide?.highlightFromText?.(text);
+      guide?.highlightFromText?.(text);
     }
     recording?.log('voice.backend_status',{event_type:event.type,turn:event.turn??event.coffee_turn,text});
   },
@@ -144,8 +146,9 @@ function renderBeanSelection() {
     button.disabled=(active&&!choosingBean&&!beanChangeAllowed)||starting||!!stopping||!!beanActivation;
   }
   $('start').textContent='开始体验';
-  $('start').disabled=!identity||active||starting||!!stopping||uploading||deleting;
-  stageLive?.render({canStart:!!identity&&!stopping&&!uploading&&!deleting,active,starting,choosingBean,
+  $('start').disabled=!identity||active||starting||!!stopping||restartingCup||uploading||deleting;
+  stageLive?.render({canStart:!!identity&&!stopping&&!restartingCup&&!uploading&&!deleting,active,starting,choosingBean,
+    restarting:restartingCup,stopping:Boolean(stopping),
     workflowPaused:currentState.omni_workflow_paused===true});
   stageLive?.progress(choosingBean ? null : currentState);
   reportBeanCard();
@@ -355,10 +358,49 @@ async function prepareAudio() {
   }
   await audioContext.resume();
 }
+async function preferredCameraConstraints(){
+    return {width:{ideal:1920,max:1920},height:{ideal:1080,max:1080},frameRate:{ideal:30},facingMode:'environment'};
+}
+async function applyDefaultCameraZoom(track){
+    cameraHardwareZoomActive=false;
+    if(!track||typeof track.getCapabilities!=='function'||typeof track.applyConstraints!=='function')return false;
+    try{
+      const caps=track.getCapabilities();
+      const zoomCap=caps?.zoom;
+      if(!zoomCap||!Number.isFinite(zoomCap.min)||!Number.isFinite(zoomCap.max)||zoomCap.max<=zoomCap.min)return false;
+      const target=Math.min(zoomCap.max,Math.max(zoomCap.min,DEFAULT_CAMERA_ZOOM));
+      await track.applyConstraints({advanced:[{zoom:target}]});
+      const actual=track.getSettings?.()?.zoom;
+      cameraHardwareZoomActive=Number.isFinite(actual)?actual>=1.5:target>=1.5;
+      return cameraHardwareZoomActive;
+    }catch(_){
+      cameraHardwareZoomActive=false;
+      return false;
+    }
+}
+function applyLocked2xRoi(){
+    if(manualRoi||!rtcOwnsAudio())return;
+    stopAutoRoi();
+    autoRoiLocked=true;
+    if(cameraHardwareZoomActive){
+      latestRoi=null;
+      rtc.setVideoRoi(null);
+      drawRoi();
+      $('roiHint').textContent='已直接锁定硬件 2 倍变焦视野（不再自动调整）。';
+      return;
+    }
+    latestRoi={type:'roi',box:[...DEFAULT_DIGITAL_ZOOM_ROI],auto:false,locked2x:true};
+    rtc.setVideoRoi(latestRoi.box);
+    drawRoi();
+    $('roiHint').textContent='已直接锁定 2 倍居中视野（不再自动调整框位）。';
+}
 async function prepareBrewSource(own){
     let nextStream=null,openedURL=null;
     if(sourceKind==='camera'){
-      nextStream=await navigator.mediaDevices.getUserMedia({audio:false,video:{width:{ideal:1920,max:1920},height:{ideal:1080,max:1080},frameRate:{ideal:30},facingMode:'environment'}});
+      const videoConstraints=await preferredCameraConstraints();
+      nextStream=await navigator.mediaDevices.getUserMedia({audio:false,video:videoConstraints});
+      if(own!==generation){nextStream.getTracks().forEach(t=>t.stop());return;}
+      await applyDefaultCameraZoom(nextStream.getVideoTracks?.()[0]);
       if(own!==generation){nextStream.getTracks().forEach(t=>t.stop());return;}
       stream=nextStream;video.srcObject=stream;
     } else {
@@ -409,8 +451,8 @@ async function beginBrewMedia(ready,own,clickedAt,preserveRTC=false){
     choosingBean=false;clearInterval(clockTimer);
     active=true;pending=0;lastCapture=-1;startAt=alreadyRecording?performance.now():(recording?.started||performance.now());
     recording?.log('brew.clock.started',{source_time:0});
-    if(typeof visualAlertTerminals!=='undefined')visualAlertTerminals.clear();currentState={};connectionInterrupted=false;guide?.update(currentState,{active});lastStateReceived=performance.now();displayed.clear();latestRoi=null;autoRoiTarget=null;autoRoiUpdatedAt=0;lastClockSent=-1;
-    scheduleAutoRoi(400);
+    if(typeof visualAlertTerminals!=='undefined')visualAlertTerminals.clear();currentState={};connectionInterrupted=false;guide?.update(currentState,{active});lastStateReceived=performance.now();displayed.clear();stopAutoRoi();latestRoi=null;lastClockSent=-1;
+    applyLocked2xRoi();
     framePending=null;latestPreview=null;latestOverview=null;lastOverviewSent=-100;overviewRequested=false;sessionId=ready.session;
     if(preserveRTC){
       if(!alreadyRecording){
@@ -544,13 +586,13 @@ async function start(){
       $('phase').textContent='语音选豆';$('message').textContent=omni?'听完小熊问候后说出豆名，也可以点选豆卡。':'告诉小熊今天想喝哪支咖啡豆，也可以点选豆卡。';
       $('source').disabled=true;$('pours').disabled=true;$('uploadData').disabled=true;
       renderBeanSelection();
-      scheduleAutoRoi(600);
       clockTimer=setInterval(()=>{if(active&&choosingBean)send({type:'ping'});},4000);
       const cameraTrack=ready.rtc?.sessionConfig?.videoEnabled?stream?.getVideoTracks?.()[0]:null;
       if(cameraTrack){
         $('empty').style.display='none';
         await video.play();
         if(own!==generation){abandon();return;}
+        applyLocked2xRoi();
         if(stageLive?.autoArchive)await beginRecording(ready,own,clickedAt);
         if(own!==generation){abandon();return;}
       }
@@ -562,8 +604,8 @@ async function start(){
       rtcPrepared=null;starting=false;renderBeanSelection();
       if(ready.bean)acceptExperienceBean(ready.bean);
       notice(omni
-        ? '小熊会先问你想喝什么咖啡。听完后直接说“我选柑橘绿茶”就好，无需唤醒词。选豆后用口头或按钮确认每一步。'
-        : '可以直接说豆名，例如“我想喝柑橘绿茶这支”。');
+        ? '小熊会先问你想喝什么咖啡。听完后直接说“我选水洗埃塞俄比亚”就好，无需唤醒词。选豆后用口头或按钮确认每一步。'
+        : '可以直接说豆名，例如“我想喝水洗埃塞俄比亚这支”。');
       return;
     }
     await beginBrewMedia(ready,own,clickedAt);
@@ -584,6 +626,7 @@ function applyCupRestart(m){
   beanSelectedAt=m.bean?performance.now():null;brewTimingSent=false;$('brewElapsed').hidden=true;
   if(m.choosing_bean||!m.bean){
     choosingBean=true;authoritativeBean=null;selectedBeanId='';
+    stopAutoRoi();latestRoi=null;drawRoi();
     stageLive?.hideBeanSpotlight?.();
     $('beanSelection').textContent='等待语音选豆';$('liveBadge').textContent='● 语音选豆';
     $('phase').textContent='语音选豆';$('message').textContent='请说出想喝的豆名，也可以点选豆卡。';
@@ -598,7 +641,8 @@ function applyCupRestart(m){
   renderBeanSelection();
   if(typeof reportBeanCard==='function')reportBeanCard(m.bean, m.revision);
   renderProgress(sourceTime());
-  scheduleAutoRoi();
+  stopAutoRoi();latestRoi=null;
+  applyLocked2xRoi();
 }
 function handle(m){
   if(m.type==='rtc_user_caption'&&active&&m.session===sessionId&&m.epoch===epoch&&rtcOwnsAudio()){rtc.callbackCaption(m);return;}
@@ -627,7 +671,7 @@ function handle(m){
 async function stop(reason='user_stop'){
   if(stopping)return stopping;
   stopping=(async()=>{
-    ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;
+    ++generation;active=false;starting=false;choosingBean=false;beanActivation=null;experienceReady=null;experienceStartedAt=null;cameraHardwareZoomActive=false;
     stopAutoRoi();
     selectRoi(false);
     lateRecordingReleases.splice(0).forEach(release=>release?.());
@@ -647,22 +691,42 @@ async function stop(reason='user_stop'){
       try {result=await saving;$('recordingStatus').textContent=`已保存到本机浏览器 · ${result.name}`;}
       catch(error){$('recordingStatus').textContent='录像未能完整写入，已有片段可在练习记录中恢复。';}
       if(stageLive?.autoArchive && result?.total_bytes>0 && reason!=='page_closed'){
-        try {
-          $('recordingStatus').textContent='正在归档测试录像…';
-          const archived=await library.upload(result.record_id,api,(done,total)=>{
-            $('recordingStatus').textContent=`正在归档测试录像 · ${Math.round(done/total*100)}%`;
-          });
-          $('recordingStatus').textContent=`测试录像已归档 · ${archived.name}`;
-        }catch(error){$('recordingStatus').textContent='归档未完成，浏览器备份已保留。可在练习记录中续传。';}
+        const archiveUpload=(async()=>{
+          try {
+            if(reason!=='new_cup')$('recordingStatus').textContent='正在归档测试录像…';
+            const archived=await library.upload(result.record_id,api,(done,total)=>{
+              if(!active&&!starting)$('recordingStatus').textContent=`正在归档测试录像 · ${Math.round(done/total*100)}%`;
+            });
+            if(!active&&!starting)$('recordingStatus').textContent=`测试录像已归档 · ${archived.name}`;
+          }catch(error){
+            if(!active&&!starting)$('recordingStatus').textContent='归档未完成，浏览器备份已保留。可在练习记录中续传。';
+          }
+        })();
+        if(reason!=='new_cup')await archiveUpload;
       }
     }
-    if(audioContext?.state==='running')await audioContext.suspend();
+    if(reason!=='new_cup' && audioContext?.state==='running')await audioContext.suspend();
     $('liveBadge').textContent='已停止';$('stop').disabled=true;
     $('source').disabled=false;$('pours').disabled=false;$('saveData').disabled=false;
     $('recordMic').disabled=!$('saveData').checked;
-    $('cache').textContent='推理缓存已释放，已保存的录制继续保留';await refreshRecordings();
+    $('cache').textContent='推理缓存已释放，已保存的录制继续保留';
+    if(reason==='new_cup')void refreshRecordings(); else await refreshRecordings();
   })();
   try {await stopping;}finally{stopping=null;selectedBeanId=null;beanSelectedAt=null;beanSelectionRevision=0;beanChangeAllowed=false;authoritativeBean=null;brewTimingSent=false;completedBrewTiming=null;$('beanSelection').textContent='请选择下一杯的咖啡豆';if(stageLive&&!document.hidden&&!['page_closed','logout'].includes(reason))guide?.setStageState?.({phase:'choose_bean',choosing_bean:true},{active:true});renderBeanSelection();}
+}
+async function startNewCup(){
+  if(restartingCup||(!active&&!starting&&!stopping))return;
+  restartingCup=true;
+  renderBeanSelection();
+  try{
+    $('voiceQuestion').textContent='';
+    $('voiceAnswer').textContent='';
+    await stop('new_cup');
+    await start();
+  }finally{
+    restartingCup=false;
+    renderBeanSelection();
+  }
 }
 function button(label,handler) {
   const element=document.createElement('button');element.textContent=label;element.disabled=active||starting||uploading||deleting;
@@ -725,6 +789,7 @@ async function uploadSelected() {
   finally{uploading=false;renderBeanSelection();await refreshRecordings();}
 }
 $('start').onclick=()=>stageLive?.needsRecovery()?rtc.toggleMute():start();$('stop').onclick=()=>stop();$('uploadData').onclick=uploadSelected;
+stageLive?.onNewCup?.(()=>void startNewCup());
 if(location.hash==='#recordingLibrary')$('recordingLibrary').open=true;
 $('voiceMute').onclick=()=>{const muting=!rtc.muted&&!!rtc.current?.client&&['connected','speaking','muted'].includes(rtc.status);void rtc.toggleMute();if(muting)guide?.setLipFrame52?.(null);};
 $('saveData').onchange=()=>{$('recordMic').disabled=!$('saveData').checked;};
@@ -745,19 +810,19 @@ document.addEventListener('visibilitychange',()=>{
 window.addEventListener('beforeunload',event=>{if(recording||(stageLive?.autoArchive&&stopping)){event.preventDefault();event.returnValue='';}});
 window.addEventListener('pagehide',()=>{recording?.flush();void stop('page_closed');});
 let selectingRoi=false,dragStart=null,dragBox=null;
-let autoRoiTimer=null,autoRoiBusy=false,autoRoiTarget=null,autoRoiUpdatedAt=0;
+let autoRoiTimer=null,autoRoiBusy=false,autoRoiTarget=null,autoRoiUpdatedAt=0,autoRoiStableCount=0,autoRoiLocked=false;
 const picker=$('roiPicker');
-function roiMoved(a,b){
+function roiMoved(a,b,threshold=0.015){
   if(Boolean(a)!==Boolean(b))return true;
   if(!a||!b)return false;
-  return a.some((v,i)=>Math.abs(v-b[i])>0.015);
+  return a.some((v,i)=>Math.abs(v-b[i])>threshold);
 }
 function stopAutoRoi(){
   if(autoRoiTimer){clearTimeout(autoRoiTimer);autoRoiTimer=null;}
-  autoRoiBusy=false;autoRoiTarget=null;autoRoiUpdatedAt=0;
+  autoRoiBusy=false;autoRoiTarget=null;autoRoiUpdatedAt=0;autoRoiStableCount=0;autoRoiLocked=false;
 }
 async function detectAutoRoi(){
-  if(!active||manualRoi||autoRoiBusy||!video.videoWidth||!video.videoHeight)return false;
+  if(!active||choosingBean||manualRoi||autoRoiLocked||autoRoiBusy||!video.videoWidth||!video.videoHeight)return false;
   autoRoiBusy=true;
   try{
     const scale=Math.min(1,640/Math.max(video.videoWidth,video.videoHeight));
@@ -766,31 +831,55 @@ async function detectAutoRoi(){
     canvas.height=Math.max(1,Math.round(video.videoHeight*scale));
     canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
     const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.82));
-    if(!blob||!active||manualRoi)return false;
+    if(!blob||!active||choosingBean||manualRoi||autoRoiLocked)return false;
     const headers={'Content-Type':'image/jpeg'};
     if(autoRoiTarget&&performance.now()-autoRoiUpdatedAt<=8000)headers['X-ROI-Previous']=JSON.stringify(autoRoiTarget);
     const data=await api('/api/roi/detect',{method:'POST',headers,body:blob,timeout:8000});
-    if(!active||manualRoi)return false;
-    const box=normalizedVisualFocus(data?.box);
+    if(!active||choosingBean||manualRoi||autoRoiLocked)return false;
+    const rawBox=normalizedVisualFocus(data?.box);
+    const target=Array.isArray(data?.target)&&data.target.length===4?data.target:null;
+    let box=rawBox;
+    if(box&&!cameraHardwareZoomActive&&target&&(box[2]>0.62||box[3]>0.65)){
+      const w=Math.min(box[2],0.54),h=Math.min(box[3],0.58);
+      const cx=target[0]+target[2]/2,cy=target[1]+target[3]/2;
+      const x=Math.max(0,Math.min(1-w,cx-w/2)),y=Math.max(0,Math.min(1-h,cy-h/2));
+      box=normalizedVisualFocus([x,y,w,h])||box;
+    }
     if(box){
       autoRoiUpdatedAt=performance.now();
-      autoRoiTarget=Array.isArray(data?.target)?data.target:null;
-      const changed=roiMoved(latestRoi?.box||null,box);
-      latestRoi={type:'roi',box,auto:true};
-      if(changed){
-        if(rtcOwnsAudio())rtc.setVideoRoi(box);
-        drawRoi();
-        recording?.log('vision.roi',{box,scope:'model_input_only',auto:true,ms:data?.ms});
+      autoRoiTarget=target;
+      const hadAuto=Boolean(latestRoi?.box)&&!latestRoi?.fallback;
+      const stable=hadAuto&&!roiMoved(latestRoi.box,box,0.04);
+      autoRoiStableCount=stable?autoRoiStableCount+1:1;
+      const changed=roiMoved(latestRoi?.box||null,box)||Boolean(latestRoi?.fallback);
+      if(!stable||!hadAuto){
+        latestRoi={type:'roi',box,auto:true,fallback:false};
+        if(changed){
+          if(rtcOwnsAudio())rtc.setVideoRoi(box);
+          drawRoi();
+          recording?.log('vision.roi',{box,scope:'model_input_only',auto:true,ms:data?.ms});
+        }
       }
-      $('roiHint').textContent='已动态追踪器具（本地 YOLO）；仅框内无噪画面发给视觉模型。';
+      if(autoRoiStableCount>=2){
+        autoRoiLocked=true;
+        if(autoRoiTimer){clearTimeout(autoRoiTimer);autoRoiTimer=null;}
+        drawRoi();
+        $('roiHint').textContent='已自动锁定器具工位（防漂移）；如需重新定位请点「自动框选」或手动框选。';
+      }else{
+        $('roiHint').textContent='正在稳定锁定器具工位（本地 YOLO）…';
+      }
       return true;
     }
-    if(latestRoi?.auto&&performance.now()-autoRoiUpdatedAt>8000){
-      latestRoi=null;autoRoiTarget=null;autoRoiUpdatedAt=0;
-      if(rtcOwnsAudio())rtc.setVideoRoi(null);
-      drawRoi();
-      $('roiHint').textContent='未检测到桌面器具，暂发全画面，摆好器具后将自动动态框选。';
-      recording?.log('vision.roi',{box:null,scope:'model_input_only',auto:true,expired:true});
+    if(latestRoi?.auto&&!latestRoi?.fallback&&performance.now()-autoRoiUpdatedAt>8000){
+      latestRoi=null;autoRoiTarget=null;autoRoiUpdatedAt=0;autoRoiStableCount=0;
+      if(!cameraHardwareZoomActive){
+        applyFallbackDigitalZoomRoi();
+      }else{
+        if(rtcOwnsAudio())rtc.setVideoRoi(null);
+        drawRoi();
+        $('roiHint').textContent='未检测到桌面器具，暂发全画面，摆好器具后将自动锁定。';
+      }
+      recording?.log('vision.roi',{box:latestRoi?.box||null,scope:'model_input_only',auto:true,expired:true});
     }
     return false;
   }catch(_){
@@ -799,18 +888,9 @@ async function detectAutoRoi(){
     autoRoiBusy=false;
   }
 }
-function scheduleAutoRoi(delayMs=600){
-  if(autoRoiTimer){clearTimeout(autoRoiTimer);autoRoiTimer=null;}
+function scheduleAutoRoi(){
   if(!active||manualRoi||!rtcOwnsAudio())return;
-  const own=generation;
-  autoRoiTimer=setTimeout(async()=>{
-    autoRoiTimer=null;
-    if(!active||own!==generation||manualRoi)return;
-    await detectAutoRoi();
-    if(active&&own===generation&&!manualRoi&&rtcOwnsAudio()){
-      scheduleAutoRoi(2500);
-    }
-  },delayMs);
+  applyLocked2xRoi();
 }
 function videoRect(){
   const width=video.clientWidth,height=video.clientHeight,ratio=Math.min(width/(video.videoWidth||1),height/(video.videoHeight||1));
@@ -831,7 +911,7 @@ function drawRoi(){
   ctx.strokeStyle=isManual?'#ffd98e':'#4ade80';ctx.lineWidth=2.5;
   ctx.strokeRect(px,py,pw,ph);
   if(pw>=72){
-    const label=isManual?'手动框选':'动态追踪';
+    const label=isManual?'手动框选':latestRoi?.locked2x?'2x 已锁定':autoRoiLocked?'已锁定':'定位中';
     ctx.setLineDash([]);
     ctx.font='600 11px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
     const tw=ctx.measureText(label).width+10;
@@ -860,13 +940,13 @@ function selectRoi(enabled){
 function applyRoi(box){
   manualRoi=normalizedVisualFocus(box);
   if(manualRoi)stopAutoRoi();
-  else {latestRoi=null;autoRoiTarget=null;autoRoiUpdatedAt=0;}
+  else {latestRoi=null;autoRoiTarget=null;autoRoiUpdatedAt=0;autoRoiStableCount=0;autoRoiLocked=false;}
   if(stageLive)saveStageVisualFocus(manualRoi);
   if(rtcOwnsAudio())rtc.setVideoRoi(manualRoi);
   else send({type:'roi.manual',box:manualRoi});
   recording?.log('vision.roi',{box:manualRoi,scope:'model_input_only'});
   selectRoi(false);
-  if(!manualRoi&&active)scheduleAutoRoi(150);
+  if(!manualRoi&&active)applyLocked2xRoi();
 }
 $('chooseRoi').onclick=()=>{if(active&&video.videoWidth)selectRoi(!selectingRoi);};
 $('autoRoi').onclick=()=>{if(active)applyRoi(null);};

@@ -171,7 +171,8 @@ test('speech-onset sync aligns place_dripper, place_paper, and add_grounds with 
   assert.deepEqual(entries(calls).map(c => c[1]), ['idle']);
 
   adapter.applyVoiceStatus('speaking');
-  assert.equal(adapter.syncSpeechStage('现在先把分享壶放稳，再把滤杯稳稳架在壶口上。'), true);
+  assert.equal(speechMentionsStage('放好分享壶，然后架上滤杯，我们马上开始冲煮。', 'place_dripper'), true);
+  assert.equal(adapter.syncSpeechStage('放好分享壶，然后架上滤杯，我们马上开始冲煮。'), true);
   assert.equal(entries(calls).at(-1)[1], 'place_dripper');
   assert.deepEqual(calls.filter(c => c[0] === 'setInteraction' || c[0] === 'clearInteraction').at(-1), ['clearInteraction', 'rtc-voice']);
 

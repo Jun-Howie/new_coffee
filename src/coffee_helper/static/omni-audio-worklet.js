@@ -51,7 +51,7 @@ class DuplexAudio extends AudioWorkletProcessor {
         let u = this.units.get(m.id);
         if (!u) {
           u = {id: m.id, response_id: m.response_id, epoch: m.epoch, rate: m.rate,
-            chunks: [], received: 0, position: 0, done: false, audible: false};
+            chunks: [], received: 0, position: 0, done: false, audible: false, tailSilence: 0};
           this.units.set(m.id, u); this.order.push(m.id);
         }
         const samples = new Float32Array(m.samples);
@@ -78,6 +78,38 @@ class DuplexAudio extends AudioWorkletProcessor {
     }
     return undefined;
   }
+  skipExcessSilence(u, contextEnd) {
+    // Upstream TTS occasionally appends 2-8s of trailing silence after speech.
+    // Once real speech was rendered and >= 0.28s of near-silence has played,
+    // jump cleanly past buffered silence while keeping playback.ack monotonic.
+    const threshold = 0.004;
+    const minPause = u.rate * 0.28;
+    if (!u.audible || u.tailSilence < minPause) return false;
+    const start = Math.floor(u.position);
+    if (start >= u.received) return false;
+    let voicedAt = -1;
+    for (let ci = 0; ci < u.chunks.length; ci++) {
+      const c = u.chunks[ci];
+      const end = c.offset + c.samples.length;
+      if (end <= start) continue;
+      const from = Math.max(0, start - c.offset);
+      for (let i = from; i < c.samples.length; i += 8) {
+        if (Math.abs(c.samples[i]) >= threshold) {
+          voicedAt = c.offset + i;
+          break;
+        }
+      }
+      if (voicedAt >= 0) break;
+    }
+    const target = voicedAt >= 0
+      ? Math.max(start, voicedAt - Math.floor(u.rate * 0.02))
+      : u.received;
+    if (target <= start) return false;
+    u.position = target;
+    if (voicedAt >= 0) u.tailSilence = 0;
+    this.acks.set(u.id, {id: u.id, played_samples: Math.floor(u.position), context_end: contextEnd});
+    return true;
+  }
   render(contextEnd) {
     if (this.hold) return 0;
     while (this.order.length) {
@@ -85,20 +117,38 @@ class DuplexAudio extends AudioWorkletProcessor {
       if (u.done && u.position >= u.received) {
         this.units.delete(u.id); this.order.shift(); this.starved = false; continue;
       }
+      if (this.skipExcessSilence(u, contextEnd)) {
+        if (u.done && u.position >= u.received) {
+          this.units.delete(u.id); this.order.shift(); this.starved = false; continue;
+        }
+        if (Math.floor(u.position) >= u.received) return 0;
+      }
       // Looking up the next interpolation sample must not retire the previous
       // chunk: several output frames may still use its final source sample.
       while (u.chunks.length > 1 && Math.floor(u.position) >= u.chunks[0].offset + u.chunks[0].samples.length) u.chunks.shift();
       const index = Math.floor(u.position), first = this.read(u, index);
-      if (first === undefined) return this.underflow(u, contextEnd);
+      if (first === undefined) {
+        if (u.audible && u.tailSilence >= u.rate * 0.28) return 0;
+        return this.underflow(u, contextEnd);
+      }
       let second = this.read(u, index + 1);
-      if (second === undefined && !u.done) return this.underflow(u, contextEnd);
+      if (second === undefined && !u.done) {
+        if (u.audible && u.tailSilence >= u.rate * 0.28) return 0;
+        return this.underflow(u, contextEnd);
+      }
       if (second === undefined) second = first;
       if (this.starved) {
         this.port.postMessage({type: 'playback.resumed', id: u.id, context_time: contextEnd}); this.starved = false;
       }
       const value = first + (second - first) * (u.position - index);
-      u.position = Math.min(u.position + u.rate / sampleRate, u.received);
-      if (Math.abs(value) >= .00316) u.audible = true;
+      const step = u.rate / sampleRate;
+      u.position = Math.min(u.position + step, u.received);
+      if (Math.abs(value) >= .00316) {
+        u.audible = true;
+        u.tailSilence = 0;
+      } else if (u.audible) {
+        u.tailSilence += step;
+      }
       this.acks.set(u.id, {id: u.id, played_samples: Math.floor(u.position), context_end: contextEnd});
       return value;
     }

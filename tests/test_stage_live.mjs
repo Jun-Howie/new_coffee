@@ -485,3 +485,51 @@ test('selected bean pops up full bean card for 3s and automatically disappears',
   f.view.render({canStart: true, active: false, starting: false, choosingBean: false});
   assert.equal(spotlight.hidden, true);
 });
+
+test('floating new-cup button appears after bean selection and triggers fast restart', () => {
+  let clicks = 0;
+  const f = fixture('/stage', '127.0.0.1');
+  f.view.onNewCup(() => { clicks += 1; });
+  const shell = f.document.body.children[0];
+  const newCup = shell.children.find(node => node.id === 'stageNewCup');
+  assert.ok(newCup, 'new-cup button is mounted');
+  assert.equal(newCup.textContent, '开始新的一杯');
+  assert.equal(newCup.hidden, true);
+
+  // Hidden before start and while choosing a bean.
+  f.view.render({canStart: true, active: false, starting: false, choosingBean: false});
+  assert.equal(newCup.hidden, true);
+  f.view.render({canStart: true, active: false, starting: true, choosingBean: false});
+  assert.equal(newCup.hidden, true);
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: true});
+  assert.equal(newCup.hidden, true);
+  newCup.click();
+  assert.equal(clicks, 0, 'hidden button does not trigger handler');
+
+  // Appears as soon as bean selection finishes.
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: false});
+  assert.equal(newCup.hidden, false);
+  assert.equal(newCup.disabled, false);
+  assert.equal(newCup.textContent, '开始新的一杯');
+  newCup.click();
+  assert.equal(clicks, 1);
+
+  // Shows restarting state and stays disabled during fast cut-over without flashing start controls.
+  f.view.render({canStart: false, active: false, starting: false, choosingBean: false, restarting: true, stopping: true});
+  assert.equal(newCup.hidden, false);
+  assert.equal(newCup.disabled, true);
+  assert.equal(newCup.textContent, '正在重新开始…');
+  assert.equal(shell.children[2].hidden, true, 'stageLiveControls stays hidden while restarting');
+  newCup.click();
+  assert.equal(clicks, 1, 'disabled button ignores repeated clicks');
+
+  // Hides again once the new session enters bean selection.
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: true, restarting: false});
+  assert.equal(newCup.hidden, true);
+
+  // Verify app.js wires fast new_cup cut-over without blocking on recording upload.
+  const appSource = readFileSync(new URL('../src/coffee_helper/static/app.js', import.meta.url), 'utf8');
+  assert.match(appSource, /stageLive\?\.onNewCup\?\.\(\(\)=>void startNewCup\(\)\)/);
+  assert.match(appSource, /await stop\('new_cup'\);[\s\S]*await start\(\);/);
+  assert.match(appSource, /if\(reason!=='new_cup'\)await archiveUpload;/);
+});

@@ -1102,7 +1102,7 @@ def test_session_fd38dcb6_fixes_prompt_wait_soft_dup_and_reconnect(monkeypatch):
     )
     cfg = rtc_omni.configuration(live_cfg)['session']
     assert cfg['reply_release_hold_ms'] == 300
-    assert '架在分享壶口上' in cfg['system_prompt']
+    assert '放好分享壶，然后架上滤杯，我们马上开始冲煮。' in cfg['system_prompt']
 
     # Bonus: leading "那" prefix stripped in spoken_confirmation
     assert spoken_confirmation.report('那我也放好滤纸了，下一步吧。', 'paper') == ('paper_placed', None)

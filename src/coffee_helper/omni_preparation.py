@@ -25,7 +25,8 @@ def instruction_action(text, phase):
     if re.search(r'咖啡粉|润湿|打湿|润透|注水|倒掉', text):
         return None
     dripper = bool(re.search(
-        r'(?:把|请).{0,12}滤杯.{0,12}(?:放稳|放好|架|放到).{0,8}(?:分享壶|壶口)', text))
+        r'(?:把|请).{0,12}滤杯.{0,12}(?:放稳|放好|架|放到).{0,8}(?:分享壶|壶口)|'
+        r'(?:放好|放稳|摆好).{0,6}分享壶.{0,10}(?:架上|架好|放上|放好).{0,6}滤杯', text))
     paper = bool(re.search(r'(?:放入|放进|撑开).{0,8}滤纸|滤纸.{0,8}(?:放进|撑开)', text)
                  or re.search(r'(?:你把|请把|让|按一按).{0,20}滤纸.{0,10}(?:贴合|贴紧|贴住)', text))
     # A quoted completion prompt may repeat its one object. Distinct requested
@@ -46,6 +47,10 @@ def observe(live, event, connection):
     pending = getattr(live, '_omni_prep_units', {})
     if kind == 'response.utterance':
         text = event.get('text', '')
+        offered = getattr(live, '_omni_prep_offer', None)
+        if (isinstance(offered, dict) and offered.get('clarification')
+                and event.get('response_id') and offered.get('response') == event.get('response_id')):
+            return
         action = instruction_action(text, live.coach.phase.value)
         if action is None:
             if isinstance(text, str) and re.search(r'滤纸|滤杯|分享壶', text):
@@ -113,7 +118,13 @@ def report(live, text, connection):
     if phase == 'discard_rinse' and spoken_confirmation.discard_dripper_returned(text):
         return 'dripper_returned', None
     if heard:
-        if offered.get('clarification') and re.fullmatch(r'(?:是的|对的|是|对|放好了)[。！!]*', text):
+        if offered.get('clarification') and re.fullmatch(
+                r'(?:(?:嗯|对|是的|好|好的|我|已经|都)[，,、\s]*)*'
+                r'(?:是的|对的|是|对|嗯|'
+                r'(?:放好|放入好|放进好|放进去|放进滤杯(?:里|中)?|放上去|架好|架稳|摆好|放稳|'
+                r'好|润湿好|润湿完|润好|润完|冲湿好|冲湿|冲完|'
+                r'倒掉|倒好|倒干净|放回去|放回来|加好|加进去|倒进去|完成|搞定|做好|弄好)(?:了|啦)?)[。！!]*',
+                text):
             return offered['action'], None
         if (offered['action'] == 'paper_placed'
                 and re.fullmatch(r'绿植(?:也)?放好了[。！!]*', text)):

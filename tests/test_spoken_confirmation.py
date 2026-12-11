@@ -533,3 +533,39 @@ def test_elliptical_report_with_inverted_already_uses_heard_offer():
     live._omni_prep_offer = {'scope': omni_preparation.scope(live, marker), 'action': 'dripper_placed',
                              'sequence': 1, 'heard_at': time.monotonic()}
     assert omni_preparation.report(live, '我放好了，已经。', marker) == ('dripper_placed', None)
+
+
+@pytest.mark.parametrize('text,phase,expected', [
+    ('嗯，我已经放入好滤纸了。', 'paper', ('paper_placed', None)),
+    ('我已经放进好滤纸了。', 'paper', ('paper_placed', None)),
+    ('我把滤纸放入好了。', 'paper', ('paper_placed', None)),
+    ('滤纸已经放入滤杯里了。', 'paper', ('paper_placed', None)),
+    ('滤纸放进滤杯里了。', 'paper', ('paper_placed', None)),
+    ('我已经装好滤纸了。', 'paper', ('paper_placed', None)),
+    ('滤杯已经放上去了。', 'acquire', ('dripper_placed', None)),
+    ('我已经架稳滤杯了。', 'dripper', ('dripper_placed', None)),
+    ('滤纸已经润好了。', 'rinse', ('paper_rinsed', None)),
+    ('我已经润好滤纸了。', 'rinse', ('paper_rinsed', None)),
+    ('我已经放入好咖啡粉了。', 'grounds', ('grounds_added', None)),
+    ('咖啡粉已经放入好了。', 'grounds', ('grounds_added', None)),
+    ('我泡好滤纸了。', 'paper', ('paper_placed', None)),
+    ('我已经加入咖啡粉了，你要确认一下吗？', 'grounds', ('grounds_added', None)),
+    ('第二次注水我做好了。', 'next_pour', ('pour_ended', 2)),
+    ('啊，我已经做好第一段注水了。', 'pouring', ('pour_ended', 1)),
+    ('嗯，我也做好润纸了。', 'rinse', ('paper_rinsed', None)),
+    ('我这一部分好了。', 'paper', ('paper_placed', None)),
+])
+def test_compound_verb_completion_variants_confirmed_immediately(text, phase, expected):
+    assert report(text, phase) == expected
+    assert rtc_omni.controlled_completion(text, phase) == expected
+
+
+@pytest.mark.parametrize('text,phase', [
+    ('我还没放入好滤纸', 'paper'),
+    ('放入好滤纸了吗？', 'paper'),
+    ('准备放入好滤纸', 'paper'),
+    ('滤纸润好了吗？', 'rinse'),
+])
+def test_compound_verb_questions_and_negations_stay_rejected(text, phase):
+    assert report(text, phase) is None
+    assert rtc_omni.controlled_completion(text, phase) is None

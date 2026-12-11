@@ -150,7 +150,7 @@ def test_natural_replacement_before_grounds_commits_one_receipt(monkeypatch):
         assert result['bean_selection_revision'] == 1
         assert result['phase'] == 'paper'
         assert result['step_version'] == (1, 'paper', 4.0)
-        assert '换成柑橘绿茶了' in result['reply_instruction']
+        assert '换成水洗埃塞俄比亚了' in result['reply_instruction']
         assert live.coach.phase == Phase.PAPER and live.coach.phase_since == 4.0
         assert rtc_omni.state(live)['last_operation'] == result
         conflict = await rtc_omni.choose_from_tool(live, choose_call(text, evidence, BRAZIL))
@@ -327,22 +327,24 @@ def test_custom_words_leave_room_for_the_assistant_name():
     words = rtc_omni.CUSTOM_WORDS
     assert words == [
         '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
-        '这支', '柑橘绿茶', '杏子红茶',
+        '这支', '第一款', '第二款', '第三款', '水洗埃塞', '日晒埃塞',
         '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
-        '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
+        '蜜处理', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
     ]
-    assert len(words) == 20
-    assert len(set(words)) == 20
+    assert len(words) == 23
+    assert len(set(words)) == 23
     assert all(isinstance(word, str) and 1 <= len(word) <= 64 for word in words)
     live = session()
     session_config = rtc_omni.configuration(live)['session']
     assert session_config['custom_words'] == list(words)
-    assert session_config['decision_speech_threshold'] == 0.3
+    assert session_config['decision_speech_threshold'] == 0.5
     assert session_config['assistant_name'] == ''
     assert session_config['assistant_aliases'] == []
     assert len(words) <= 50
     prompt = session_config['system_prompt']
-    assert 'candidate_bean' in prompt and '可以啊' in prompt and '柑橘绿茶吧' in prompt
+    assert 'candidate_bean' in prompt and '可以啊' in prompt and '水洗埃塞俄比亚吧' in prompt
+    for nickname in ('柑橘绿茶', '杏子红茶', '平衡坚果'):
+        assert nickname not in prompt
     assert '不要改写' in prompt
     assert '15克咖啡粉' in prompt
     assert 'brewRecipe' not in prompt

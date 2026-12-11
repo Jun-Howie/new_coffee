@@ -14,9 +14,9 @@ BRAZIL = "brazil_daterra_honey_yellow_catuai"
 def test_document_catalog_is_the_only_three_bean_menu():
     assert [bean["id"] for bean in BEANS] == [WASHED, NATURAL, BRAZIL]
     assert [(bean["name"], bean["productName"]) for bean in BEANS] == [
-        ("柑橘绿茶", "水洗埃塞俄比亚"),
-        ("杏子红茶", "日晒埃塞俄比亚"),
-        ("平衡坚果", "蜜处理巴西"),
+        ("水洗埃塞俄比亚", "水洗埃塞俄比亚"),
+        ("日晒埃塞俄比亚", "日晒埃塞俄比亚"),
+        ("蜜处理巴西", "蜜处理巴西"),
     ]
     assert BY_ID[WASHED]["tastingNotes"] == ["柑橘", "柚子", "绿茶"]
     assert BY_ID[NATURAL]["tastingNotes"] == ["杏子", "甜橙", "红茶"]
@@ -91,5 +91,6 @@ def test_runtime_recipe_and_native_workflow_follow_the_document():
         for node in nodes.values()
         for message in node.get("task_messages", [])
     )
-    for expected in ("15克", "90", "50克", "120克", "170克", "70克", "240克", "20秒", "2分30"):
+    assert nodes["setup"]["task_messages"][0]["content"] == "放好分享壶，然后架上滤杯，我们马上开始冲煮。"
+    for expected in ("15克", "50克", "120克", "170克", "70克", "240克", "20秒"):
         assert expected in text

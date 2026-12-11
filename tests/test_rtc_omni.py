@@ -1606,3 +1606,593 @@ def test_workflow_discard_rinse_guidance_is_not_blocked_by_guidance_gate():
     # whereas an unverified full completion claim stays blocked.
     assert rtc_omni.unverified_skip(live, '润纸水倒掉了，把滤杯重新架回分享壶上就好。') is False
     assert rtc_omni.unverified_skip(live, '润纸水倒好了，滤杯也放回去了。') is True
+
+
+def test_idle_checkin_workflow_fits_within_max_loaded_workflows():
+    from coffee_helper import omni_brew_workflow
+    from coffee_helper.domain import Coach, Recipe
+
+    live = SimpleNamespace(omni_video=True, omni_stage=True, choosing_bean=True,
+                           selected_bean=None, epoch=1, coach=Coach(Recipe()))
+    brew_defs = omni_brew_workflow.single_node_workflow_definitions(recipe=live.coach.recipe)
+    cfg = rtc_omni.configuration(live, brew_definitions=brew_defs, include_idle_checkin=True)
+    workflows = cfg['session']['workflows']
+    ids = [wf['id'] for wf in workflows]
+    assert len(workflows) <= 16
+    assert rtc_omni.IDLE_CHECKIN_WORKFLOW_ID in ids
+    assert 'coffee-greeting' in ids
+
+
+def test_idle_checkin_pauses_brew_prompts_after_5s_and_confirms_paper_and_rinse():
+    from coffee_helper import omni_brew_workflow, omni_preparation
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [100.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    async def apply_visual(_state):
+        return None
+
+    coach = Coach(Recipe())
+    coach.phase = Phase.PAPER
+    live = SimpleNamespace(
+        id='cup-idle', epoch=1, active=True, choosing_bean=False, omni_stage=True,
+        omni_video=True, selected_bean={'id': 'brazil_daterra_honey_yellow_catuai', 'name': '平衡坚果'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        apply_omni_visual_state=apply_visual,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda *_a, **_kw: None,
+    )
+    conn = object()
+    brew = omni_brew_workflow.BrewWorkflow(live, send, clock=lambda: now[0], single_node=True)
+    checkin = rtc_omni.IdleCheckin(live, conn, send, brew=brew, clock=lambda: now[0])
+
+    async def run():
+        # Start visual paper workflow
+        await brew.observe({'type': 'session.ready'})
+        await checkin.observe({'type': 'session.ready'})
+        await brew.tick(greeting_done=True, camera_t=1.0)
+        start_req = sent[-1]['request_id']
+        await brew.observe({
+            'type': 'workflow.result', 'request_id': start_req,
+            'result': {'workflow_id': 'coffee-live-guide-paper', 'run_id': 'wf-paper-1', 'state': 'running'},
+        })
+        # Prime phase tracking at t=100
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.state == 'idle'
+        # At 4.5s silence -> still idle
+        now[0] = 104.5
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.state == 'idle'
+        # At 5.1s silence -> pauses brew workflow first
+        now[0] = 105.1
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.state == 'pausing_brew'
+        assert sent[-1]['type'] == 'workflow.pause'
+        assert sent[-1]['run_id'] == 'wf-paper-1'
+        pause_req = sent[-1]['request_id']
+
+        # Pause ack arrives -> immediately starts coffee-idle-checkin
+        pause_ev = {
+            'type': 'workflow.result', 'request_id': pause_req,
+            'result': {'run_id': 'wf-paper-1', 'workflow_id': 'coffee-live-guide-paper', 'status': 'paused'},
+        }
+        await brew.observe(pause_ev)
+        await checkin.observe(pause_ev)
+        assert checkin.state == 'starting'
+        assert sent[-1]['type'] == 'workflow.start'
+        assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        start_checkin_req = sent[-1]['request_id']
+
+        # Checkin starts, calls coffee_state via GuidanceGate (even if prior user turn had terminal!), and speaks
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': start_checkin_req,
+            'result': {'run_id': 'wf-checkin-1', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-checkin-1',
+            'status': 'published', 'response_id': 'workflow-checkin-r1',
+        })
+        gate = rtc_omni.GuidanceGate()
+        prior_src = {'epoch': 1, 'configuration_revision': 1, 'input_revision': 1}
+        gate.terminal[(rtc_omni.source_key(prior_src), id(conn))] = {'terminal': True, 'reason': 'prior_turn'}
+        tool_res = await gate.dispatch_tool(live, {
+            'type': 'response.tool.call', 'name': 'coffee_state', 'arguments': {},
+            'response_id': 'workflow-checkin-r1', 'source_identity': prior_src,
+        }, connection=conn)
+        assert tool_res['phase'] == 'paper'
+        assert '滤纸' in tool_res['checkin_prompt']
+
+        # Playback completes -> arms clarification offer, cancels check-in, resumes brew
+        now[0] = 108.5
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-checkin-1',
+            'status': 'delivered', 'response_id': 'workflow-checkin-r1',
+        })
+        assert checkin.state == 'cancelling'
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'wf-checkin-1'
+        cancel_req = sent[-1]['request_id']
+        assert live._omni_prep_offer['action'] == 'paper_placed'
+        assert live._omni_prep_offer['clarification'] is True
+
+        # Cancel ack -> resumes paused paper visual workflow
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': cancel_req,
+            'result': {'run_id': 'wf-checkin-1', 'status': 'cancelled'},
+        })
+        assert checkin.state == 'idle'
+        assert sent[-1]['type'] == 'workflow.resume'
+        assert sent[-1]['run_id'] == 'wf-paper-1'
+        resume_req = sent[-1]['request_id']
+        await brew.observe({
+            'type': 'workflow.result', 'request_id': resume_req,
+            'result': {'run_id': 'wf-paper-1', 'status': 'running'},
+        })
+
+        # Short affirmative reply after proactive paper check-in confirms paper_placed!
+        live._omni_user_sequence = 2
+        assert omni_preparation.report(live, '嗯，好了。', conn) == ('paper_placed', None)
+
+        # Verify persistent follow-up prompt in RINSE phase after another silence window
+        coach.phase = Phase.RINSE
+        now[0] = 110.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.phase_attempts == 0
+        now[0] = 115.2
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.phase_attempts == 1
+        assert '润湿' in rtc_omni.checkin_prompt_for(live, attempt=1)
+        assert '润湿好了' in rtc_omni.checkin_prompt_for(live, attempt=2)
+        # User starts speaking -> immediately retires check-in and resumes brew
+        await checkin.observe({'type': 'chat.state', 'input': 'speaking'})
+        assert checkin.state == 'idle'
+        assert checkin.phase_attempts == 0
+
+        # Wait (bloom) phase never triggers proactive check-in
+        coach.phase = Phase.WAIT
+        now[0] = 130.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 150.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert checkin.state == 'idle'
+
+    asyncio.run(run())
+
+
+def test_idle_checkin_does_not_self_cancel_when_utterance_precedes_published():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [200.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    coach = Coach(Recipe())
+    coach.phase = Phase.PAPER
+    live = SimpleNamespace(
+        id='cup-order', epoch=1, active=True, choosing_bean=False, omni_stage=True,
+        omni_video=True, selected_bean={'id': 'brazil_daterra_honey_yellow_catuai', 'name': '平衡坚果'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda *_a, **_kw: None,
+    )
+    checkin = rtc_omni.IdleCheckin(live, object(), send, brew=None, clock=lambda: now[0])
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 205.2
+        await checkin.tick(ready=True, greeting_clear=True)
+        req_id = sent[-1]['request_id']
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': req_id,
+            'result': {'run_id': 'wf-ci-order', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        # Upstream emits response.utterance + audio BEFORE workflow.guidance(published) + response.done
+        await checkin.observe({
+            'type': 'response.utterance', 'response_id': 'workflow-r-order',
+            'utterance_id': 'workflow-r-order-0', 'text': '滤纸放进滤杯了吗？',
+        })
+        await checkin.observe({'type': 'response.audio.delta', 'response_id': 'workflow-r-order'})
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-ci-order',
+            'status': 'published', 'response_id': 'workflow-r-order',
+        })
+        await checkin.observe({'type': 'response.done', 'response_id': 'workflow-r-order'})
+        # Must stay running until actual playback completes (NO premature cancel!)
+        assert checkin.state == 'running'
+        assert not any(ev['type'] == 'workflow.cancel' for ev in sent)
+        # Only after playback.completed does it cancel cleanly
+        await checkin.observe({'type': 'playback.started', 'response_id': 'workflow-r-order'})
+        await checkin.observe({
+            'type': 'playback.completed', 'response_id': 'workflow-r-order',
+            'utterance_id': 'workflow-r-order-0',
+        })
+        assert checkin.state == 'cancelling'
+        assert sent[-1]['type'] == 'workflow.cancel'
+
+    asyncio.run(run())
+
+
+def test_brew_done_announces_after_qa_finishes_playing():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [300.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    coach = Coach(Recipe())
+    coach.phase = Phase('drawdown')
+    live = SimpleNamespace(
+        id='cup-done', epoch=1, active=True, choosing_bean=False, omni_stage=True,
+        omni_video=True, selected_bean={'id': 'brazil_daterra_honey_yellow_catuai', 'name': '平衡坚果'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda *_a, **_kw: None,
+    )
+    checkin = rtc_omni.IdleCheckin(live, object(), send, brew=None, clock=lambda: now[0])
+
+    async def run():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+        # Bearista is answering a Q&A when finish completes visually -> phase becomes DONE
+        await checkin.observe({'type': 'chat.state', 'output': 'speaking'})
+        await checkin.observe({'type': 'playback.started', 'response_id': 'qa-resp'})
+        coach.phase = Phase.DONE
+        now[0] = 310.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 320.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        # Must NOT interrupt ongoing Q&A
+        assert sent == []
+        # Q&A finishes speaking at t=330.0
+        now[0] = 330.0
+        await checkin.observe({'type': 'playback.completed', 'response_id': 'qa-resp'})
+        await checkin.observe({'type': 'chat.state', 'output': 'idle'})
+        # 0.9s later -> triggers brew-done announcement via coffee-idle-checkin
+        now[0] = 330.9
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert len(sent) == 1
+        assert sent[0]['type'] == 'workflow.start'
+        assert sent[0]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        prompt = rtc_omni.checkin_prompt_for(live)
+        assert prompt and '平衡坚果' in prompt and '冲煮完成' in prompt
+        # Once delivered, never repeats for the same cup
+        req = sent[0]['request_id']
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': req,
+            'result': {'run_id': 'wf-done-1', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-done-1',
+            'status': 'delivered', 'response_id': 'workflow-done-r1',
+        })
+        cancel_req = sent[-1]['request_id']
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': cancel_req,
+            'result': {'run_id': 'wf-done-1', 'status': 'cancelled'},
+        })
+        assert checkin.state == 'idle'
+        assert rtc_omni.checkin_prompt_for(live) is None
+        now[0] = 350.0
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert len(sent) == 2  # only the initial start + cancel, no repeat
+
+    asyncio.run(run())
+
+
+def test_confirm_brew_step_idempotently_accepts_recently_visual_completed_step():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    coach = Coach(Recipe())
+    coach.phase = Phase('first_pour')
+    conn = object()
+    src = {'epoch': 1, 'configuration_revision': 1, 'input_revision': 9}
+    live = SimpleNamespace(
+        id='cup-idemp', epoch=1, active=True, choosing_bean=False, omni_stage=True,
+        stage_live=True, omni_video=True,
+        selected_bean={'id': 'brazil_daterra_honey_yellow_catuai', 'name': '平衡坚果'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        _omni_latest_input={'key': rtc_omni.source_key(src), 'connection': conn, 'epoch': 1,
+                            'turn': 'omni:t9', 'text': '好，我已经倒好咖啡粉了。',
+                            'step_scope': (conn, 1, 'grounds', 0.0, 0)},
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log_voice_session=lambda *_a, **_kw: None,
+    )
+    result = asyncio.run(rtc_omni.confirm_from_tool(live, {
+        'type': 'response.tool.call', 'call_id': 'c1', 'name': 'confirm_brew_step',
+        'arguments': {'action': 'grounds_added'}, 'source_identity': src,
+    }, connection=conn))
+    assert result['accepted'] is True
+    assert result['reason'] == 'already_confirmed'
+    assert '第一段注水' in result['next_instruction']
+
+
+def test_idle_checkin_exits_immediately_on_unpublished_silence_without_stalling_vision():
+    from coffee_helper import omni_brew_workflow
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    now = [400.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    async def apply_visual(_state):
+        return None
+
+    coach = Coach(Recipe())
+    coach.phase = Phase.DRIPPER
+    live = SimpleNamespace(
+        id='cup-sil', epoch=1, active=True, choosing_bean=False, omni_stage=True,
+        omni_video=True, selected_bean={'id': 'ethiopia_bensa_washed_74158', 'name': '柑橘绿茶'},
+        coach=coach, _omni_user_sequence=1, omni_workflow_paused=False,
+        apply_omni_visual_state=apply_visual,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda *_a, **_kw: None,
+    )
+    brew = omni_brew_workflow.BrewWorkflow(live, send, clock=lambda: now[0], single_node=True)
+    checkin = rtc_omni.IdleCheckin(live, object(), send, brew=brew, clock=lambda: now[0])
+
+    async def run():
+        await brew.observe({'type': 'session.ready'})
+        await checkin.observe({'type': 'session.ready'})
+        await brew.tick(greeting_done=True, camera_t=1.0)
+        await brew.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'workflow_id': 'coffee-live-guide', 'run_id': 'wf-setup-1', 'state': 'running'},
+        })
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 405.2
+        await checkin.tick(ready=True, greeting_clear=True)
+        pause_ev = {
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'run_id': 'wf-setup-1', 'workflow_id': 'coffee-live-guide', 'status': 'paused'},
+        }
+        await brew.observe(pause_ev)
+        await checkin.observe(pause_ev)
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'run_id': 'wf-ci-sil', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        # Upstream emits guidance ready -> response.silence without published/response_id
+        await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-ci-sil', 'status': 'ready'})
+        await checkin.observe({'type': 'response.silence'})
+        assert checkin.state == 'cancelling'
+        assert sent[-1]['type'] == 'workflow.cancel'
+        assert sent[-1]['run_id'] == 'wf-ci-sil'
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': sent[-1]['request_id'],
+            'result': {'run_id': 'wf-ci-sil', 'status': 'cancelled'},
+        })
+        assert checkin.state == 'idle'
+        assert sent[-1]['type'] == 'workflow.resume'
+        assert sent[-1]['run_id'] == 'wf-setup-1'
+
+    asyncio.run(run())
+
+
+def test_modifier_de_bean_order_and_workflow_checkin_offer_confirm():
+    from coffee_helper.domain import Coach, Recipe
+
+    assert rtc_omni.bean_ids_in('嗯，我想喝水洗的埃塞俄比亚。') == ['ethiopia_bensa_washed_74158']
+    assert rtc_omni.bean_ids_in('我想喝日晒的埃塞俄比亚') == ['ethiopia_bensa_natural_74158']
+    assert rtc_omni.bean_ids_in('我想喝蜜处理的巴西') == ['brazil_daterra_honey_yellow_catuai']
+    # Conjunction keeps Ethiopia ambiguous!
+    assert len(rtc_omni.bean_ids_in('水洗和日晒的埃塞俄比亚有什么区别？')) == 2
+    assert len(rtc_omni.bean_ids_in('我想喝埃塞俄比亚')) == 2
+
+    chosen = []
+    marker = object()
+
+    async def choose_bean(bean_id, **_kwargs):
+        chosen.append(bean_id)
+        live.choosing_bean = False
+        live.selected_bean = {'id': bean_id, 'name': '柑橘绿茶'}
+        return True
+
+    live = SimpleNamespace(
+        id='cup-bean-de', epoch=1, active=True, choosing_bean=True, omni_stage=True,
+        selected_bean=None, bean_proposal=None, bean_selection_revision=0,
+        coach=Coach(Recipe()), choose_bean=choose_bean,
+        log_voice_session=lambda *_a, **_kw: None,
+        log=lambda *_a, **_kw: None,
+    )
+
+    async def run_direct():
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed',
+            'item_id': 'u-washed-de',
+            'source_identity': {'epoch': 2, 'configuration_revision': 2, 'input_revision': 15},
+            'record': {'current': {'text': '嗯，我想喝水洗的埃塞俄比亚。', 'rejected': False}},
+        }, connection=marker)
+        assert chosen == ['ethiopia_bensa_washed_74158']
+        assert live.choosing_bean is False
+
+    asyncio.run(run_direct())
+
+    # Proactive IdleCheckin workflow asking "就选柑橘绿茶吗？" arms _omni_bean_offer so "啊，对。" confirms!
+    chosen.clear()
+    live.choosing_bean = True
+    live.selected_bean = None
+    live._omni_user_sequence = 2
+    live._omni_latest_input_key = (2, 2, 15)
+    rtc_omni.note_bean_output(live, {
+        'type': 'response.utterance',
+        'response_id': 'workflow-checkin-bean-1',
+        'utterance_id': 'workflow-checkin-bean-1-0',
+        'text': '就选柑橘绿茶吗？',
+    }, connection=marker)
+    rtc_omni.note_bean_output(live, {
+        'type': 'playback.completed',
+        'response_id': 'workflow-checkin-bean-1',
+        'utterance_id': 'workflow-checkin-bean-1-0',
+    }, connection=marker)
+    assert getattr(live, '_omni_bean_offer', None) is not None
+    assert live._omni_bean_offer['bean_id'] == 'ethiopia_bensa_washed_74158'
+
+    async def run_yes():
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed',
+            'item_id': 'u-yes-after-checkin',
+            'source_identity': {'epoch': 3, 'configuration_revision': 2, 'input_revision': 16},
+            'record': {'current': {'text': '啊，对。', 'rejected': False}},
+        }, connection=marker)
+        assert chosen == ['ethiopia_bensa_washed_74158']
+        assert live.choosing_bean is False
+
+    asyncio.run(run_yes())
+
+
+def test_bare_ordinal_bean_choice_and_multi_unit_checkin_do_not_cut_off():
+    from coffee_helper.domain import Coach, Recipe
+
+    # 1. "嗯，第一款吧。" immediately commits washed Ethiopia without needing a second turn
+    chosen = []
+    marker = object()
+
+    async def choose_bean(bean_id, **_kwargs):
+        chosen.append(bean_id)
+        live.choosing_bean = False
+        live.selected_bean = {'id': bean_id, 'name': '水洗埃塞俄比亚'}
+        return True
+
+    live = SimpleNamespace(
+        id='cup-ordinal', epoch=1, active=True, choosing_bean=True, omni_stage=True,
+        selected_bean=None, bean_proposal=None, bean_selection_revision=0,
+        coach=Coach(Recipe()), choose_bean=choose_bean,
+        log_voice_session=lambda *_a, **_kw: None,
+        log=lambda *_a, **_kw: None,
+    )
+
+    async def run_ordinal():
+        await rtc_omni.committed(live, {
+            'type': 'input_audio_transcription.committed',
+            'item_id': 'u-ordinal-1',
+            'source_identity': {'epoch': 2, 'configuration_revision': 2, 'input_revision': 10},
+            'record': {'current': {'text': '嗯，第一款吧。', 'rejected': False}},
+        }, connection=marker)
+        assert chosen == ['ethiopia_bensa_washed_74158']
+        assert live.choosing_bean is False
+
+    asyncio.run(run_ordinal())
+    assert rtc_omni.premature_selection('好嘞，帮你选上水洗埃塞俄比亚。') is True
+
+    # 2. Multi-utterance IdleCheckin waits for the last utterance before cancelling
+    now = [500.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    live_ci = SimpleNamespace(
+        id='cup-multi-ci', epoch=1, active=True, choosing_bean=True, omni_stage=True,
+        omni_video=True, selected_bean=None, bean_proposal='ethiopia_bensa_washed_74158',
+        coach=Coach(Recipe()), _omni_user_sequence=1, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+        log=lambda *_a, **_kw: None,
+    )
+    checkin = rtc_omni.IdleCheckin(live_ci, marker, send, brew=None, clock=lambda: now[0])
+
+    async def run_multi_ci():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 505.5
+        await checkin.tick(ready=True, greeting_clear=True)
+        req_id = sent[-1]['request_id']
+        await checkin.observe({
+            'type': 'workflow.result', 'request_id': req_id,
+            'result': {'run_id': 'wf-multi', 'workflow_id': rtc_omni.IDLE_CHECKIN_WORKFLOW_ID, 'state': 'running'},
+        })
+        await checkin.observe({
+            'type': 'workflow.guidance', 'run_id': 'wf-multi',
+            'status': 'published', 'response_id': 'workflow-multi-r',
+        })
+        await checkin.observe({
+            'type': 'response.utterance', 'response_id': 'workflow-multi-r',
+            'utterance_id': 'workflow-multi-r-0', 'text': '就选水洗埃塞俄比亚吗？',
+        })
+        await checkin.observe({
+            'type': 'response.utterance', 'response_id': 'workflow-multi-r',
+            'utterance_id': 'workflow-multi-r-1', 'text': '想喝的话跟我说一声。',
+        })
+        await checkin.observe({
+            'type': 'playback.completed', 'response_id': 'workflow-multi-r',
+            'utterance_id': 'workflow-multi-r-0',
+        })
+        assert checkin.state == 'running', 'must not cut off second utterance when first finishes'
+        await checkin.observe({
+            'type': 'playback.completed', 'response_id': 'workflow-multi-r',
+            'utterance_id': 'workflow-multi-r-1',
+        })
+        assert checkin.state == 'cancelling'
+
+    asyncio.run(run_multi_ci())
+
+
+def test_fallback_returns_workflow_next_action_and_homophones_normalize():
+    from coffee_helper.domain import Coach, Phase, Recipe
+
+    # 1. ASR bean & ordinal homophones auto-correct cleanly
+    assert rtc_omni.bean_ids_in('水洗爱塞俄比亚') == ['ethiopia_bensa_washed_74158']
+    assert rtc_omni.bean_ids_in('日晒爱塞') == ['ethiopia_bensa_natural_74158']
+    assert rtc_omni.bean_ids_in('密处理巴西') == ['brazil_daterra_honey_yellow_catuai']
+    assert rtc_omni.bean_ids_in('秘处理巴西') == ['brazil_daterra_honey_yellow_catuai']
+    assert rtc_omni.bean_ids_in('第一碗吧') == ['ethiopia_bensa_washed_74158']
+
+    # 2. stage_reply_fallback never outputs legacy "我听到了" and directly returns workflow next step
+    coach = Coach(Recipe())
+    live = SimpleNamespace(
+        id='cup-fb', epoch=1, active=True, choosing_bean=True, omni_stage=True,
+        omni_video=True, selected_bean=None, bean_proposal=None,
+        coach=coach, omni_workflow_paused=False,
+        rtc_observation=SimpleNamespace(read=lambda _l: {}),
+    )
+    choose_fb = rtc_omni.stage_reply_fallback(live, '随便聊聊')
+    assert '我听到了' not in choose_fb and '水洗埃塞俄比亚' in choose_fb
+
+    live.choosing_bean = False
+    live.selected_bean = {'id': 'ethiopia_bensa_washed_74158', 'name': '水洗埃塞俄比亚'}
+    for phase, expected in [
+        (Phase.ACQUIRE, '放好分享壶，然后架上滤杯'),
+        (Phase.PAPER, '滤纸'),
+        (Phase.RINSE, '润湿'),
+        (Phase.DISCARD, '润纸水'),
+        (Phase.GROUNDS, '15克咖啡粉'),
+    ]:
+        coach.phase = phase
+        fb = rtc_omni.stage_reply_fallback(live, '没听清的句子')
+        assert '我听到了' not in fb and '没能播出来' not in fb
+        assert expected in fb
+
+    # 3. Rinse reminder mentioning future discard ("冲完记得把润纸水倒掉") is not blocked
+    coach.phase = Phase.RINSE
+    assert rtc_omni._native_step_mismatch(live, '现在先把滤纸冲湿贴好，冲完记得把润纸水倒掉。') is False
+
+    # 4. response.silence does not reset 5s idle check-in timer, and schedule_workflow_reminder fires promptly
+    now = [600.0]
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    checkin = rtc_omni.IdleCheckin(live, object(), send, brew=None, clock=lambda: now[0])
+
+    async def run_timer():
+        await checkin.observe({'type': 'session.ready'})
+        await checkin.tick(ready=True, greeting_clear=True)
+        now[0] = 603.0
+        await checkin.observe({'type': 'response.silence'})
+        assert checkin.last_activity_at == 600.0, 'response.silence must not reset activity timer'
+        now[0] = 605.1
+        await checkin.tick(ready=True, greeting_clear=True)
+        assert sent and sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+
+    asyncio.run(run_timer())

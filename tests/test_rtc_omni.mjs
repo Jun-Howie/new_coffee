@@ -1259,3 +1259,50 @@ test('provisional and committed ASR captions suppress custom_words hallucination
   });
   assert.deepEqual(captions, ['我想喝柑橘绿茶，水洗埃塞俄比亚']);
 });
+
+test('worklet fast-forwards long trailing TTS silence and seamlessly starts next utterance', async () => {
+  const {send, render, events} = await processor();
+  send({type: 'start'});
+  // 0.2s voiced (3200 samples @ 16kHz) + 3.0s trailing silence (48000 samples) = 51200 samples
+  const u1 = new Float32Array(51200);
+  u1.fill(0.25, 0, 3200);
+  send({type: 'audio', id: 'u1', response_id: 'r', epoch: 1, rate: 16000, offset: 0, samples: u1.buffer});
+  send({type: 'done', id: 'u1'});
+  const u2 = new Float32Array(3200).fill(0.4);
+  send({type: 'audio', id: 'u2', response_id: 'r', epoch: 1, rate: 16000, offset: 0, samples: u2.buffer});
+  send({type: 'done', id: 'u2'});
+
+  // Render at most 30 frames (0.60s total): 0.20s voiced + ~0.28s tail -> skips 2.7s silence & starts u2!
+  let sawU2 = false;
+  let u1FinalAck = 0;
+  for (let frame = 0; frame < 30; frame++) {
+    const out = render();
+    if (out.some(v => Math.abs(v - 0.4) < 0.01)) sawU2 = true;
+  }
+  for (const ev of events) {
+    if (ev.type !== 'capture') continue;
+    for (const ack of ev.acks) {
+      if (ack.id === 'u1') u1FinalAck = Math.max(u1FinalAck, ack.played_samples);
+    }
+  }
+  assert.equal(u1FinalAck, 51200, 'u1 must acknowledge full sample count through EOS');
+  assert.equal(sawU2, true, 'u2 must begin playing within 0.6s instead of waiting 3.2s');
+});
+
+test('worklet compresses long mid-sentence silence without clipping resumed speech', async () => {
+  const {send, render} = await processor();
+  send({type: 'start'});
+  // 0.1s voiced (1600) + 1.5s silence (24000) + 0.1s voiced (1600) @ 16kHz
+  const buf = new Float32Array(1600 + 24000 + 1600);
+  buf.fill(0.2, 0, 1600);
+  buf.fill(0.5, 1600 + 24000);
+  send({type: 'audio', id: 'mid', response_id: 'r', epoch: 1, rate: 16000, offset: 0, samples: buf.buffer});
+  send({type: 'done', id: 'mid'});
+
+  let sawSecondWord = false;
+  for (let frame = 0; frame < 30; frame++) { // 0.60s total (< 1.6s raw!)
+    const out = render();
+    if (out.some(v => Math.abs(v - 0.5) < 0.01)) sawSecondWord = true;
+  }
+  assert.equal(sawSecondWord, true, 'resumed word after 1.5s gap should play within 0.6s');
+});

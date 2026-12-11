@@ -64,8 +64,9 @@ def test_default_recipe_is_the_fixed_three_segment_240g_flow():
         'start_pour_2', 'pour_2', 'start_pour_3', 'pour_3', 'finish',
     ]
     assert 'timeout_seconds' not in flow
-    assert '90℃热水' in nodes['setup']['task_messages'][0]['content']
-    assert '2分30秒' in nodes['setup']['task_messages'][0]['content']
+    assert nodes['setup']['task_messages'][0]['content'] == '放好分享壶，然后架上滤杯，我们马上开始冲煮。'
+    assert '90℃' not in nodes['setup']['task_messages'][0]['content']
+    assert '2分30秒' not in nodes['setup']['task_messages'][0]['content']
     assert '15克咖啡粉（细研磨）' in nodes['grounds']['task_messages'][0]['content']
     assert '大水流快速注水' in nodes['start_pour_1']['task_messages'][0]['content']
     assert '快速接触' in nodes['start_pour_1']['task_messages'][0]['content']
@@ -94,8 +95,7 @@ def test_authoritative_recipe_renders_measurements_and_keeps_legacy_api():
     flow = workflow_definition(recipe=recipe)
     nodes = flow['flow']['nodes']
     assert 'timeout_seconds' not in flow
-    assert '92℃' in nodes['setup']['task_messages'][0]['content']
-    assert '3分钟' in nodes['setup']['task_messages'][0]['content']
+    assert nodes['setup']['task_messages'][0]['content'] == '放好分享壶，然后架上滤杯，我们马上开始冲煮。'
     assert '18克咖啡粉（中细研磨）' in nodes['grounds']['task_messages'][0]['content']
     assert '中大水流快速注水' in nodes['start_pour_1']['task_messages'][0]['content']
     assert '累计到60克' in nodes['pour_1']['task_messages'][0]['content']
@@ -637,6 +637,8 @@ def test_single_node_workflow_definitions_isolate_each_step_observations():
     assert WORKFLOW_ID + '-bloom' not in defs
     assert set(defs[WORKFLOW_ID]['flow']['nodes']) == {'setup'}
     assert set(defs[WORKFLOW_ID]['observations']) == {'dripper_seated'}
+    assert defs[WORKFLOW_ID]['observations']['dripper_seated']['min_confidence'] == 0.62
+    assert 'overhead' in defs[WORKFLOW_ID]['observations']['dripper_seated']['yes']
     assert set(defs[WORKFLOW_ID + '-paper']['observations']) == {'paper_seated'}
     assert set(defs[WORKFLOW_ID + '-rinse']['observations']) == {'rinsing', 'paper_wet', 'grounds_present'}
     assert set(defs[WORKFLOW_ID + '-discard']['observations']) == {
@@ -645,7 +647,7 @@ def test_single_node_workflow_definitions_isolate_each_step_observations():
     assert defs[WORKFLOW_ID + '-rinse']['bindings']['rinse']['complete'] == {
         'any': [{'seen': 'paper_wet'}, {'not': {'seen': 'rinsing'}}, {'seen': 'grounds_present'}],
     }
-    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.86
+    assert defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['min_confidence'] == 0.93
     assert defs[WORKFLOW_ID + '-paper']['confirm_ms'] == 2000
     assert 'bare spiral ribs' in defs[WORKFLOW_ID + '-paper']['observations']['paper_seated']['no']
     assert defs[WORKFLOW_ID + '-discard']['observations']['rinse_discarded']['min_confidence'] == 0.56

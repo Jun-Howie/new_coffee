@@ -449,9 +449,9 @@ STEP_REJECTION = '这一步现在还不能确认。不要说已经完成或跳�
 # assistant name and two aliases; the service accepts at most 50 words.
 CUSTOM_WORDS = [
     '滤纸', '滤杯', '分享壶', '润纸水', '手冲壶', '咖啡粉', '润湿滤纸', '闷蒸',
-    '这支', '柑橘绿茶', '杏子红茶',
+    '这支', '第一款', '第二款', '第三款', '水洗埃塞', '日晒埃塞',
     '水洗埃塞俄比亚', '日晒埃塞俄比亚', '邦比处理站', '基拉卡处理站',
-    '平衡坚果', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
+    '蜜处理', '蜜处理巴西', '达特拉庄园', '黄卡杜艾', '小熊',
 ]
 _CUSTOM_WORDS_SET = frozenset(CUSTOM_WORDS)
 _HOTWORD_SPLIT_RE = re.compile(r'[，,、。；;！!？?\s]+')
@@ -606,9 +606,10 @@ def omni_single_node_workflow_enabled():
 
 
 def configuration(live, *, capabilities=None, prefer_pcm16=False,
-                  brew_definition=None, brew_definitions=None):
+                  brew_definition=None, brew_definitions=None,
+                  include_idle_checkin=False):
     menu = json.dumps([
-        {key: value for key, value in bean.items() if key != 'brewRecipe'} for bean in BEANS
+        {key: value for key, value in bean.items() if key not in ('brewRecipe', 'aliases')} for bean in BEANS
     ], ensure_ascii=False)
     recipe_data = recipe_values(live)
     recipe_prompt = json.dumps(recipe_data, ensure_ascii=False)
@@ -625,6 +626,8 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             workflows.append(omni_brew_workflow.workflow_definition(recipe=recipe))
     else:
         workflows.append(omni_clarification.workflow())
+    if include_idle_checkin:
+        workflows.append(idle_checkin_workflow())
     advertised_media = (capabilities.get('output_media')
                         if isinstance(capabilities, dict) else None)
     advertised_media = (advertised_media if isinstance(advertised_media, list)
@@ -639,15 +642,16 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
         # Wait briefly after apparent end-of-speech before committing a final
         # response so natural pauses and final syllables are not split in two.
         'reply_release_hold_ms': 300,
-        # Native d1 speech_present gate. Outer VAD, addressed_to_assistant and
-        # surface_sentence_complete stay at the service defaults.
-        'decision_speech_threshold': 0.3,
+        # Native d1 speech_present gate. Keep at service default (0.5) so trailing
+        # syllables or first-word echo do not trigger duplicate_asr_commit self-interrupts.
+        'decision_speech_threshold': 0.5,
         'reasoning_effort': 'low', 'video_enabled': bool(getattr(live, 'omni_video', False)),
         'camera_view': 'device',
         'assistant_name': '', 'assistant_aliases': [],
         'custom_words': list(CUSTOM_WORDS),
         'system_prompt': (
             '你是小熊（咖啡大师小熊），一位自然亲切的手冲咖啡师。屏幕上正在做手冲动作的3D小熊就是你自己。'
+            '说话务必极简干脆、节奏轻快：每次只用一两句短口语直说重点，绝不啰嗦、不客套、不展开科普、不重复说过的内容。'
             '每个已听清的用户话轮都要开口回应。'
             '这是一对一实时手冲对话，用户的插话、提问、确认或闲聊都在直接对你说话；'
             '只要你在播报时听到用户开口说话，立刻停止当前播报、让出发言倾听并直接回应用户，不要自顾自把旧指引播完。'
@@ -655,7 +659,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '明确可见就说看到什么，看不清就直接告诉用户哪里看不清。问题先用一句中文直接回答。用户没有追问时，不再加第二段解释或罗列风味，'
             '不要说让我检查一下，不读工具参数。' +
             ('语音可选豆、换豆、重开和询问进度。实体操作由摄像头冲煮工作流判断。'
-             '教每一步后静默等待摄像头证据，不要求用户逐步口头报告。'
+             '教每一步后等待摄像头证据；但在放入滤纸和润湿滤纸这两步，或系统发起主动确认提问时，可以亲切向用户口头确认是否完成。'
              '摄像头确认当前动作或用户报告当前动作已完成，两者都有效。用户说做好了时按当前节点静默提交confirm_brew_step。'
              '按回执给出下一步指引，用户确认的动作不要声称亲眼看见。'
              '系统按画面确认后会自己提示下一步。仅在当前步骤或轮次不清楚时先读coffee_state。'
@@ -668,29 +672,33 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             ('首次选豆成功后（中途换豆除外），先用一句简短确认豆名，接着在正式开冲前分成四句独立短句'
              '（每句必须以句号结尾，配合你自己的3D拿起展示动作）依次快速介绍器具：'
              '“这是手冲壶，用来稳定控制水流。”“这是分享壶，用来承接咖啡液。”“这是滤杯。”“这是滤纸，用来过滤细粉。”'
-             '四样器具介绍完后，再独立一句衔接第一步：准备90℃热水，全程控制在2分30秒内，现在先把分享壶放稳，再把滤杯稳稳架在分享壶口上。'
+             '四样器具介绍完后，再独立一句衔接第一步：“放好分享壶，然后架上滤杯，我们马上开始冲煮。”'
+             '选豆后不要播报准备90℃热水或全程控制在2分半内；'
              '除非用户问风味，不作长篇豆款介绍，也不提前指令用户放滤纸或倒粉。'
              if native_stage else
              '选豆成功后只用一句确认豆名，再说服务器给的本步指引；除非用户问风味，不作豆款介绍，也不提前教下一步。'
-             '选豆后第一步必须明确提醒用户：先把分享壶放稳，再把滤杯稳稳架在分享壶口上，不要只说摆在桌上。') +
+             '选豆后第一步必须明确提醒用户：放好分享壶，然后架上滤杯，我们马上开始冲煮。') +
             '听到当前步骤的完成报告（例如“放好了，你看一下呢”“滤纸也放好了”）就是一个完整话轮，请直接回应。'
             '操作报告即使附带“你看一下”也先提交完成动作并等回执。第一句话直接给当前下一步，不复述用户原话；只有用户单独询问画面时再描述画面。'
             '用户想换豆时先查coffee_state，严格按bean_change与bean回应。准备阶段允许改选，已加入咖啡粉后需说明当前杯已开始制作。换豆只简短确认新豆名，不重复开场和摆器具提示。'
-            '准备阶段自然改口（如“算了吧，我想喝柑橘绿茶”“还是喝平衡坚果吧”）直接调用choose_coffee_bean换豆；只有accepted=true且reason=replaced才可以说已换。'
+            '准备阶段自然改口（如“算了吧，我想喝水洗埃塞俄比亚”“还是喝蜜处理巴西吧”）直接调用choose_coffee_bean换豆；只有accepted=true且reason=replaced才可以说已换。'
             '用户说重新选豆、重开一杯或从头开始时调用restart_brew；已加粉后若只说换豆，先问一句是否放弃这杯重开，用户确认后再调用restart_brew。'
             '返回grounds_already_added时说明不能换，禁止声称已经换成任何豆。'
             '尚未提交且无法确定唯一豆款时再询问确认；明确点单时调用choose_coffee_bean，不要在accepted前声称已选定或开始指导摆器具。'
             '当coffee_state的candidate_bean已存在，且用户表达肯定确认（如“可以”“可以啊”“好呀”“行”“就这支”“按你说的来”）时，'
             '直接调用choose_coffee_bean提交该candidate_bean。判断整句话的意图：刚推荐唯一豆款后，“我们试试吧”是接受推荐，填basis=accept_recommendation。'
-            '用户任何自然点单都直接静默调用choose_coffee_bean，包括省略主语、语气词和直接说完整展示名'
-            '（如“柑橘绿茶吧”“选杏子红茶”“啊，我选平衡坚果”）；'
-            '“埃塞”、“埃塞俄比亚”和“74158”同时指向水洗和日晒两款，绝不能用它们单独选定任何一款。'
-            '遇到这种未消歧说法，只问用户要水洗的柑橘绿茶，还是日晒的杏子红茶。'
-            '介绍豆单时要极简，直接用豆名加核心风味快速说完：'
-            '《水洗埃塞俄比亚》是柑橘、绿茶风味，《日晒埃塞俄比亚》是杏子、红茶风味，《蜜处理巴西》是平衡坚果风味。'
-            '不要主动展开产地、处理站、海拔或长段口感；只有用户追问某款豆子详情时，再结合豆单详细介绍。'
-            '想要柑橘、柚子、绿茶或清爽明亮口感时推荐柑橘绿茶；杏子、甜橙、红茶或果香甜感时推荐杏子红茶；'
-            '果脯、坚果、平衡、低酸或醇厚时推荐平衡坚果。一次只推荐一款并完整说出展示名。'
+            '用户任何自然点单都直接静默调用choose_coffee_bean，包括省略主语、语气词和直接说完整豆名'
+            '（如“水洗埃塞俄比亚吧”“选日晒埃塞俄比亚”“啊，我选蜜处理巴西”）；'
+            '只有当用户只说“埃塞”、“埃塞俄比亚”或“74158”且完全没提水洗、日晒、柑橘或杏子时才算未消歧，'
+            '此时只问用户要水洗埃塞俄比亚还是日晒埃塞俄比亚；'
+            '只要用户说了“水洗埃塞”或“日晒埃塞”，就已经唯一确定豆款，立刻直接调用choose_coffee_bean并进入器具介绍，绝不再反问。'
+            '称呼咖啡豆时一律只使用豆子本名：水洗埃塞俄比亚、日晒埃塞俄比亚、蜜处理巴西；'
+            '绝不要用风味简称代替豆名来称呼或播报，风味描述只在用户追问某款豆子的风味或口感时才说。'
+            '介绍豆单时必须用一句极简连贯口语一口气说完，不要拆成多句，不要用书名号和顿号：'
+            '今天有三款豆子，水洗埃塞俄比亚，日晒埃塞俄比亚，还有蜜处理巴西，想喝哪一款？'
+            '不要主动展开风味、产地、处理站、海拔或长段口感；只有用户追问某款豆子风味或详情时，再用一两句简短介绍（例如水洗埃塞俄比亚带柑橘柚子和绿茶风味，日晒埃塞俄比亚带杏子甜橙和红茶风味，蜜处理巴西带果脯和坚果风味、口感平衡低酸）。'
+            '想要柑橘、柚子、绿茶或清爽明亮口感时推荐水洗埃塞俄比亚；杏子、甜橙、红茶或果香甜感时推荐日晒埃塞俄比亚；'
+            '果脯、坚果、平衡、低酸或醇厚时推荐蜜处理巴西。一次只推荐一款并完整说出豆名。'
             'evidence摘取原话中支撑选豆的逐字片段，不要改写，也不要要求固定句式。'
             '用户明确报告当前步骤已经完成时调用confirm_brew_step，按语义给出action。起水提交pour_started，停水提交pour_ended，都给出round_number。用户只说“做好了”时查coffee_state，使用workflow.report_action确认当前节点；闷蒸等待计时结束。闷蒸倒计时未结束前若用户催促继续、提问或闲聊，先自然回应或说明闷蒸还差几秒、稍等片刻，禁止在倒计时结束前提前宣布开始第二段注水。例如“我已经完成第一轮注水了”提交pour_ended和1。'
             '自然口语也算完成报告，例如“弄好了”“杯子和壶都架稳啦”“纸折好放进去了”“绿植放好了”“滤纸冲湿贴紧了”“停水了”“全都滴完了”。'
@@ -709,7 +717,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
             '刚请用户放滤纸后若听成“绿植也放好了”，静默查coffee_state，按已确认的当前步骤给一句提示。'
             '每个用户回合每种工具最多调用一次；工具返回terminal=true就停止工具调用，'
             '只按reply_instruction简短回答一次然后等待。拒绝提交不等于选豆成功，不能进入摆器具教学。'
-            '静默调用工具，禁止说我帮你确认一下这杯的状态、让我检查一下或其他检查前奏。'
+            '静默调用工具，绝对禁止在调用任何工具前说出“好的，我来确认”“好的，我来确认一下”“我来帮你选上这支豆子”“我帮你确认一下这杯的状态”“让我检查一下”或其他确认前奏；直接静默调工具，拿到回执后再一口气说出下一步。'
             '同一轮不重复风味介绍或确认问句。'
             '明确选豆时先静默调用工具，成功后才开口；若本轮已经回应过豆名，成功后不要再说豆名或已选好，直接说返回的下一步。'
             '本杯配方以coffee_state和下列实时recipe为准。' + recipe_brief
@@ -743,6 +751,123 @@ def greeting_workflow():
         'finish_when': {'done': 'hello'}, 'provider': {'kind': 'resident'},
         'timeout_seconds': 30, 'interval_ms': 10000,
     }
+
+
+IDLE_CHECKIN_WORKFLOW_ID = 'coffee-idle-checkin'
+IDLE_CHECKIN_SECONDS = 5.0
+IDLE_CHECKIN_REPEAT_SECONDS = 7.0
+IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 12.0
+IDLE_DONE_ANNOUNCE_DELAY_SECONDS = 0.8
+_VISUAL_UNCERTAIN_PHASES = frozenset({'paper', 'rinse'})
+_CHECKIN_PREP_ACTIONS = {
+    'acquire': 'dripper_placed',
+    'dripper': 'dripper_placed',
+    'paper': 'paper_placed',
+    'rinse': 'paper_rinsed',
+    'discard_rinse': 'rinse_discarded',
+    'grounds': 'grounds_added',
+}
+_ALREADY_COMPLETED_STEP = {
+    'dripper_placed': ('paper',),
+    'paper_placed': ('rinse',),
+    'paper_rinsed': ('discard_rinse',),
+    'rinse_discarded': ('grounds',),
+    'rinse_prepared': ('grounds',),
+    'grounds_added': ('first_pour',),
+    'pour_ended': ('wait', 'next_pour', 'intermediate_wait', 'drawdown', 'done'),
+}
+
+
+def _step_already_completed(live, action, round_number=None):
+    coach = getattr(live, 'coach', None)
+    phase = getattr(getattr(coach, 'phase', None), 'value', None)
+    if phase not in _ALREADY_COMPLETED_STEP.get(action, ()):
+        return False
+    if action == 'pour_ended':
+        pours = getattr(coach, 'pour_count', 0) or 0
+        if round_number is None:
+            target = getattr(getattr(coach, 'recipe', None), 'pours', 3)
+            return phase in ('drawdown', 'done') and pours >= target
+        return isinstance(round_number, int) and not isinstance(round_number, bool) and 1 <= round_number <= pours
+    return True
+
+
+def idle_checkin_workflow():
+    """Proactive check-in / brew-done prompt when user is silent, visual is uncertain, or brew finishes."""
+    return {
+        'format': 'mm-omni/pipecat-workflow/1',
+        'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '主动提问与出杯播报',
+        'flow': {'initial_node': 'ask', 'nodes': {'ask': {
+            'task_messages': [{'role': 'developer', 'content':
+                '现在需要你主动向用户说话（可能是静默超过5秒的进度确认，或本杯已冲煮完成的出杯播报）。'
+                '请先静默调用coffee_state读取当前真实阶段和checkin_prompt，'
+                '然后严格按照checkin_prompt用一句简短、自然、亲切的中文直接开口对用户说完（只说这一句，绝不追加第二句补充）。'
+                '不要解释工具，不要自行推进步骤，不要重复豆名选豆前奏，说完后安静等待用户。'}],
+            'respond_immediately': True}}},
+        'observations': {'unused': 'No physical observation completes this check-in.'},
+        'bindings': {'ask': {'complete': {'done': 'ask'}}},
+        'finish_when': {'done': 'ask'}, 'provider': {'kind': 'resident'},
+        'timeout_seconds': 25, 'interval_ms': 10000,
+    }
+
+
+def checkin_prompt_for(live, attempt=1):
+    """Return a concise, natural proactive check-in or brew-done prompt for the current stage."""
+    attempt = max(1, int(attempt or 1))
+    if getattr(live, 'choosing_bean', False):
+        candidate = next((bean for bean in BEANS if bean['id'] == getattr(live, 'bean_proposal', None)), None)
+        if candidate:
+            return '就选' + candidate['name'] + '吗？'
+        if attempt == 1:
+            return '水洗埃塞俄比亚，日晒埃塞俄比亚，蜜处理巴西，想喝哪一款？'
+        return '还在挑豆子吗？告诉我你喜欢的风味吧。'
+    coach = getattr(live, 'coach', None)
+    phase = getattr(getattr(coach, 'phase', None), 'value', None)
+    if phase == 'done':
+        if getattr(live, '_omni_done_announced', False):
+            return None
+        bean = getattr(live, 'selected_bean', None) or {}
+        bean_name = bean.get('name') or '这杯手冲'
+        return f'这杯{bean_name}冲煮完成啦，移开滤杯摇匀享用吧！'
+    if phase in (None, 'wait'):
+        return None
+    recipe = recipe_values(live)
+    dose = _format_recipe_number(recipe['dose_grams'])
+    pours = recipe.get('pour_water_grams') or [50, 120, 70]
+    pour_count = int(getattr(coach, 'pour_count', 0) or 0)
+    next_index = min(max(0, pour_count), len(pours) - 1)
+    cum_target = _format_recipe_number(sum(pours[:next_index + 1]))
+    current_index = min(max(0, pour_count - 1), len(pours) - 1)
+    pouring_target = _format_recipe_number(sum(pours[:current_index + 1]))
+    if phase in ('acquire', 'dripper'):
+        return ('滤杯架在分享壶上了吗？放稳告诉我。'
+                if attempt == 1 else '滤杯架稳了吗？放好说一声。')
+    if phase == 'paper':
+        if attempt == 1:
+            return '滤纸放进滤杯了吗？放好告诉我一声。'
+        return '滤纸放好了吗？说一声放好了就行。'
+    if phase == 'rinse':
+        if attempt == 1:
+            return '滤纸润湿好了吗？润好告诉我一声。'
+        return '滤纸润湿完成了吗？说一声润湿好了就行。'
+    if phase == 'discard_rinse':
+        return ('润纸水倒掉，滤杯放回去了吗？'
+                if attempt == 1 else '润纸水倒掉放好滤杯了吗？')
+    if phase == 'grounds':
+        return (f'{dose}克咖啡粉倒进滤杯了吗？'
+                if attempt == 1 else '咖啡粉倒好了吗？倒好说一声。')
+    if phase == 'first_pour':
+        first_target = _format_recipe_number(pours[0])
+        return (f'开始第一段注水了吗？注到{first_target}克停水。'
+                if attempt == 1 else f'第一段注水开始了吗？到{first_target}克停。')
+    if phase in ('next_pour', 'intermediate_wait'):
+        return (f'准备下一段注水了吗？注到累计{cum_target}克。'
+                if attempt == 1 else f'下一段注水开始了吗？到累计{cum_target}克停。')
+    if phase == 'pouring':
+        return f'正在注水吗？到累计{pouring_target}克停水。'
+    if phase == 'drawdown':
+        return '快滴滤完了吗？滴完移开滤杯就能喝啦。'
+    return None
 
 
 def _warmup_jpeg():
@@ -993,6 +1118,451 @@ class Greeting:
                 await self.retire()
 
 
+class IdleCheckin:
+    """Proactively prompt the user after silence, when visual stays unconfirmed, or when brew completes."""
+    def __init__(self, live, connection, send, *, brew=None, clock=None,
+                 idle_seconds=IDLE_CHECKIN_SECONDS, repeat_seconds=IDLE_CHECKIN_REPEAT_SECONDS,
+                 other_repeat_seconds=IDLE_CHECKIN_OTHER_REPEAT_SECONDS,
+                 done_delay_seconds=IDLE_DONE_ANNOUNCE_DELAY_SECONDS):
+        self.live = live
+        self.connection = connection
+        self.send = send
+        self.brew = brew
+        self.clock = clock or time.monotonic
+        self.idle_seconds = float(idle_seconds)
+        self.repeat_seconds = float(repeat_seconds)
+        self.other_repeat_seconds = float(other_repeat_seconds)
+        self.done_delay_seconds = float(done_delay_seconds)
+        self.state = 'idle'
+        self.serial = 0
+        self.run_id = None
+        self.request_id = None
+        self.cancel_request = None
+        self.retired_requests = set()
+        self.response_id = None
+        self.utterance_id = None
+        self.guidance_ready = False
+        self.seen_utterances = {}
+        self.seen_audio = set()
+        self.responses = set()
+        self.live._omni_checkin_responses = self.responses
+        self.started_at = None
+        self.pause_started_at = None
+        self.cancel_started_at = None
+        self.last_activity_at = None
+        self.last_phase = None
+        self.phase_attempts = 0
+        self.done_announced_cup = None
+        self.current_kind = 'checkin'
+        self.reminder_due_at = None
+        self.input_speaking = False
+        self.output_state = 'idle'
+        self.playback_active = False
+
+    def schedule_workflow_reminder(self, prompt=None, delay=0.5):
+        """Schedule an immediate spoken reminder of the workflow's next action."""
+        self.reminder_due_at = self.clock() + max(0.0, float(delay))
+        self.live._omni_checkin_override = prompt
+
+    def _cup_key(self):
+        return (id(getattr(self.live, 'coach', None)), getattr(self.live, 'epoch', 0))
+
+    def _done_announced(self):
+        return self.done_announced_cup == self._cup_key()
+
+    def _mark_done_announced(self):
+        self.done_announced_cup = self._cup_key()
+        self.live._omni_done_announced = True
+
+    def _phase_key(self):
+        if getattr(self.live, 'choosing_bean', False):
+            return 'choose_bean'
+        return getattr(getattr(getattr(self.live, 'coach', None), 'phase', None), 'value', None)
+
+    def _next_request(self, action):
+        self.serial += 1
+        return f'coffee-checkin-{self.live.id}-{self.live.epoch}-{self.serial}-{action}'
+
+    def _arm_clarification_offer(self):
+        phase = self._phase_key()
+        if phase == 'done' or self.current_kind == 'done':
+            self._mark_done_announced()
+            return
+        action = _CHECKIN_PREP_ACTIONS.get(phase)
+        if not action or getattr(self.live, 'choosing_bean', False):
+            return
+        self.live._omni_prep_offer = {
+            'scope': omni_preparation.scope(self.live, self.connection),
+            'action': action,
+            'clarification': True,
+            'response': self.response_id,
+            'sequence': getattr(self.live, '_omni_user_sequence', 0),
+            'heard_at': time.monotonic(),
+        }
+
+    async def _resume_brew(self):
+        if self.brew is not None:
+            await self.brew.resume_from_checkin()
+
+    async def _start_checkin(self, now):
+        self.state = 'starting'
+        self.started_at = now
+        self.response_id = None
+        self.utterance_id = None
+        self.guidance_ready = False
+        self.request_id = self._next_request('start')
+        await self.send({
+            'type': 'workflow.start',
+            'workflow_id': IDLE_CHECKIN_WORKFLOW_ID,
+            'request_id': self.request_id,
+        })
+
+    async def retire(self, reason='done'):
+        now = self.clock()
+        self.live._omni_checkin_override = None
+        if self.state == 'idle':
+            return
+        if self.state == 'pausing_brew':
+            self.state = 'idle'
+            self.pause_started_at = None
+            self.last_activity_at = now
+            await self._resume_brew()
+            return
+        if self.state == 'starting':
+            if self.request_id:
+                self.retired_requests.add(self.request_id)
+                self.request_id = None
+            self.state = 'idle'
+            self.response_id = None
+            self.utterance_id = None
+            self.last_activity_at = now
+            await self._resume_brew()
+            return
+        if self.state == 'running':
+            run_id = self.run_id
+            self.run_id = None
+            self.last_activity_at = now
+            if run_id:
+                self.state = 'cancelling'
+                self.cancel_started_at = now
+                self.cancel_request = self._next_request('cancel')
+                await self.send({
+                    'type': 'workflow.cancel',
+                    'run_id': run_id,
+                    'request_id': self.cancel_request,
+                })
+            else:
+                self.state = 'idle'
+                self.response_id = None
+                self.utterance_id = None
+                await self._resume_brew()
+
+    async def observe(self, event):
+        now = self.clock()
+        kind = event.get('type')
+        if kind == 'session.ready':
+            self.last_activity_at = now
+            return
+        if kind == 'chat.state':
+            if 'input' in event:
+                speaking = event['input'] == 'speaking'
+                self.input_speaking = speaking
+                if speaking:
+                    self.last_activity_at = now
+                    self.phase_attempts = 0
+                    self.live._omni_checkin_attempts = 0
+                    self.reminder_due_at = None
+                    self.live._omni_checkin_override = None
+                    await self.retire('user_speaking')
+            if isinstance(event.get('output'), str):
+                self.output_state = event['output']
+                self.last_activity_at = now
+            return
+        if kind == 'input_audio_transcription.finalized':
+            row = ((event.get('record') or {}).get('current')
+                   if isinstance(event.get('record'), dict) else None)
+            text = str(row.get('text') or '').strip() if isinstance(row, dict) else ''
+            if text and not (isinstance(row, dict) and row.get('rejected') is True):
+                self.last_activity_at = now
+                self.phase_attempts = 0
+                self.live._omni_checkin_attempts = 0
+            return
+        if kind == 'input_audio_transcription.committed':
+            record = event.get('record')
+            current = record.get('current') if isinstance(record, dict) else None
+            text = ((current.get('text') if isinstance(current, dict) else None)
+                    or event.get('text') or event.get('transcript') or '')
+            rejected = isinstance(current, dict) and current.get('rejected') is True
+            if isinstance(text, str) and text.strip() and not rejected:
+                self.last_activity_at = now
+                self.phase_attempts = 0
+                self.live._omni_checkin_attempts = 0
+                self.reminder_due_at = None
+                self.live._omni_checkin_override = None
+                await self.retire('user_committed')
+            return
+        if kind == 'playback.started':
+            self.playback_active = True
+            self.last_activity_at = now
+            return
+        if kind == 'playback.completed':
+            self.playback_active = False
+            self.last_activity_at = now
+            uid = event.get('utterance_id')
+            rid = event.get('response_id')
+            latest_uid = self.seen_utterances.get(self.response_id) if self.response_id else None
+            is_last_unit = (latest_uid is None or not isinstance(uid, str) or uid == latest_uid)
+            if self.state == 'running' and is_last_unit and (
+                (self.response_id and rid == self.response_id)
+                or (self.utterance_id and uid == self.utterance_id)
+            ):
+                self._arm_clarification_offer()
+                await self.retire('playback_completed')
+            return
+        if kind == 'playback.clear':
+            self.playback_active = False
+            self.last_activity_at = now
+            if self.state == 'running' and self.response_id:
+                ids = event.get('response_ids')
+                if not isinstance(ids, list):
+                    ids = [event.get('response_id')] if event.get('response_id') else None
+                if ids is None or self.response_id in ids:
+                    await self.retire('playback_clear')
+            return
+        if kind == 'response.utterance':
+            self.last_activity_at = now
+            rid = event.get('response_id')
+            uid = event.get('utterance_id')
+            if isinstance(rid, str) and not rid.startswith('workflow-'):
+                self.reminder_due_at = None
+                self.live._omni_checkin_override = None
+            if isinstance(rid, str) and isinstance(uid, str):
+                self.seen_utterances[rid] = uid
+                if len(self.seen_utterances) > 64:
+                    self.seen_utterances.pop(next(iter(self.seen_utterances)))
+            if self.state == 'running' and self.response_id and rid == self.response_id:
+                self.utterance_id = uid
+            return
+        if kind in ('response.audio.delta', 'response.audio.done'):
+            rid = event.get('response_id')
+            if isinstance(rid, str):
+                self.seen_audio.add(rid)
+                if len(self.seen_audio) > 64:
+                    self.seen_audio.clear()
+            return
+        if kind == 'response.silence':
+            if (self.state == 'running' and self.guidance_ready
+                    and not self.playback_active
+                    and (self.response_id is None
+                         or (self.response_id not in self.seen_utterances
+                             and self.response_id not in self.seen_audio))):
+                await self.retire('empty_response')
+            return
+        if kind == 'response.done':
+            self.last_activity_at = now
+            rid = event.get('response_id')
+            is_workflow_done = isinstance(rid, str) and rid.startswith('workflow-')
+            if (self.state == 'running' and self.guidance_ready
+                    and not self.playback_active
+                    and ((self.response_id and rid == self.response_id)
+                         or (self.response_id is None and is_workflow_done))
+                    and self.utterance_id is None
+                    and rid not in self.seen_utterances
+                    and rid not in self.seen_audio):
+                await self.retire('empty_response')
+            return
+        if kind in ('workflow.result', 'error'):
+            req_id = event.get('request_id')
+            result = event.get('result') or {}
+            if req_id in self.retired_requests:
+                self.retired_requests.discard(req_id)
+                stale_run = result.get('run_id') if isinstance(result, dict) else None
+                if kind == 'workflow.result' and isinstance(stale_run, str):
+                    await self.send({
+                        'type': 'workflow.cancel',
+                        'run_id': stale_run,
+                        'request_id': self._next_request('cancel-stale'),
+                    })
+                return
+            if self.request_id and req_id == self.request_id:
+                self.request_id = None
+                if (kind == 'workflow.result' and isinstance(result, dict)
+                        and result.get('state') != 'conflict'
+                        and isinstance(result.get('run_id'), str)):
+                    self.run_id = result['run_id']
+                    if self.state == 'starting':
+                        self.state = 'running'
+                    else:
+                        await self.retire('stale_start')
+                else:
+                    self.state = 'idle'
+                    self.last_activity_at = now
+                    await self._resume_brew()
+                return
+            if self.cancel_request and req_id == self.cancel_request:
+                self.cancel_request = None
+                self.run_id = None
+                self.response_id = None
+                self.utterance_id = None
+                self.state = 'idle'
+                self.last_activity_at = now
+                await self._resume_brew()
+                return
+            if self.state == 'pausing_brew' and self.brew is not None:
+                if self.brew.checkin_paused_ready:
+                    await self._start_checkin(now)
+                elif not self.brew.checkin_paused:
+                    self.state = 'idle'
+                    self.last_activity_at = now
+            return
+        if kind == 'workflow.guidance' and self.run_id and event.get('run_id') == self.run_id:
+            status = event.get('status')
+            if status == 'ready':
+                self.guidance_ready = True
+            elif status == 'published' and isinstance(event.get('response_id'), str):
+                self.response_id = event['response_id']
+                self.responses.add(self.response_id)
+                if self.utterance_id is None and self.response_id in self.seen_utterances:
+                    self.utterance_id = self.seen_utterances[self.response_id]
+                if len(self.responses) > 64:
+                    self.responses.pop()
+            elif status == 'delivered':
+                self._arm_clarification_offer()
+                await self.retire('delivered')
+
+    async def tick(self, *, ready=False, greeting_clear=True,
+                   defer_video_waiting=False, interruption_active=False):
+        now = self.clock()
+        phase = self._phase_key()
+        if phase != 'done' and getattr(self.live, '_omni_done_announced', False) and not self._done_announced():
+            self.live._omni_done_announced = False
+        if phase != self.last_phase:
+            self.last_phase = phase
+            self.phase_attempts = 0
+            self.live._omni_checkin_attempts = 0
+            if phase != 'done':
+                self.live._omni_done_announced = False
+                self.last_activity_at = now
+            elif self.last_activity_at is None:
+                self.last_activity_at = now
+            if self.state != 'idle':
+                await self.retire('phase_changed')
+            return
+        if self.state == 'pausing_brew':
+            if self.brew is None or self.brew.checkin_paused_ready:
+                await self._start_checkin(now)
+            elif not self.brew.checkin_paused or (self.pause_started_at is not None and now - self.pause_started_at >= 4.0):
+                self.state = 'idle'
+                self.pause_started_at = None
+                self.last_activity_at = now
+                await self._resume_brew()
+            return
+        if self.state in ('starting', 'running'):
+            if self.started_at is not None and now - self.started_at >= 18.0:
+                await self.retire('timeout')
+            return
+        if self.state == 'cancelling':
+            if self.cancel_started_at is not None and now - self.cancel_started_at >= 5.0:
+                self.cancel_request = None
+                self.run_id = None
+                self.response_id = None
+                self.utterance_id = None
+                self.state = 'idle'
+                self.last_activity_at = now
+                await self._resume_brew()
+            return
+        if (not getattr(self.live, 'active', False) or not ready or not greeting_clear
+                or defer_video_waiting or interruption_active
+                or getattr(self.live, 'omni_workflow_paused', False)):
+            return
+        if self.input_speaking or self.output_state != 'idle' or self.playback_active:
+            self.last_activity_at = now
+            return
+        if phase in (None, 'wait'):
+            return
+        if phase == 'done':
+            if self._done_announced():
+                return
+            if self.last_activity_at is None:
+                self.last_activity_at = now
+                return
+            if now - self.last_activity_at < self.done_delay_seconds:
+                return
+            self.current_kind = 'done'
+            self.phase_attempts = 1
+            self.live._omni_checkin_attempts = 1
+            log = getattr(self.live, 'log', None)
+            if callable(log):
+                log('omni-events.jsonl', {
+                    'type': 'coffee.brew_done.announced',
+                    'phase': 'done',
+                    'waited_s': round(now - self.last_activity_at, 2),
+                    'at': time.time(),
+                })
+            await self._start_checkin(now)
+            return
+        if checkin_prompt_for(self.live, attempt=1) is None and not getattr(self.live, '_omni_checkin_override', None):
+            return
+        if self.reminder_due_at is not None:
+            if now < self.reminder_due_at:
+                return
+            self.reminder_due_at = None
+            self.current_kind = 'workflow_reminder'
+            log = getattr(self.live, 'log', None)
+            if callable(log):
+                log('omni-events.jsonl', {
+                    'type': 'coffee.workflow_reminder.triggered',
+                    'phase': phase,
+                    'prompt': getattr(self.live, '_omni_checkin_override', None),
+                    'at': time.time(),
+                })
+            if self.brew is not None and not getattr(self.live, 'choosing_bean', False):
+                paused = await self.brew.pause_for_checkin()
+                if paused is None:
+                    self.live._omni_checkin_override = None
+                    return
+                if paused is False:
+                    self.state = 'pausing_brew'
+                    self.pause_started_at = now
+                    return
+            await self._start_checkin(now)
+            return
+        if self.last_activity_at is None:
+            self.last_activity_at = now
+            return
+        if self.phase_attempts == 0:
+            threshold = self.idle_seconds
+        elif phase in _VISUAL_UNCERTAIN_PHASES:
+            threshold = self.repeat_seconds if self.phase_attempts < 6 else max(12.0, self.repeat_seconds * 2.0)
+        else:
+            threshold = self.other_repeat_seconds
+        if now - self.last_activity_at < threshold:
+            return
+        self.current_kind = 'checkin'
+        self.phase_attempts += 1
+        self.live._omni_checkin_attempts = self.phase_attempts
+        log = getattr(self.live, 'log', None)
+        if callable(log):
+            log('omni-events.jsonl', {
+                'type': 'coffee.idle_checkin.triggered',
+                'phase': phase,
+                'attempt': self.phase_attempts,
+                'silent_s': round(now - self.last_activity_at, 2),
+                'at': time.time(),
+            })
+        if self.brew is not None and not getattr(self.live, 'choosing_bean', False):
+            paused = await self.brew.pause_for_checkin()
+            if paused is None:
+                self.phase_attempts -= 1
+                self.live._omni_checkin_attempts = self.phase_attempts
+                return
+            if paused is False:
+                self.state = 'pausing_brew'
+                self.pause_started_at = now
+                return
+        await self._start_checkin(now)
+
+
 def change_acknowledgement(bean):
     return '只说一句“好，换成' + bean['name'] + '了。”然后等用户。'
 
@@ -1174,7 +1744,9 @@ def state(live):
     report = workflow.get('voice_confirmation') or {}
     user_confirmed = not native_stage or report.get('phase') == live.coach.phase.value
     recipe = recipe_values(live)
-    return {'bean': live.selected_bean, 'candidate_bean': candidate if live.choosing_bean else None,
+    checkin_attempt = max(1, int(getattr(live, '_omni_checkin_attempts', 0) or 1))
+    checkin_prompt = getattr(live, '_omni_checkin_override', None) or checkin_prompt_for(live, attempt=checkin_attempt)
+    payload = {'bean': live.selected_bean, 'candidate_bean': candidate if live.choosing_bean else None,
             'choosing_bean': live.choosing_bean,
             'phase': 'choose_bean' if live.choosing_bean else live.coach.phase.value,
             'workflow': workflow,
@@ -1187,6 +1759,9 @@ def state(live):
             'bean_selection_revision': getattr(live, 'bean_selection_revision', 0),
             'bean_change_allowed': bool(getattr(live, 'bean_change_allowed', lambda: False)()),
             'last_operation': latest_operation(live)}
+    if checkin_prompt is not None:
+        payload['checkin_prompt'] = checkin_prompt
+    return payload
 
 
 def client_message(raw):
@@ -1285,9 +1860,28 @@ def bean_language(text):
     text = unicodedata.normalize('NFKC', text)
     text = (text.replace('邦比处理店', '邦比处理站').replace('帮比处理店', '邦比处理站')
             .replace('基拉卡处理店', '基拉卡处理站').replace('吉拉卡处理店', '基拉卡处理站')
-            .replace('黄卡杜埃', '黄卡杜艾').replace('黄卡杜爱', '黄卡杜艾'))
+            .replace('黄卡杜埃', '黄卡杜艾').replace('黄卡杜爱', '黄卡杜艾')
+            .replace('埃塞阿比亚', '埃塞俄比亚').replace('爱塞俄比亚', '埃塞俄比亚').replace('艾塞俄比亚', '埃塞俄比亚')
+            .replace('水洗爱塞', '水洗埃塞').replace('水洗艾塞', '水洗埃塞').replace('水喜埃塞', '水洗埃塞')
+            .replace('日晒爱塞', '日晒埃塞').replace('日晒艾塞', '日晒埃塞').replace('日哂埃塞', '日晒埃塞')
+            .replace('密处理', '蜜处理').replace('秘处理', '蜜处理').replace('米处理', '蜜处理')
+            .replace('第一碗', '第一款').replace('第一罐', '第一款')
+            .replace('第二碗', '第二款').replace('第二罐', '第二款')
+            .replace('第三碗', '第三款').replace('第三罐', '第三款'))
     text = re.sub(r'帮比(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '邦比', text)
     text = re.sub(r'吉拉卡(?=处理站|咖啡|这支|[，,。!！?？\s]|$)', '基拉卡', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)水洗(?:处理)?(?:的|那[支只款个]|这[支只款个])?埃塞(?:俄比亚)?',
+        '水洗埃塞俄比亚', text)
+    text = re.sub(r'埃塞(?:俄比亚)?(?:的)?水洗(?:处理)?', '水洗埃塞俄比亚', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)日晒(?:处理)?(?:的|那[支只款个]|这[支只款个])?埃塞(?:俄比亚)?',
+        '日晒埃塞俄比亚', text)
+    text = re.sub(r'埃塞(?:俄比亚)?(?:的)?日晒(?:处理)?', '日晒埃塞俄比亚', text)
+    text = re.sub(
+        r'(?<![和跟与或])(?<!还是)(?<!或者)蜜处理(?:的|那[支只款个]|这[支只款个])?巴西',
+        '蜜处理巴西', text)
+    text = re.sub(r'巴西(?:的)?蜜处理', '蜜处理巴西', text)
     text = re.sub(
         r'([这一])只(?=(?:咖啡)?豆(?:子)?|柑橘绿茶|杏子红茶|平衡坚果|水洗埃塞|日晒埃塞|邦比|基拉卡|达特拉|巴西|埃塞|[，,。!！?？\s]*(?:吗|么)?[，,。!！?？\s]*$)',
         r'\1支', text)
@@ -1433,6 +2027,12 @@ def selection_command(text):
                 and any(re.fullmatch(order_re, part) for part in parts)):
             body = next(bean['name'] for bean in BEANS if bean['id'] == ids[0])
             return '我选' + body
+        if (len(ids) == 1 and not polite
+                and not _CHOICE_QUESTION.search(text)
+                and not _CHOICE_HYPOTHESIS.search(text)
+                and bean_dialogue.interpret(text)[0] == ids[0]):
+            body = next(bean['name'] for bean in BEANS if bean['id'] == ids[0])
+            return '我选' + body
         return original
     body = re.sub(r'(?:这支|这款|这个)?(?:的)?(?:咖啡豆|豆子|咖啡)$', '', match.group(1)).strip()
     body = re.sub(r'(?:这支|这款)$', '', body)
@@ -1462,6 +2062,14 @@ _PROPOSAL_REJECT = re.compile(
 def _bean_offer_question(text):
     """Recognize a directed recommendation or a request to confirm one bean."""
     if re.search(r'(?:确认|确定)(?:就)?选(?:这款|这支|这个)(?:豆子|咖啡豆)?(?:吗|么)[。！!？?]*$', text):
+        return True
+    clauses = [part.strip() for part in re.split(r'[，,。；;！!\n]', text) if part.strip()]
+    tail = clauses[-1] if clauses else text.strip()
+    if (re.search(
+            r'^(?:那|那么|好呀|好的|你|咱们|我们|今天|这杯|确认|确定|就|想)*'
+            r'(?:就)?(?:选|选定|要|冲|试试|试一下|来一杯|来杯)'
+            r'(?!哪|什么)[^，,。；;！!？?\n]{1,24}(?:吗|么)[。！!？?]*$', tail)
+            and not re.search(r'哪(?:一款|一支|款|支|个|种)|什么|区别|还是|或者|平时|经常|以前|喝过|喜不喜欢|喜欢', tail)):
         return True
     polite = re.search(r'(?:可以吗|好吗|行吗|好不好)[。！!？?]*$', text)
     pointed = re.search(r'(?:对吧|对吗|怎么样)[。！!？?]*$', text)
@@ -1511,9 +2119,11 @@ def note_bean_output(live, event, connection=None):
     responses = getattr(live, '_omni_bean_responses', {})
     if kind == 'response.utterance':
         current_key = getattr(live, '_omni_latest_input_key', None)
-        if current_key is not None and source_key(event) != current_key:
+        response = event.get('response_id')
+        is_workflow = isinstance(response, str) and response.startswith('workflow-') and source_key(event) is None
+        if current_key is not None and not is_workflow and source_key(event) != current_key:
             return
-        text, unit, response = event.get('text'), event.get('utterance_id'), event.get('response_id')
+        text, unit = event.get('text'), event.get('utterance_id')
         if not all(isinstance(value, str) and value for value in (text, unit, response)):
             return
         if len(responses) >= 16 and response not in responses:
@@ -1612,14 +2222,16 @@ def premature_selection(text):
         if re.search(r'[？?]|吗|么|对吧|对吗|还没|尚未|未曾|没有|不是|不能|不要|不确定|未选|没选|未提交|没提交|没(?:给你|为你|帮你)?(?:安排|确认)', clause):
             continue
         if re.search(
-                r'(?:已(?:经)?|确认|就)(?:给你|为你|帮你)?(?:选好|选定|选择了|选了|提交)|'
+                r'(?:已(?:经)?|确认|就)(?:给你|为你|帮你)?(?:选上|选好|选定|选择了|选了|提交)|'
+                r'(?:给你|为你|帮你)(?:选上|选好|选定)(?:了)?|'
                 r'(?:就选|已经选|已选)(?:柑橘绿茶|杏子红茶|平衡坚果|水洗埃塞|日晒埃塞|巴西|埃塞|这支|这款)', clause
         ) or re.search(named_confirmation, clause):
             return True
     conditional = re.search(r'选好后|选定后|选择后|选完后|确认后|如果|等你|一般|通常|例如|建议|不要|不能|还不能|先别|[？?]', text)
     named = bool(bean_ids_in(text))
     setup = (not conditional and '分享壶' in text and '滤杯' in text
-             and re.search(r'(?:现在|接下来|请|先)(?:你)?(?:先)?(?:把)?.{0,30}(?:摆好|放好|架好|放稳)', text)
+             and (re.search(r'(?:现在|接下来|请|先)(?:你)?(?:先)?(?:把)?.{0,30}(?:摆好|放好|架好|放稳)', text)
+                  or re.search(r'(?:放好|放稳|摆好).{0,6}分享壶.{0,10}(?:架上|架好|放上|放好).{0,6}滤杯', text))
              and (re.search(r'(?:准备|开始|开冲|冲煮)', text) or named))
     return bool(setup)
 
@@ -2020,6 +2632,8 @@ def _rescuable_bean_choice(live, current, assistant_text):
             bool(_ORDER_VERB.search(normalized))
             or bool(re.search(r'选择|选用|试一?[试下]|尝一?[尝下]|想[试是](?:一?[试下])?|安排|就(?:这|那|第|[一二三123])', normalized))
             or bean_dialogue.interpret(selection_command(raw), proposed)[0] == candidate
+            or bean_dialogue.interpret(addressed_main_clause(raw), proposed)[0] == candidate
+            or bool(_choice_clauses(raw, candidate))
         )
         if not explicit_intent:
             return None
@@ -2381,7 +2995,7 @@ _NATURAL_COMPLETION = (
     ('rinse_prepared', re.compile(r'水倒干净.{0,12}(?:把)?滤杯架回')),
     ('paper_rinsed', re.compile(r'(?:滤纸|纸).{0,8}(?:冲湿|润湿|淋湿|打湿|充湿).{0,8}贴')),
     ('paper_rinsed', re.compile(r'(?:(?:滤纸|纸).{0,6})?(?:已经)?(?:冲湿|润湿|淋湿|打湿|充湿)(?:了|啦|好|完)')),
-    ('paper_placed', re.compile(r'(?:滤纸|纸)折好放进|绿植(?:也)?放好')),
+    ('paper_placed', re.compile(r'(?:滤纸|纸)(?:折好|撑开)?(?:放好|放入|放进|塞进|垫好|装好)|(?:放好|放入好|放进好|放进去|装好|垫好)(?:了|啦)?滤纸|绿植(?:也)?放好')),
     ('dripper_placed', re.compile(r'杯子和壶都架稳|壶都架稳|架稳啦|滤杯架稳')),
 )
 _PHASE_GENERIC = {
@@ -2411,9 +3025,10 @@ def controlled_completion(text, phase=None):
     parsed = spoken_confirmation.report(text, phase)
     if parsed:
         return parsed
-    if _UNCONTROLLED_COMPLETION.search(text):
+    trimmed = re.sub(r'[，,、\s]+(?:你)?(?:要|需要|帮我)?(?:看一下|看看|确认一下)(?:呢|吧|吗|好吗)?[。！!？?]*$', '', text).strip()
+    if _UNCONTROLLED_COMPLETION.search(trimmed):
         return None
-    cleaned = addressed_main_clause(text)
+    cleaned = addressed_main_clause(trimmed)
     cleaned = re.sub(r'[，,、\s]+(?:你)?(?:帮我)?(?:看一下|看看|确认一下)(?:呢|吧)?[。！!]*$', '', cleaned).strip()
     cleaned = re.sub(r'[，,、\s]*(?:' + _ASSISTANT_VOCATIVE + r')[。！!]*$', '', cleaned).strip()
     parsed = spoken_confirmation.report(cleaned, phase)
@@ -2446,6 +3061,7 @@ _WAIT_THEN_NEXT = re.compile(
     r'(?:滴滤|滴完|流完|落完).{0,8}(?:结束)?(?:后|之后)'
 )
 _POUR_THEN_BLOOM = re.compile(r'(?:注完|倒完|停水(?:后|之后)).{0,8}(?:闷|焖)蒸')
+_RINSE_THEN_DISCARD = re.compile(r'(?:冲|润|打|淋)(?:湿|好|完|透)?(?:后|之后)?[，,\s]*(?:记得|别忘|再)')
 _UTENSIL_INTRO_CLAUSE = re.compile(
     r'(?:认识|介绍|看看)(?:一下)?.{0,10}器具|'
     r'这是.{0,14}(?:手冲壶|细口壶|水壶|分享壶|玻璃壶|下壶|滤杯|陶瓷滤杯|滤纸|低速滤纸|粉杯|品尝杯)|'
@@ -2479,6 +3095,8 @@ def _native_step_mismatch(live, text, demo_phase=None):
             continue
         for stage, pattern in _STAGE_ACTIONS:
             if stage == 'bloom' and phase in ('first_pour', 'pouring') and _POUR_THEN_BLOOM.search(clause):
+                continue
+            if stage == 'discard_rinse' and phase == 'rinse' and _RINSE_THEN_DISCARD.search(clause):
                 continue
             out_of_order = (_STAGE_ORDER[stage] > _STAGE_ORDER[current_stage]
                             or phase in ('wait', 'intermediate_wait') and stage == 'pour'
@@ -2550,14 +3168,20 @@ def _native_question_reply(live, text, kind, *, display=False):
     return instruction
 
 
-def stage_reply_fallback(live, text):
+def stage_reply_fallback(live, text=None):
     kind = _stage_question(text)
     if kind and not live.choosing_bean:
         return _native_question_reply(live, text, kind, display=True)
     receipt = latest_operation(live)
     if receipt and receipt.get('accepted'):
         return '好，' + brew_instruction(live)
-    return '我听到了，刚才的回答没能播出来。可以再说一遍吗？'
+    if getattr(live, 'choosing_bean', False):
+        candidate = next((bean for bean in BEANS if bean['id'] == getattr(live, 'bean_proposal', None)), None)
+        if candidate:
+            return '就选' + candidate['name'] + '吗？'
+        return '水洗埃塞俄比亚，日晒埃塞俄比亚，蜜处理巴西，想喝哪一款？'
+    instruction = brew_instruction(live)
+    return instruction or checkin_prompt_for(live, attempt=1) or '请继续当前冲煮步骤。'
 
 
 
@@ -2928,12 +3552,20 @@ async def _confirm_from_tool(live, event, connection):
                                '不要复述已完成的动作，只说当前下一步：' + instruction))
         return remember_operation(live, current, result)
     step_scope = current.get('step_scope')
-    if step_scope and not omni_preparation.same_scope(step_scope, omni_preparation.scope(live, connection)):
-        instruction = brew_instruction(live)
-        return {'accepted': False, 'reason': 'step_not_applicable', 'detail': 'step_changed_since_input',
-                'next_instruction': instruction, 'reply_instruction': '步骤已经更新，只提示当前动作：' + instruction}
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
     instruction = brew_instruction(live)
+    raw_round = proposal.get('round_number') if isinstance(proposal, dict) else None
+    if _step_already_completed(live, action, raw_round):
+        current['confirmed_action'] = action
+        result = operation_receipt(
+            live, accepted=True, reason='already_confirmed', operation='confirm_step',
+            bean=getattr(live, 'selected_bean', None), terminal=True, next_instruction=instruction,
+            confirmed_action=action, confirmation_source='user',
+            reply_instruction=('这一步已经确认完成了，直接自然衔接到当前下一步：' + instruction))
+        return remember_operation(live, current, result)
+    if step_scope and not omni_preparation.same_scope(step_scope, omni_preparation.scope(live, connection)):
+        return {'accepted': False, 'reason': 'step_not_applicable', 'detail': 'step_changed_since_input',
+                'next_instruction': instruction, 'reply_instruction': '步骤已经更新，只提示当前动作：' + instruction}
     out_of_order = (getattr(live, 'stage_live', False) and action != STAGE_REPORT_ACTION.get(phase)
                     and not (phase == 'discard_rinse' and action == 'rinse_prepared')
                     and not (phase in ('first_pour', 'next_pour') and action == 'pour_ended'))
@@ -3300,7 +3932,10 @@ class GuidanceGate:
         return result
 
     async def dispatch_tool(self, live, event, *, connection):
-        key = (source_key(event) or self.response_key(event), id(connection))
+        response_key = self.response_key(event)
+        workflow_call = isinstance(response_key, str) and response_key.startswith('workflow-')
+        key = (('workflow', response_key, id(connection)) if workflow_call
+               else (source_key(event) or response_key, id(connection)))
         name = event.get('name')
         counts = self.tools.setdefault(key, {})
         counts[name] = counts.get(name, 0) + 1
@@ -3358,6 +3993,8 @@ class GuidanceGate:
                 self.note_tool(live, event)
         elif name == TOOL_NAME and event.get('arguments') == {}:
             result = state(live)
+            if workflow_call:
+                return result
             self.note_tool(live, event)
             current = getattr(live, '_omni_latest_input', None) or {}
             change = current.get('replacement')
@@ -3460,6 +4097,8 @@ class GuidanceGate:
 
     def allow(self, live, event):
         identifier = event.get('response_id')
+        checkin_responses = getattr(live, '_omni_checkin_responses', ())
+        checkin_turn = isinstance(identifier, str) and identifier in checkin_responses
         # coffee-guide speaks the step it is watching. That proactive turn has
         # no coffee_state read, and its wording must not be treated as a skip.
         workflow_guidance = (isinstance(identifier, str) and identifier.startswith('workflow-')
@@ -3513,7 +4152,7 @@ class GuidanceGate:
             failed_claim = claims_failed_replacement(live, text)
             grounded_answer = (question == 'evidence' and isinstance(request_text, str) and
                                text.strip() == _native_question_reply(live, request_text, question, display=True))
-            skipped = (not grounded_answer and not workflow_guidance
+            skipped = (not grounded_answer and not workflow_guidance and not checkin_turn
                        and unverified_skip(live, text, demo_phase=demo_phase, dose_reply=question == 'dose'))
             policy_violation = preamble or false_setup or wrong_change or failed_claim or skipped
             duplicate_clause = any(clause in seen for clause in clauses)
@@ -3552,7 +4191,7 @@ class GuidanceGate:
                 or question != 'dose' and bool(instruction and instruction in text)
                 or question == 'evidence' and (grounded_answer or bool(_UNCERTAIN_VISUAL_ANSWER.search(text)))
             )
-        if required and required[0] and not restarted and not workflow_guidance and (
+        if required and required[0] and not restarted and not workflow_guidance and not checkin_turn and (
                 required[1] != self.phase(live) or self.checked.get(key) != self.phase(live) and not verified_text):
             if isinstance(identifier, str):
                 self.blocked.add(identifier)
@@ -3834,6 +4473,7 @@ async def serve(ws, live, check):
             video_activation_sent = False
             bean_confirmed_at = None
             post_bean_spoke = False
+            post_bean_intro_complete = False
             last_post_bean_output_at = None
             post_bean_user_turn = False
             output_state = 'idle'
@@ -3892,6 +4532,7 @@ async def serve(ws, live, check):
                         live, send_control, strict_registry=True,
                         single_node=omni_single_node_workflow_enabled())
                     if getattr(live, 'omni_stage', False) else None)
+            idle_checkin = IdleCheckin(live, marker, send_control, brew=brew)
             clarification = None if brew else omni_clarification.Clarification(live, marker, send_control)
             def valid():
                 check()
@@ -4058,7 +4699,7 @@ async def serve(ws, live, check):
                 nonlocal wmp2_negotiated, ready_barrier_seen
                 nonlocal code, configuration_sent_at, session_updated_at, ready_at
                 nonlocal bootstrap_forwarded_at, platform_notice, network_feedback_logged
-                nonlocal post_bean_spoke, last_post_bean_output_at, post_bean_user_turn, output_state
+                nonlocal post_bean_spoke, post_bean_intro_complete, last_post_bean_output_at, post_bean_user_turn, output_state
                 nonlocal audio_gate_closed_at, audio_gate_reopened
                 configured = False
                 heard_scope = None
@@ -4112,6 +4753,10 @@ async def serve(ws, live, check):
                     elif kind in ('response.utterance', 'playback.started', 'playback.completed') and not live.choosing_bean and live.selected_bean is not None:
                         post_bean_spoke = True
                         last_post_bean_output_at = time.monotonic()
+                        if kind == 'response.utterance':
+                            u_text = str(event.get('text') or '')
+                            if ('分享壶' in u_text and '滤杯' in u_text) or ('手冲壶' in u_text and '滤纸' in u_text):
+                                post_bean_intro_complete = True
                     if brew is not None and kind == 'chat.state' and 'input' in event:
                         speaking = event['input'] == 'speaking'
                         if speaking and not input_speaking:
@@ -4120,6 +4765,7 @@ async def serve(ws, live, check):
                     await greeting.observe(event)
                     if brew is not None:
                         await brew.observe(event)
+                    await idle_checkin.observe(event)
                     interrupt_result, handled_error = await interruptions.event(
                         event, live=live, greeting=greeting, send=send_control)
                     if interrupt_result:
@@ -4215,7 +4861,8 @@ async def serve(ws, live, check):
                                       config_bytes=len(init.encode()), envelope='session.init')
                         config = configuration(
                             live, capabilities=capabilities,
-                            brew_definitions=brew.registration_definitions() if brew is not None else None)
+                            brew_definitions=brew.registration_definitions() if brew is not None else None,
+                            include_idle_checkin=True)
                         if platform:
                             # The documented camera cold-start begins with an
                             # audio-only configuration even though H.264 was
@@ -4377,7 +5024,9 @@ async def serve(ws, live, check):
                             and not live.resume_needs_confirmation
                             and current.get('text') and not current.get('confirmed_action')
                             and gate.response_key(event) not in gate.cancelled):
-                        parsed = spoken_confirmation.report(current.get('text'), live.coach.phase.value)
+                        parsed = (spoken_confirmation.report(current.get('text'), live.coach.phase.value)
+                                  or controlled_completion(current.get('text'), live.coach.phase.value)
+                                  or omni_preparation.report(live, current.get('text'), marker))
                         if parsed:
                             action, number = parsed
                             rescue_turn = turn or ('omni:' + str(response_id or 'rescue'))
@@ -4387,7 +5036,8 @@ async def serve(ws, live, check):
                                 accept_step_report(live, 'all_pours_ended', turn_id=rescue_turn + ':pours',
                                                    round_number=None, model_confirmed=True)
                             if accept_step_report(live, action, turn_id=rescue_turn,
-                                                  round_number=number, model_confirmed=True):
+                                                  round_number=number, model_confirmed=True) or (
+                                    _step_already_completed(live, action, number)):
                                 current['confirmed_action'] = action
                                 live.log_voice_session('omni_confirmation', action=action,
                                                        source='gate_rescue', transcript=current.get('text'))
@@ -4431,6 +5081,7 @@ async def serve(ws, live, check):
                                                        text=instruction)
                                 await send_browser(json.dumps({'type': 'coffee.reply.blocked', 'turn': turn,
                                                                'text': instruction}, ensure_ascii=False))
+                                idle_checkin.schedule_workflow_reminder(instruction, delay=0.5)
                             await live.send({'type': 'notice', 'code': 'omni_guidance_unverified',
                                              'text': instruction})
                             if gate.recovery_required:
@@ -4473,9 +5124,10 @@ async def serve(ws, live, check):
                         if bean_confirmed_at is None:
                             bean_confirmed_at = now_mono
                         waited = now_mono - bean_confirmed_at
+                        idle_wait_target = 1.2 if post_bean_intro_complete else 4.5
                         browser_playback_idle = (
                             interruptions.active is None
-                            and (last_post_bean_output_at is None or (now_mono - last_post_bean_output_at) >= 1.2)
+                            and (last_post_bean_output_at is None or (now_mono - last_post_bean_output_at) >= idle_wait_target)
                         )
                         if ((post_bean_spoke and output_state == 'idle' and browser_playback_idle)
                                 or (not post_bean_spoke and waited >= 3.5 and output_state == 'idle' and interruptions.active is None)
@@ -4503,6 +5155,16 @@ async def serve(ws, live, check):
                                         camera_t=video.last_capture / 1_000_000)
                     else:
                         await clarification.tick()
+                    defer_video_waiting = bool(
+                        defer_video and not video_activation_sent
+                        and not live.choosing_bean and live.selected_bean is not None
+                    )
+                    await idle_checkin.tick(
+                        ready=ready,
+                        greeting_clear=greeting.foreground_clear,
+                        defer_video_waiting=defer_video_waiting,
+                        interruption_active=interruptions.active is not None,
+                    )
                     if time.monotonic() - last_seen > 60 or time.monotonic() - started > 1800:
                         raise ValueError('Omni session expired')
 

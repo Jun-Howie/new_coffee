@@ -8,9 +8,9 @@ from coffee_helper.beans import BEANS, BREW_RECIPE, selected_bean
 
 def test_supplier_catalog_and_shared_recipe_are_canonical():
     assert [(bean['id'], bean['name'], bean['productName']) for bean in BEANS] == [
-        ('ethiopia_bensa_washed_74158', '柑橘绿茶', '水洗埃塞俄比亚'),
-        ('ethiopia_bensa_natural_74158', '杏子红茶', '日晒埃塞俄比亚'),
-        ('brazil_daterra_honey_yellow_catuai', '平衡坚果', '蜜处理巴西'),
+        ('ethiopia_bensa_washed_74158', '水洗埃塞俄比亚', '水洗埃塞俄比亚'),
+        ('ethiopia_bensa_natural_74158', '日晒埃塞俄比亚', '日晒埃塞俄比亚'),
+        ('brazil_daterra_honey_yellow_catuai', '蜜处理巴西', '蜜处理巴西'),
     ]
     assert BREW_RECIPE['doseGrams'] == 15
     assert BREW_RECIPE['waterTemperatureC'] == 90

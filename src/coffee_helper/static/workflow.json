@@ -10,7 +10,7 @@
         "task_messages": [
           {
             "role": "developer",
-            "content": "准备90℃热水，整个冲煮控制在2分30秒内；先把分享壶放稳，再把滤杯稳稳架在壶口。"
+            "content": "放好分享壶，然后架上滤杯，我们马上开始冲煮。"
           }
         ],
         "respond_immediately": false,
@@ -497,7 +497,7 @@
       "yes": "A separate tan, beige, or white paper filter cone visibly covers the inner ribs, with a distinct paper edge protruding above the rigid ceramic rim or a clear folded paper seam inside.",
       "no": "An empty white ceramic or clear dripper with bare exposed glossy walls or ribs, even when the ceramic interior itself is white or there is a wooden collar outside. Paper held in a hand outside the dripper is also no.",
       "unknown": "No visible dripper opening, or the paper liner cannot be clearly distinguished from the white ceramic cone itself.",
-      "min_confidence": 0.86
+      "min_confidence": 0.93
     },
     "rinsing": {
       "question": "Is the kettle spout positioned over the EMPTY paper filter for rinsing, not over coffee grounds?",

@@ -142,6 +142,7 @@ html.stage-live body {
 
 #stagePanelToggle:focus-visible,
 #stageFullscreen:focus-visible,
+#stageNewCup:focus-visible,
 #stageFloatingPanel button:focus-visible {
   outline: 2px solid #f0d48a;
   outline-offset: 2px;
@@ -456,6 +457,12 @@ html.stage-live body {
   #stageBeanSpotlight { left: max(12px, env(safe-area-inset-left)); }
   #stageFloatingPanel { width: min(320px, calc(100vw - 24px)); }
   #stageBeanSpotlight { width: min(348px, calc(100vw - 24px)); }
+  #stageNewCup {
+    right: max(12px, env(safe-area-inset-right));
+    bottom: max(12px, env(safe-area-inset-bottom));
+    padding: 9px 15px;
+    font-size: 13px;
+  }
   #stageLive .stage-bean-menu #beanOptions { grid-template-columns: 1fr; }
   #stageLive .stage-bean-menu .bean-option { padding: 7px 12px; gap: 2px; }
 }
@@ -641,6 +648,7 @@ html.stage-live body {
 @media (prefers-reduced-motion: reduce) {
   #stageFloatingPanel { transition: none; }
   #stageBeanSpotlight { animation: none; }
+  #stageNewCup { transition: none; }
 }
 
 @keyframes stageBeanSpotlightIn {
@@ -790,4 +798,44 @@ html.stage-live body {
   line-height: 1.55;
   color: #3d4b40;
   white-space: pre-line;
+}
+
+#stageNewCup {
+  position: absolute;
+  right: max(18px, calc(env(safe-area-inset-right) + 14px));
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 14px));
+  z-index: 6;
+  margin: 0;
+  padding: 10px 18px;
+  border: 1px solid rgba(240, 212, 138, 0.58);
+  border-radius: 999px;
+  background: rgba(15, 36, 24, 0.78);
+  color: #fffdf9;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+#stageNewCup[hidden] {
+  display: none;
+}
+
+#stageNewCup:hover:not(:disabled) {
+  border-color: rgba(240, 212, 138, 0.92);
+  background: rgba(24, 56, 38, 0.92);
+}
+
+#stageNewCup:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+#stageNewCup:disabled {
+  opacity: 0.65;
+  cursor: default;
 }

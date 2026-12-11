@@ -1,7 +1,7 @@
 [
   {
     "id": "ethiopia_bensa_washed_74158",
-    "name": "柑橘绿茶",
+    "name": "水洗埃塞俄比亚",
     "productName": "水洗埃塞俄比亚",
     "productNameEn": "Washed Ethiopia",
     "tastingNotes": ["柑橘", "柚子", "绿茶"],
@@ -60,7 +60,7 @@
   },
   {
     "id": "ethiopia_bensa_natural_74158",
-    "name": "杏子红茶",
+    "name": "日晒埃塞俄比亚",
     "productName": "日晒埃塞俄比亚",
     "productNameEn": "Natural Ethiopia",
     "tastingNotes": ["杏子", "甜橙", "红茶"],
@@ -119,7 +119,7 @@
   },
   {
     "id": "brazil_daterra_honey_yellow_catuai",
-    "name": "平衡坚果",
+    "name": "蜜处理巴西",
     "productName": "蜜处理巴西",
     "productNameEn": "Honey process Brazil",
     "tastingNotes": ["果脯", "坚果"],

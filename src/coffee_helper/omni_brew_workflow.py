@@ -93,8 +93,7 @@ def workflow_definition(rounds=None, bloom_seconds=None, *, recipe=None):
     flow = recipe.water_flow.strip()
     grind = recipe.grind.strip()
     nodes['setup']['task_messages'][0]['content'] = (
-        f'准备{temperature}℃热水，整个冲煮控制在{_duration(recipe.total_duration_seconds)}内；'
-        '先把分享壶放稳，再把滤杯稳稳架在壶口。')
+        '放好分享壶，然后架上滤杯，我们马上开始冲煮。')
     nodes['grounds']['task_messages'][0]['content'] = (
         f'倒入称好的{dose}克咖啡粉（{grind}），轻晃滤杯整理平整。')
     first_target = _amount(targets[0])
@@ -244,8 +243,8 @@ def workflow_definitions(rounds=None, bloom_seconds=None, *, recipe=None):
 
 
 SINGLE_NODE_MIN_CONFIDENCE = {
-    'dripper_seated': 0.76,
-    'paper_seated': 0.86,
+    'dripper_seated': 0.62,
+    'paper_seated': 0.93,
     'rinsing': 0.50,
     'paper_wet': 0.50,
     'rinse_discarded': 0.56,
@@ -255,6 +254,18 @@ SINGLE_NODE_MIN_CONFIDENCE = {
 }
 
 SINGLE_NODE_OBSERVATION_HINTS = {
+    'dripper_seated': {
+        'yes': (
+            'A rigid funnel-shaped V60/coffee dripper is seated on top of the receiving coffee server. '
+            'In an overhead or high-angle top-down view, a white or clear ribbed conical dripper '
+            'centered over the glass server/jug (even when the wide cone hides most of the server rim '
+            'or only the server handle, base, or dark glass outline peeks out beneath it) counts as yes.'
+        ),
+        'no': (
+            'The glass server opening is clearly bare and uncovered (open circular jug mouth visible), '
+            'or the dripper is visibly set aside separately on the table next to the uncovered server.'
+        ),
+    },
     'paper_seated': {
         'yes': (
             'A separate paper filter cone is clearly seated inside the dripper, showing a distinct '
@@ -474,6 +485,10 @@ class BrewWorkflow:
         self._min_source_t = None
         self.recovered_phase = None
         self.native_paused = False
+        self.checkin_paused = False
+        self.checkin_paused_ready = False
+        self.checkin_pause_request = None
+        self.checkin_resume_request = None
         self._rinsing_seen = False
         self._discard_unseated_seen = False
         self._finish_yes_streak = 0
@@ -531,6 +546,8 @@ class BrewWorkflow:
         self.first_camera_t = None
         self._min_source_t = self.last_camera_t if self.single_node else None
         self.native_paused = False
+        self.checkin_pause_request = None
+        self.checkin_resume_request = None
         self._rinsing_seen = False
         self._discard_unseated_seen = False
         self._finish_yes_streak = 0
@@ -559,11 +576,47 @@ class BrewWorkflow:
         self.serial += 1
         return f'coffee-visual-{self.live.id}-{self.live.epoch}-{self.serial}-{action}'
 
+    async def pause_for_checkin(self):
+        """Pause any active visual run so a foreground check-in workflow can speak."""
+        if self.closed:
+            return False
+        if self.checkin_paused:
+            return self.checkin_paused_ready
+        if self.request_id or self.cancel_request or self.checkin_resume_request:
+            return None
+        self.checkin_paused = True
+        if self.run_id:
+            self.checkin_paused_ready = False
+            self.checkin_pause_request = self._request('checkin-pause')
+            await self.send({'type': 'workflow.pause', 'run_id': self.run_id,
+                             'request_id': self.checkin_pause_request})
+            return False
+        self.checkin_paused_ready = True
+        return True
+
+    async def resume_from_checkin(self):
+        """Resume the paused visual run after a foreground check-in finishes."""
+        was_paused = self.checkin_paused
+        self.checkin_paused = False
+        self.checkin_paused_ready = False
+        self.checkin_pause_request = None
+        if not was_paused or self.closed or not self.live.active:
+            return
+        override = getattr(self.live, 'omni_preparation_override', None)
+        if self.live.coach is not self.cup or self._preparation_override_restarts(override):
+            return
+        if self.run_id and not self.hold and not self.paused and not self.cancel_request:
+            self.checkin_resume_request = self._request('checkin-resume')
+            await self.send({'type': 'workflow.resume', 'run_id': self.run_id,
+                             'request_id': self.checkin_resume_request})
+
     async def tick(self, *, greeting_done=False, camera_t=None):
         if self.closed or not self.live.active:
             return
         if isinstance(camera_t, (int, float)) and math.isfinite(camera_t) and camera_t > 0:
             self.last_camera_t = max(self.last_camera_t or 0.0, float(camera_t))
+        if self.checkin_paused:
+            return
         override = getattr(self.live, 'omni_preparation_override', None)
         if override is not None:
             self.live.omni_preparation_override = None
@@ -666,6 +719,31 @@ class BrewWorkflow:
             if result.get('status', result.get('state')) in ('cancelled', 'completed', 'incomplete'):
                 self.cancel_request = None
             return
+        if self.checkin_pause_request and event.get('request_id') == self.checkin_pause_request and kind in ('workflow.result', 'error'):
+            self.checkin_pause_request = None
+            result = event.get('result') or {}
+            status = result.get('status', result.get('state'))
+            if kind == 'workflow.result' and status in ('paused', 'cancelled', 'completed', 'incomplete'):
+                self.checkin_paused_ready = True
+                self.native_paused = status == 'paused'
+                if status != 'paused':
+                    self.run_id = None
+            else:
+                self.checkin_paused = False
+                self.checkin_paused_ready = False
+            return
+        if self.checkin_resume_request and event.get('request_id') == self.checkin_resume_request and kind in ('workflow.result', 'error'):
+            self.checkin_resume_request = None
+            result = event.get('result') or {}
+            status = result.get('status', result.get('state'))
+            if kind == 'workflow.result' and status == 'running':
+                if isinstance(result.get('run_id'), str):
+                    self.run_id = result['run_id']
+                self.native_paused = False
+            else:
+                self.run_id = None
+                self.native_paused = False
+            return
         if kind == 'workflow.result' and self.request_id and event.get('request_id') == self.request_id:
             result = event.get('result') or {}
             if result.get('workflow_id') == self.definition['id'] and isinstance(result.get('run_id'), str):
@@ -674,7 +752,8 @@ class BrewWorkflow:
                 await self._publish()
             return
         if (kind == 'response.done' and isinstance(event.get('response_id'), str)
-                and event['response_id'].startswith('workflow-')):
+                and event['response_id'].startswith('workflow-')
+                and not self.checkin_paused):
             await self._recover_empty_guidance()
             return
         override = getattr(self.live, 'omni_preparation_override', None)
@@ -948,7 +1027,7 @@ class BrewWorkflow:
             return False
         next_phase = projection['phase']
         await self._switch(next_phase, cancel_remote=False, keep_bloom=(next_phase == 'wait'))
-        if (not self.hold and not self.paused and self.ready
+        if (not self.hold and not self.paused and not self.checkin_paused and self.ready
                 and not self.cancel_request and not self.request_id
                 and not self.live.choosing_bean and self.live.selected_bean):
             self.request_id = self._request('start')
