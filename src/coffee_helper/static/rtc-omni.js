@@ -124,7 +124,7 @@ export class OmniClient {
       tokenTask = this.options.tokenProvider({signal: abort.signal});
       this.track = audio;
       this.context = new AudioContext({latencyHint: 'interactive'});
-      this.requireWmp2 = true;
+      this.requireWmp2 = this.options.sessionProvider?.()?.sessionConfig?.mediaProtocol !== 'json';
       this.initialConfigUpdated = false; this.initialReady = false;
       this.wmp2Negotiated = false; this.finalReadySeen = false;
       this.clockReady = false; this.mediaStarted = false;
@@ -138,17 +138,22 @@ export class OmniClient {
       this.audioGateReady = false;
       this.videoGateReady = !video;
       this.mediaStartup = null;
-      this.writer = new Wmp2PacketWriter({
-        send: value => this.sendBinary(value),
-        clockOffset: () => this.clock?.offset ?? 0,
-      });
-      this.wmp2Audio = new Wmp2AudioUplink({
-        writer: this.writer,
-        onError: error => this.fail(error),
-        onDrop: reason => this.emit('mediaDrop', {kind: 'audio', reason}),
-      });
-      audioTask = Promise.all([this.openAudio(audio), this.wmp2Audio.start()]);
-      videoTask = video ? this.openWmp2Video(video) : null;
+      if (this.requireWmp2) {
+        this.writer = new Wmp2PacketWriter({
+          send: value => this.sendBinary(value),
+          clockOffset: () => this.clock?.offset ?? 0,
+        });
+        this.wmp2Audio = new Wmp2AudioUplink({
+          writer: this.writer,
+          onError: error => this.fail(error),
+          onDrop: reason => this.emit('mediaDrop', {kind: 'audio', reason}),
+        });
+        audioTask = Promise.all([this.openAudio(audio), this.wmp2Audio.start()]);
+        videoTask = video ? this.openWmp2Video(video) : null;
+      } else {
+        audioTask = this.openAudio(audio);
+        videoTask = video ? this.openVideo(video) : null;
+      }
       this.videoTask = videoTask;
       // Camera encoder negotiation does not block the authenticated socket.
       videoTask?.catch(error => this.fail(error));
@@ -193,6 +198,7 @@ export class OmniClient {
     if (this.closed) throw Error('Connection cancelled');
     this.node = new AudioWorkletNode(this.context, 'duplex-audio', {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      processorOptions: {serverInterrupts: this.requireWmp2 === false},
     });
     this.source = this.context.createMediaStreamSource(new MediaStream([audio]));
     this.source.connect(this.node);
@@ -222,8 +228,7 @@ export class OmniClient {
     this.video = this.wmp2Video.video;
     if (this.active) this.wmp2Video.capture();
   }
-  // Retained for isolated legacy/JPEG tests. Production connect() only calls
-  // openWmp2Video and never sends these JSON media frames.
+  // The direct JSON gateway uses the same JPEG bootstrap as its live web client.
   async openVideo(video) {
     if (video.readyState === 'ended') throw Error('摄像头连接已结束，请重新开始体验');
     this.videoTrack = video;
@@ -659,6 +664,11 @@ export class OmniClient {
       if (changedEpoch) this.lipTimeline.clear();
       this.clear(changedEpoch ? null : event.response_ids || (event.response_id ? [event.response_id] : null));
       this.generation++;
+    } else if (event.type === 'input_audio_transcription.updated') {
+      const text = event.provisional_text ?? event.text;
+      if (!event.rejected && typeof text === 'string' && text.trim()) {
+        this.emit('userCaption', {text: text.trim().slice(0, 300), provisional: true});
+      }
     } else if (event.type === 'input_audio_transcription.finalized') {
       this.provisionalCaption(event);
     } else if (event.type === 'input_audio_transcription.committed') {

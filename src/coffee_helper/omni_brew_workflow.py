@@ -630,27 +630,13 @@ class BrewWorkflow:
         elif self._preparation_override_restarts(override):
             await self._switch(override)
         if self.hold:
-            if self.initial_phase == 'wait':
-                if self.bloom_at is not None:
-                    remaining = max(0, math.ceil(self.cup.recipe.bloom_seconds - (self.clock() - self.bloom_at)))
-                    if remaining <= 0:
-                        await self._switch('next_pour', cancel_remote=False)
-                        if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
-                            return
-                        self.request_id = self._request('start')
-                        await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
-                        return
-                if self.cup.phase.value == 'next_pour':
-                    await self._switch('next_pour', cancel_remote=False)
-                    if not self.ready or self.cancel_request or self.request_id or self.live.choosing_bean or not self.live.selected_bean or not greeting_done:
-                        return
-                    self.request_id = self._request('start')
-                    await self.send({'type': 'workflow.start', 'workflow_id': self.definition['id'], 'request_id': self.request_id})
-                    return
-                else:
-                    return
-            else:
+            if self.initial_phase != 'wait':
                 return
+            elapsed = (self.bloom_at is not None
+                       and self.clock() - self.bloom_at >= self.cup.recipe.bloom_seconds)
+            if not elapsed and self.cup.phase.value != 'next_pour':
+                return
+            await self._switch('next_pour', cancel_remote=False)
         if self.paused:
             notify = getattr(self.live, 'send', None)
             if not self.pause_notified and callable(notify):
@@ -700,9 +686,10 @@ class BrewWorkflow:
         kind = event.get('type')
         if kind == 'chat.state' and 'input' in event:
             self.input_speaking = event['input'] == 'speaking'
-            self.last_voice_busy_at = time.monotonic()
+            if self.input_speaking:
+                self.last_voice_busy_at = time.monotonic()
             return
-        if kind in ('response.silence', 'input_audio_transcription.finalized'):
+        if kind == 'input_audio_transcription.finalized':
             self.last_voice_busy_at = time.monotonic()
             return
         if kind == 'session.ready':
@@ -716,7 +703,7 @@ class BrewWorkflow:
             return
         if kind == 'workflow.result' and self.cancel_request and event.get('request_id') == self.cancel_request:
             result = event.get('result') or {}
-            if result.get('status', result.get('state')) in ('cancelled', 'completed', 'incomplete'):
+            if result.get('status', result.get('state')) in ('cancelled', 'completed', 'incomplete', 'failed', 'not_found', 'not_observed'):
                 self.cancel_request = None
             return
         if self.checkin_pause_request and event.get('request_id') == self.checkin_pause_request and kind in ('workflow.result', 'error'):
@@ -748,6 +735,11 @@ class BrewWorkflow:
             result = event.get('result') or {}
             if result.get('workflow_id') == self.definition['id'] and isinstance(result.get('run_id'), str):
                 self.run_id = result['run_id']
+                logger = getattr(self.live, 'log', None)
+                if callable(logger) and result.get('job_id'):
+                    logger('omni-events.jsonl', {'type': 'coffee.workflow.job.started',
+                           'workflow_id': self.definition['id'], 'run_id': self.run_id,
+                           'job_id': result['job_id'], 'request_id': self.request_id, 'at': time.time()})
                 self.request_id = None
                 await self._publish()
             return
@@ -874,13 +866,14 @@ class BrewWorkflow:
         if not action or not isinstance(action.get('instruction'), str):
             return
         self.guidance_fallbacks.add(node)
-        if self.guidance_status.get(node) == 'ready':
+        if self.guidance_status.get(node) == 'ready' and self.input_speaking:
             self.deferred_quiet_nodes.add(node)
-            self.last_voice_busy_at = max(self.last_voice_busy_at, time.monotonic())
+            self.last_voice_busy_at = time.monotonic()
         notify = getattr(self.live, 'send', None)
         if callable(notify):
             await notify({'type': 'workflow_voice_fallback',
-                          'id': f'{self.live.epoch}:{node}', 'text': action['instruction']})
+                          'id': f'{self.run_id}:{node}', 'session': self.live.id, 'epoch': self.live.epoch,
+                          'phase': self.cup.phase.value, 'text': action['instruction']})
         log = getattr(self.live, 'log', None)
         if callable(log):
             log('omni-events.jsonl', {'type': 'coffee.workflow.guidance.fallback',

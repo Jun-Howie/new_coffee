@@ -47,6 +47,12 @@ _APR1_HEADER = struct.Struct('>4sBHHh')
 _WMP2_STREAMS = {2: ('video', 2), 3: ('audio.pair', 1)}
 _PLATFORM_PROVIDER = 'omni-platform'
 _DIRECT_WMP2_PROVIDER = 'omni-direct-wmp2'
+_DIRECT_JSON_PROVIDER = 'omni-direct-json'
+
+
+def direct_json_media():
+    return os.getenv('COFFEE_DIRECT_MEDIA') == 'json' and bool(os.getenv('COFFEE_OMNI_URL', '').strip())
+
 _PLATFORM_PROTOCOL_ID = 'rt-261120-e6d88b3d8dd3'
 _PLATFORM_NOTICES = frozenset({
     'authentication_failed', 'authentication_unavailable',
@@ -729,6 +735,22 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
         'tools': session_tools(live),
         'workflows': workflows,
     }
+    if native_stage and direct_json_media():
+        # Use the gateway's turn-taking defaults for the local live stage.
+        for field in ('decision_speech_threshold', 'acoustic_completion_observation', 'reply_release_hold_ms'):
+            session.pop(field)
+        session.update(
+            assistant_name='小熊', assistant_aliases=['麦麦', '咖啡师'],
+            system_prompt=(
+                '你是咖啡师小熊，正在和面前的用户一对一交谈。优先回应刚刚听到的完整问题或操作报告。'
+                '问“现在这样可以吗”“看得到吗”时，根据当前画面直接回答；画面不明确就说明看不清的位置。'
+                '等待下一步操作期间也可以回答问题。用户插话后回答新问题，不重播上一段介绍。'
+                '只有用户明确报告已经完成时才调用confirm_brew_step。单纯询问不要提交步骤。'
+                '用coffee_state查询当前进度，按工具回执回答；根据明确意图选豆、换豆、退回或演示步骤。'
+                '选好豆后简短引导当前动作，用户询问器具时再介绍。本杯配方：'
+                + recipe_prompt + '。豆单：' + menu
+            ),
+        )
     if omni_lip_sync_enabled() and isinstance(capabilities, dict) and capabilities.get('lip_sync'):
         session['lip_sync'] = True
     return {'type': 'session.update', 'session': session}
@@ -1598,7 +1620,7 @@ def brew_instruction(live):
 
 
 def _select_bean_reply_instruction(live, instruction, *, mentioned=False):
-    if getattr(live, 'omni_stage', False):
+    if getattr(live, 'omni_stage', False) and not direct_json_media():
         prefix = (
             '不要继续调用工具。本轮已说过豆名，不要再重复确认豆名；'
             if mentioned else
@@ -3551,6 +3573,11 @@ async def _confirm_from_tool(live, event, connection):
             reply_instruction=('这是用户口头确认，不是视觉确认。禁止说“看到”、“看见”或“画面确认”，'
                                '不要复述已完成的动作，只说当前下一步：' + instruction))
         return remember_operation(live, current, result)
+    text = current.get('text') or ''
+    if (direct_json_media() and re.search(r'可以了吗|可以吗|行不行|对不对|对吗|看得[到见]吗|怎么样|什么情况|什么状态', text)
+            and not spoken_confirmation.report(text, live.coach.phase.value)):
+        return {'accepted': False, 'reason': 'question_about_step', 'terminal': True,
+                'reply_instruction': '用户在提问。直接回答刚才的问题；画面不清楚就说明，不推进步骤。'}
     step_scope = current.get('step_scope')
     phase = getattr(getattr(getattr(live, 'coach', None), 'phase', None), 'value', None)
     instruction = brew_instruction(live)
@@ -3794,7 +3821,8 @@ class GuidanceGate:
     """Bind a phase answer to its committed input and fresh tool result."""
     CANCEL_ERROR_WINDOW = 5
 
-    def __init__(self):
+    def __init__(self, *, filter_replies=True):
+        self.filter_replies = filter_replies
         self.inputs = {}
         self.checked = {}
         self.blocked = set()
@@ -3887,6 +3915,8 @@ class GuidanceGate:
                           reply_instruction=result.get('reply_instruction') or (STEP_REJECTION + instruction))
             self.note_tool(live, event)
             return self._remember(live, event, result)
+        if result.get('reason') == 'question_about_step':
+            return self._remember(live, event, result)
         if event.get('name') == CONFIRM_TOOL_NAME and not live.choosing_bean:
             instruction = brew_instruction(live)
             result.update(terminal=True, next_instruction=instruction,
@@ -3943,7 +3973,7 @@ class GuidanceGate:
         if counts[name] > 1 or terminal:
             if terminal:
                 self.terminal_reads[key] = self.terminal_reads.get(key, 0) + 1
-            if counts[name] > 2 or self.terminal_reads.get(key, 0) > 1:
+            if self.filter_replies and (counts[name] > 2 or self.terminal_reads.get(key, 0) > 1):
                 identifier = self.response_key(event)
                 if isinstance(identifier, str):
                     self.blocked.add(identifier)
@@ -4118,7 +4148,7 @@ class GuidanceGate:
             if len(self.done_responses) >= 128:
                 self.done_responses.clear()
             self.done_responses.add(identifier)
-        if event.get('type') != 'response.utterance':
+        if event.get('type') != 'response.utterance' or not self.filter_replies:
             return True
         key = key or self.responses.get(identifier)
         current_input = getattr(live, '_omni_latest_input', None) or {}
@@ -4422,6 +4452,7 @@ async def serve(ws, live, check):
             raise ValueError('Missing Omni connection ticket')
         marker, pending = relay.consume(
             query[0][1], pending_hint.endpoint, live.epoch, pending_hint.provider)
+        direct_json = pending.provider == _DIRECT_JSON_PROVIDER
         direct_wmp2 = pending.provider == _DIRECT_WMP2_PROVIDER
         platform = pending.provider in (_PLATFORM_PROVIDER, _DIRECT_WMP2_PROVIDER)
         epoch = live.epoch
@@ -4433,7 +4464,7 @@ async def serve(ws, live, check):
                 expires_at=pending.expires_at)
             connection = _platform_connect(ticket)
         else:
-            target_url = pending.endpoint if direct_wmp2 else omni_endpoint()
+            target_url = pending.endpoint if direct_wmp2 or direct_json else omni_endpoint()
             ssl_ctx = omni_ssl_context(target_url)
             connect_kwargs = {
                 'proxy': None, 'compression': None,
@@ -4483,13 +4514,13 @@ async def serve(ws, live, check):
             # audio remain gated on session.ready.
             # JSON/JPEG media is a legacy-only bootstrap. Public WMP2 uses
             # its first H.264 packet (capture_us=0) for the same barrier.
-            placeholder_bootstrap = (video.enabled and not platform
+            placeholder_bootstrap = (video.enabled and not platform and not direct_json
                                      and (getattr(live, 'choosing_bean', False)
                                           or getattr(live, 'selected_bean', None) is None))
             placeholder_bytes = _warmup_jpeg() if placeholder_bootstrap else None
             placeholder_jpeg = (base64.b64encode(placeholder_bytes).decode()
                                 if placeholder_bytes is not None else None)
-            gate = GuidanceGate()
+            gate = GuidanceGate(filter_replies=os.getenv('COFFEE_FILTER_REPLIES', '1') != '0')
             interruptions = PlaybackInterruption()
             browser_write_lock = asyncio.Lock()
 
@@ -4508,7 +4539,7 @@ async def serve(ws, live, check):
             milestone('coffee.upstream.opened', started,
                       connect_ms=elapsed(started, upstream_connect_started),
                       **({'platform_session_id': ticket.session_id} if pending.provider == _PLATFORM_PROVIDER
-                         else {'direct_endpoint': pending.endpoint} if direct_wmp2 else {}))
+                         else {'direct_endpoint': pending.endpoint} if direct_wmp2 or direct_json else {}))
 
             async def send_browser(raw):
                 async with browser_write_lock:
@@ -4711,6 +4742,10 @@ async def serve(ws, live, check):
                         raise ValueError('Unexpected Omni downlink')
                     event = json.loads(raw)
                     kind = event.get('type')
+                    if kind == 'input_audio_transcription.updated':
+                        await send_browser(raw)
+                        last_seen = received
+                        continue
                     notice = _platform_notice(event) if platform else None
                     if notice is not None:
                         # The platform sends a structured notice immediately
@@ -4907,7 +4942,7 @@ async def serve(ws, live, check):
                             audio_gate_reopened = False
                             ready = (not video.enabled or video_enable_requested
                                      or (defer_video and not video_activation_sent))
-                        if not platform or ready:
+                        if (not platform and not direct_json) or ready:
                             await greeting.maybe_start()
                     elif kind == 'session.ready':
                         if platform:
@@ -4928,7 +4963,7 @@ async def serve(ws, live, check):
                         if audio_ready:
                             audio_gate_closed_at = None
                             audio_gate_reopened = False
-                        if platform and ready:
+                        if ready:
                             await greeting.maybe_start()
                     elif kind == 'input_audio_transcription.committed':
                         committed_text = (
@@ -4980,7 +5015,7 @@ async def serve(ws, live, check):
                     source = source_key(event) or gate.responses.get(response_id)
                     turn = (current.get('turn') if brew is not None and source and source == current.get('key')
                             and current.get('connection') is marker else None)
-                    if kind == 'input_audio_transcription.committed' and turn == 'omni:' + str(event.get('item_id')):
+                    if gate.filter_replies and kind == 'input_audio_transcription.committed' and turn == 'omni:' + str(event.get('item_id')):
                         await send_browser(json.dumps({'type': 'coffee.reply.pending', 'turn': turn,
                                                        'text': stage_reply_fallback(live, current['text'])}, ensure_ascii=False))
                     allowed = gate.allow(live, event)

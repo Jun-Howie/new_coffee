@@ -236,7 +236,7 @@ async def rtc_token(identifier:str,request:Request,response:Response):
             response.headers['Cache-Control']='no-store'
             return relay.issue({'value':'','expires_at':int(time.time())+rtc_relay.HANDLE_SECONDS,
                                 'session_id':f'direct-{live.id}'},
-                               direct_url,epoch,rtc_omni._DIRECT_WMP2_PROVIDER)
+                               direct_url,epoch,rtc_omni._DIRECT_JSON_PROVIDER if rtc_omni.direct_json_media() else rtc_omni._DIRECT_WMP2_PROVIDER)
         try:
             ticket=await omni_platform.fetch_client_secret()
         except omni_platform.TicketError as error:
@@ -808,6 +808,9 @@ class Live:
             if self.first_pour_source_t is None:self.first_pour_source_t=coach.clock
         else:
             coach.pour_started=None
+        if phase==Phase.DRAIN and previous!=Phase.DRAIN:
+            coach.drain_deadline=coach.clock+coach.recipe.drawdown_seconds
+            coach.timed_completion=False
         if phase==Phase.WAIT:
             remaining=projection.get('remaining')
             if remaining is not None:
@@ -843,6 +846,32 @@ class Live:
         self.log('omni-visual.jsonl',{'phase':phase.value,'received_at':time.time(),**projection})
         await self.publish()
 
+    def schedule_stage_timer(self, state):
+        timer = state.get('timer')
+        key = (self.epoch, id(self.coach), timer['key'], timer['deadline']) if timer else None
+        if key == getattr(self, '_stage_timer_key', None):
+            return
+        previous = getattr(self, '_stage_timer_task', None)
+        if previous and previous is not asyncio.current_task():
+            previous.cancel()
+        self._stage_timer_key = key
+        self._stage_timer_task = None
+        if not timer:
+            return
+
+        async def expire():
+            await asyncio.sleep(max(0., timer['deadline'] - state['clock']))
+            if self.active and self._stage_timer_key == key and self.epoch == key[0] and id(self.coach) == key[1]:
+                self.coach.clock = max(self.coach.clock, timer['deadline'])
+                self.coach.release_bloom(self.coach.clock)
+                self.coach.release_drawdown_reminder(self.coach.clock)
+                await self.publish()
+
+        task = asyncio.create_task(expire())
+        self._stage_timer_task = task
+        self.audio_tasks.add(task)
+        task.add_done_callback(self.audio_tasks.discard)
+
     async def publish(self):
         if self.preview_only:return
         if self.choosing_bean:
@@ -860,6 +889,7 @@ class Live:
         if self.bean_selected_pending:state['bean_selection_opening']=self.bean_opening
         state['observation_age']=max(0.,self.coach.clock-self.coach.last_observed) if self.coach.last_observed>=0 else None
         if self.omni_stage:
+            self.schedule_stage_timer(state)
             state['visual_source']='omni_resident'
             state['next_action']=next_visual_action(self.coach)
             state['omni_workflow_paused']=self.omni_workflow_paused
@@ -869,7 +899,13 @@ class Live:
             state['rtc_progress']=None
         await self.send({'type':'state','state':state,'stats':self.stats})
         for event in events:
+            if self.omni_stage and event.key=='next_pour' and event.payload.get('reason')=='bloom_timer_elapsed':
+                self.omni_preparation_override=self.coach.phase.value
             if event.kind=='speech' and self.voice_transport=='rtc':
+                if self.omni_stage and 'timer_deadline' in event.payload and self.coach.reminder_valid(event):
+                    await self.send({'type':'workflow_voice_fallback','id':f'{self.epoch}:{event.key}:{event.t}',
+                                     'phase':event.phase,'session':self.id,'epoch':self.epoch,'text':event.text})
+                    self.log('events.jsonl',event.dict())
                 continue
             self.log('events.jsonl',event.dict())
             await self.send({'type':'event','event':event.dict()})
@@ -986,6 +1022,7 @@ class Live:
                     # the user already started. It does not infer a physical step.
                     self.coach.clock=max(self.coach.clock,t)
                     self.coach.release_bloom(t)
+                    self.coach.release_drawdown_reminder(t)
                 elif not self.resume_needs_confirmation:self.coach.start(0.);self.coach.tick(t)
                 await self.publish()
             elif kind=='brew_timing':self.record_brew_timing(value)
@@ -995,9 +1032,10 @@ class Live:
             elif kind=='manual':
                 action=str(value.get('action'))
                 try:
+                    previous=(self.coach.phase,self.coach.pour_count)
                     self.coach.manual(action,self.last_tick)
                     if action in ('resume_observation','prepared','first_done','second_done','finish'):self.resume_needs_confirmation=False
-                    if self.omni_stage and action=='grounds_added':
+                    if self.omni_stage and previous!=(self.coach.phase,self.coach.pour_count):
                         self.omni_preparation_override=self.coach.phase.value
                         self.omni_visual=None
                 except ValueError:
@@ -1195,7 +1233,9 @@ async def http_start(request:Request):
             asyncio.create_task(omni_platform.prewarm_connection())
         opening=bean_dialogue.OPENING if experience else bridge.live.bean_opening
         rtc_session_config={'videoEnabled':bridge.live.omni_video}
-        if bridge.live.omni_video and bridge.live.omni_stage and bridge.live.choosing_bean:
+        if rtc_omni.direct_json_media():
+            rtc_session_config['mediaProtocol']='json'
+        elif bridge.live.omni_video and bridge.live.omni_stage and bridge.live.choosing_bean:
             rtc_session_config['deferVideoUntilBean']=True
         result['rtc']={'sessionConfig':rtc_session_config,'mode':'omni'}
         if opening:

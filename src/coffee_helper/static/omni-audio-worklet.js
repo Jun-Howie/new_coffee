@@ -1,7 +1,8 @@
 /* Duplex audio on the audio thread: actual output -> reference, continuous mic. */
 class DuplexAudio extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
+    this.serverInterrupts = options?.processorOptions?.serverInterrupts === true;
     this.units = new Map(); this.order = []; this.acks = new Map();
     this.active = false; this.captureSamples = 0; this.packetSize = 320;
     this.outputGain = 1;
@@ -225,7 +226,7 @@ class DuplexAudio extends AudioWorkletProcessor {
       const value = this.active ? this.render((currentFrame + i + 1) / sampleRate) * this.outputGain : 0;
       output[i] = value;
       if (!this.active) continue;
-      this.inspectSpeech(input ? input[i] : 0);
+      if (!this.serverInterrupts) this.inspectSpeech(input ? input[i] : 0);
       this.historyMic[this.write] = input ? input[i] : 0; this.historyRef[this.write] = value;
       let mic = 0, reference = 0;
       for (let k = 0; k < this.taps.length; k++) {

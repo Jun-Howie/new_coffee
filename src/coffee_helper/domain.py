@@ -401,6 +401,14 @@ class Coach:
             self.transition(Phase.NEXT,'bloom_timer_elapsed')
             self.say(self.readiness_key('ready'),priority=1,evidence_t=self.deadline,timer_deadline=self.deadline)
 
+    def release_drawdown_reminder(self,t):
+        if self.phase==Phase.DRAIN and self.drain_deadline is not None and t>=self.drain_deadline and not self.timed_completion and not self.resume_pending:
+            self.timed_completion=True
+            # This is an anticipatory message, NOT physical completion.
+            self.say('done_timer',priority=2,evidence_t=self.drain_deadline,timer_deadline=self.drain_deadline)
+            return True
+        return False
+
     def tick(self,t):
         if not math.isfinite(t) or t < self.clock:return []
         start=len(self.events);self.clock=t
@@ -411,11 +419,7 @@ class Coach:
             self.saved_drain_deadline=None;self.resume_suspected_at=None
             self._event('timer','drawdown_suspicion_expired')
         self.release_bloom(t)
-        if self.phase==Phase.DRAIN and self.drain_deadline is not None and t>=self.drain_deadline and not self.timed_completion:
-            self.timed_completion=True
-            # This is an anticipatory message, NOT physical completion.
-            self.say('done_timer',priority=2,evidence_t=self.drain_deadline,timer_deadline=self.drain_deadline)
-            return self.events[start:]
+        if self.release_drawdown_reminder(t):return self.events[start:]
         if self.phase==Phase.DONE:return self.events[start:]
         if t-self.last_visible>7 and self.phase!=Phase.ACQUIRE:
             self.transport_stale=True
