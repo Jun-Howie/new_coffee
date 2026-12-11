@@ -319,18 +319,11 @@ for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
   assert.equal(source.includes('speechSynthesis'), false);
   assert.equal(source.includes('SpeechSynthesisUtterance'), false);
   assert.equal(existsSync(new URL('../src/coffee_helper/static/stage-reply.js', import.meta.url)), false);
-  assert.ok(source.includes('bean.productName'));
-  assert.ok(source.includes('bean.productNameEn'));
-  assert.ok(source.includes('bean.originEn'));
-  assert.ok(source.includes('bean.processEn'));
-  assert.ok(source.includes('bean.producerLabel'));
-  assert.ok(source.includes('bean.producer'));
-  assert.ok(source.includes('bean.variety'));
-  assert.ok(source.includes('bean.altitude'));
-  assert.ok(source.includes('bean.roastLevel'));
-  assert.ok(source.includes('bean.roastLevelEn'));
-  assert.ok(source.includes('bean.description'));
-  assert.ok(source.includes("description.className='bean-card-description'"));
+  assert.ok(source.includes('bean.name'));
+  assert.ok(source.includes('bean.tastingNotes'));
+  assert.ok(source.includes("notes.className='bean-card-notes'"));
+  assert.equal(source.includes('bean-card-fields'), false);
+  assert.equal(source.includes('bean-card-description'), false);
   assert.equal(source.includes("title.textContent='品名｜'+bean.name"), false);
   assert.deepEqual(beans.map(bean => bean.id), [
     'ethiopia_bensa_washed_74158',

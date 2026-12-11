@@ -14,7 +14,7 @@ const evidenceLabels = {
   user_reported: '用户确认',
 };
 
-export function createStageLiveView(document, location) {
+export function createStageLiveView(document, location, options = {}) {
   if (location.pathname !== '/stage' || new URLSearchParams(location.search).get('demo') === '1') return null;
   const host = document.getElementById('brewDemo');
   const button = document.getElementById('start');
@@ -117,7 +117,12 @@ export function createStageLiveView(document, location) {
   fullscreenNotice.id = 'stageFullscreenNotice';
   fullscreenNotice.setAttribute('role', 'status');
   fullscreenNotice.hidden = true;
-  shell.append(fullscreen, fullscreenNotice);
+  const spotlight = createBeanSpotlight(document, {
+    holdMs: options.spotlightHoldMs ?? 1600,
+    fallbackMs: options.spotlightFallbackMs ?? 15000,
+    maxMs: options.spotlightMaxMs ?? 45000,
+  });
+  shell.append(fullscreen, fullscreenNotice, spotlight.element);
   document.addEventListener?.('fullscreenchange', () => {
     fullscreen.textContent = document.fullscreenElement === shell ? '退出全屏' : '全屏';
     fullscreenNotice.hidden = true;
@@ -146,8 +151,9 @@ export function createStageLiveView(document, location) {
   let state = {canStart: false, active: false, starting: false};
   let message = '';
   let voiceStatus = 'idle';
-  let panelOpen = true;
-  let wasActive = false;
+  let panelOpen = false;
+  let currentPhase = null;
+  let wasChoosingBean = false;
   const needsRecovery = () => state.active && ['failed', 'paused'].includes(voiceStatus);
   function applyPanel() {
     toggle.setAttribute('aria-expanded', String(panelOpen));
@@ -201,8 +207,9 @@ export function createStageLiveView(document, location) {
     notice.textContent = paused
       ? '视觉引导已暂停，进度已保留。可对小熊说“重新开始”。'
       : message || modelMessage;
-    if (state.active && !wasActive) panelOpen = true;
-    wasActive = !!state.active;
+    const isChoosing = Boolean(state.choosingBean);
+    if (!state.active || (!wasChoosingBean && isChoosing)) spotlight.hide();
+    wasChoosingBean = isChoosing;
     applyPanel();
   }
   const observer = new MutationObserver(render);
@@ -212,15 +219,206 @@ export function createStageLiveView(document, location) {
     autoArchive,
     render(next) {
       state = next;
-      if (!state.active) progress.update(null);
+      if (!state.active) {
+        currentPhase = null;
+        progress.update(null);
+      }
       render();
     },
-    progress(value) { progress.update(state.active ? value : null); },
+    progress(value) {
+      currentPhase = state.active ? (value?.phase ?? null) : null;
+      progress.update(state.active ? value : null);
+      spotlight.onProgress(state.active ? value : null);
+    },
     notice(text) { message = text; render(); },
-    voiceStatus(value) { voiceStatus = value; render(); },
+    voiceStatus(value) {
+      voiceStatus = value;
+      spotlight.onVoiceStatus(value);
+      render();
+    },
+    showBeanSpotlight(bean) {
+      spotlight.show(bean, {voiceStatus, phase: currentPhase});
+    },
+    hideBeanSpotlight() {
+      spotlight.hide();
+    },
     needsRecovery,
     modelReady: () => host.dataset.modelStatus === 'ready',
   };
+}
+
+function createBeanSpotlight(document, {holdMs = 1600, fallbackMs = 15000, maxMs = 45000} = {}) {
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  const bilingual = (primary, english) => [clean(primary), clean(english)].filter(Boolean).join(' · ');
+  const clearChildren = node => {
+    if (typeof node.replaceChildren === 'function') node.replaceChildren();
+    else while (node.children?.length) node.children.pop();
+  };
+
+  const element = document.createElement('aside');
+  element.id = 'stageBeanSpotlight';
+  element.className = 'stage-bean-spotlight';
+  element.setAttribute('role', 'region');
+  element.setAttribute('aria-label', '所选咖啡豆详情');
+  element.dataset.open = 'false';
+  element.hidden = true;
+
+  const header = document.createElement('div');
+  header.className = 'stage-bean-spotlight-header';
+  const badge = document.createElement('span');
+  badge.className = 'stage-bean-spotlight-badge';
+  badge.textContent = '本次选豆';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'stage-bean-spotlight-close';
+  close.textContent = '×';
+  close.setAttribute('type', 'button');
+  close.setAttribute('aria-label', '关闭豆卡');
+  header.append(badge, close);
+
+  const title = document.createElement('h3');
+  title.className = 'stage-bean-spotlight-title';
+  const subtitle = document.createElement('p');
+  subtitle.className = 'stage-bean-spotlight-subtitle';
+  const flavors = document.createElement('div');
+  flavors.className = 'stage-bean-spotlight-flavors';
+  const meta = document.createElement('dl');
+  meta.className = 'stage-bean-spotlight-meta';
+  const description = document.createElement('p');
+  description.className = 'stage-bean-spotlight-description';
+  element.append(header, title, subtitle, flavors, meta, description);
+
+  let open = false;
+  let speechSeen = false;
+  let allowedPhases = new Set(['acquire', 'dripper']);
+  let holdTimer = null;
+  let fallbackTimer = null;
+  let maxTimer = null;
+
+  function clearTimers() {
+    if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
+    if (fallbackTimer !== null) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+    if (maxTimer !== null) { clearTimeout(maxTimer); maxTimer = null; }
+  }
+
+  function hide() {
+    clearTimers();
+    open = false;
+    speechSeen = false;
+    element.dataset.open = 'false';
+    element.hidden = true;
+  }
+
+  function addMetaRow(label, value) {
+    if (!value) return;
+    const row = document.createElement('div');
+    row.className = 'stage-bean-meta-row';
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    row.append(dt, dd);
+    meta.append(row);
+  }
+
+  function show(bean, {voiceStatus = 'idle', phase = null} = {}) {
+    if (!bean || typeof bean.name !== 'string' || !bean.name.trim()) return;
+    clearTimers();
+    element.dataset.beanId = clean(bean.id);
+    title.textContent = clean(bean.name);
+
+    const sub = bilingual(bean.productName, bean.productNameEn);
+    subtitle.textContent = sub;
+    subtitle.hidden = !sub;
+
+    clearChildren(flavors);
+    const notes = Array.isArray(bean.tastingNotes) ? bean.tastingNotes.map(clean).filter(Boolean) : [];
+    if (notes.length) {
+      const label = document.createElement('span');
+      label.className = 'stage-bean-flavor-label';
+      label.textContent = '风味';
+      flavors.append(label);
+      for (const note of notes) {
+        const tag = document.createElement('span');
+        tag.className = 'stage-bean-flavor-tag';
+        tag.textContent = note;
+        flavors.append(tag);
+      }
+      flavors.hidden = false;
+    } else {
+      flavors.hidden = true;
+    }
+
+    clearChildren(meta);
+    const originZh = [clean(bean.origin), clean(bean.region)].filter(Boolean).join('，');
+    addMetaRow('产地', [originZh, clean(bean.originEn)].filter(Boolean).join(' · '));
+    addMetaRow('处理法', bilingual(bean.process, bean.processEn));
+    addMetaRow(clean(bean.producerLabel) || '处理站/庄园', bilingual(bean.producer, bean.producerEn));
+    addMetaRow('品种', bilingual(bean.variety, bean.varietyEn));
+    addMetaRow('海拔', clean(bean.altitude));
+    addMetaRow('烘焙度', bilingual(bean.roastLevel, bean.roastLevelEn));
+    if (bean.brewRecipe && typeof bean.brewRecipe === 'object') {
+      const r = bean.brewRecipe;
+      const parts = [
+        r.doseGrams ? `${r.doseGrams}g${clean(r.grind) ? ' ' + clean(r.grind) : ''}` : '',
+        r.waterTemperatureC ? `${r.waterTemperatureC}°C` : '',
+        r.totalWaterGrams ? `${r.totalWaterGrams}g${r.pourCount ? `（${r.pourCount}段注水）` : ''}` : '',
+      ].filter(Boolean);
+      addMetaRow('冲煮方案', parts.join(' · '));
+    }
+    meta.hidden = !meta.children.length;
+
+    const desc = clean(bean.description);
+    description.textContent = desc;
+    description.hidden = !desc;
+
+    open = true;
+    speechSeen = voiceStatus === 'speaking';
+    allowedPhases = (!phase || phase === 'choose_bean' || phase === 'acquire' || phase === 'dripper')
+      ? new Set(['acquire', 'dripper'])
+      : new Set([phase]);
+    element.dataset.open = 'true';
+    element.hidden = false;
+
+    if (!speechSeen && fallbackMs > 0) {
+      fallbackTimer = setTimeout(hide, fallbackMs);
+    }
+    if (maxMs > 0) {
+      maxTimer = setTimeout(hide, maxMs);
+    }
+  }
+
+  function onVoiceStatus(status) {
+    if (!open) return;
+    if (status === 'speaking') {
+      speechSeen = true;
+      if (fallbackTimer !== null) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+      if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
+      return;
+    }
+    if (speechSeen && holdTimer === null) {
+      holdTimer = setTimeout(hide, holdMs);
+    }
+  }
+
+  function onProgress(value) {
+    if (!open || !value) return;
+    const phase = value.phase;
+    if (value.choosing_bean === true || phase === 'choose_bean') {
+      hide();
+      return;
+    }
+    if (phase && !allowedPhases.has(phase)) {
+      hide();
+    }
+  }
+
+  close.addEventListener?.('click', event => {
+    event.stopPropagation?.();
+    hide();
+  });
+
+  return {element, show, hide, onVoiceStatus, onProgress};
 }
 
 function createBrewProgress(document) {

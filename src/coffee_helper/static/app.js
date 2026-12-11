@@ -1,6 +1,8 @@
 let selectedBeanId=null,beanSelectedAt=null,brewTimingSent=false,completedBrewTiming=null;
 let beanSelectionRevision=0,beanChangeAllowed=false,authoritativeBean=null,lastBeanCardReceipt=null;
 let choosingBean=false,beanActivation=null,experienceStartedAt=null,experienceReady=null,lateRecordingReleases=[];
+const beansById=new Map();
+function resolveBean(bean){return bean&&typeof bean.id==='string'&&beansById.has(bean.id)?{...beansById.get(bean.id),...bean}:bean;}
 import {createBrewGuide} from './brew-guide.js';
 import {completionTiming} from './brew-timing.js';
 import {RecordingLibrary} from './recording.js';
@@ -166,32 +168,17 @@ function reportBeanCard(bean, revision){
 }
 async function loadBeans() {
   const {beans}=await api('/api/beans');
+  beansById.clear();
   for(const bean of beans){
+    beansById.set(bean.id,bean);
     const button=document.createElement('button');
     button.type='button';button.className='bean-option';button.dataset.beanId=bean.id;
-    if(typeof bean.description==='string'&&bean.description.trim())button.title=bean.description.trim();
     const clean=value=>typeof value==='string'?value.trim():'';
-    const bilingual=(primary,english)=>[clean(primary),clean(english)].filter(Boolean).join(' · ');
     const title=document.createElement('strong');title.textContent=clean(bean.name);
-    const fields=document.createElement('span');fields.className='bean-card-fields';
-    const addField=(label,value)=>{
-      if(!value)return;
-      const field=document.createElement('span');field.className='bean-card-field';field.textContent=`${label}｜${value}`;
-      fields.append(field);
-    };
-    addField('品名',bilingual(bean.productName,bean.productNameEn));
-    const originZh=[clean(bean.origin),clean(bean.region)].filter(Boolean).join('，');
-    addField('产地',[originZh,clean(bean.originEn)].filter(Boolean).join(' · '));
-    addField('处理法',bilingual(bean.process,bean.processEn));
-    addField(clean(bean.producerLabel)||'处理站/庄园',bilingual(bean.producer,bean.producerEn));
-    addField('品种',bilingual(bean.variety,bean.varietyEn));
-    addField('海拔',clean(bean.altitude));
-    addField('烘焙度',bilingual(bean.roastLevel,bean.roastLevelEn));
+    const flavorText=Array.isArray(bean.tastingNotes)?bean.tastingNotes.map(clean).filter(Boolean).join(' · '):'';
     const notes=document.createElement('span');notes.className='bean-card-notes';
-    notes.textContent='风味｜'+(Array.isArray(bean.tastingNotes)?bean.tastingNotes.map(clean).filter(Boolean).join(' · '):'');
-    const description=document.createElement('span');description.className='bean-card-description';
-    description.textContent=clean(bean.description);
-    button.append(title,fields,notes,description);
+    if(flavorText)notes.textContent='风味｜'+flavorText;
+    button.append(title,...(flavorText?[notes]:[]));
     button.onclick=()=>{
       if(choosingBean&&active&&!starting&&!stopping&&!beanActivation){
         globalThis._pageChoseBean=true;
@@ -452,9 +439,11 @@ function syncExperienceBean(bean,meta={}){
      !Number.isInteger(revision)||revision<beanSelectionRevision)return false;
   if(authoritativeBean&&revision===beanSelectionRevision&&bean.id!==authoritativeBean.id)return false;
   if(![...$('beanOptions').querySelectorAll('button')].some(button=>button.dataset.beanId===bean.id))return false;
+  const previousId=authoritativeBean?.id;
   beanSelectionRevision=revision;authoritativeBean=bean;
   selectedBeanId=bean.id;$('beanSelection').textContent='已选 '+bean.name;
   renderBeanSelection();
+  if(previousId&&previousId!==bean.id)stageLive?.showBeanSpotlight?.(resolveBean(bean));
   return true;
 }
 function acceptExperienceBean(bean,meta={}){
@@ -468,6 +457,7 @@ function acceptExperienceBean(bean,meta={}){
   beanSelectionRevision=Number.isInteger(meta.revision??meta.bean_selection_revision)?(meta.revision??meta.bean_selection_revision):0;authoritativeBean=bean;
   selectedBeanId=bean.id;beanSelectedAt=performance.now();brewTimingSent=false;$('brewElapsed').hidden=true;
   $('beanSelection').textContent='已选 '+bean.name;
+  stageLive?.showBeanSpotlight?.(resolveBean(bean));
   rtc.noteBeanSelected?.({bean,session:sessionId,source,opening:meta.opening,
     covers_action:meta?.covers_action??(source==='voice'?'place_dripper':null)});
   beanActivation=(async()=>{
@@ -591,6 +581,7 @@ function applyCupRestart(m){
   beanSelectedAt=m.bean?performance.now():null;brewTimingSent=false;$('brewElapsed').hidden=true;
   if(m.choosing_bean||!m.bean){
     choosingBean=true;authoritativeBean=null;selectedBeanId='';
+    stageLive?.hideBeanSpotlight?.();
     $('beanSelection').textContent='等待语音选豆';$('liveBadge').textContent='● 语音选豆';
     $('phase').textContent='语音选豆';$('message').textContent='请说出想喝的豆名，也可以点选豆卡。';
     guide?.setStageState?.({phase:'choose_bean',choosing_bean:true},{active:true});
@@ -599,6 +590,7 @@ function applyCupRestart(m){
   }
   choosingBean=false;authoritativeBean=m.bean;selectedBeanId=m.bean.id;
   $('beanSelection').textContent='已选 '+m.bean.name;
+  stageLive?.showBeanSpotlight?.(resolveBean(m.bean));
   guide?.update?.({phase:'acquire',choosing_bean:false,bean_id:m.bean.id},{active:true,interrupted:connectionInterrupted});
   renderBeanSelection();
   if(typeof reportBeanCard==='function')reportBeanCard(m.bean, m.revision);

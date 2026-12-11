@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import {createStageLiveView} from '../src/coffee_helper/static/stage-live.js';
 import {createStageCompositeCapture} from '../src/coffee_helper/static/recording.js';
 
-function fixture(pathname = '/stage', hostname = 'example.com') {
+function fixture(pathname = '/stage', hostname = 'example.com', options = {}) {
   let changed;
   globalThis.MutationObserver = class {
     constructor(callback) { changed = callback; }
@@ -56,7 +56,7 @@ function fixture(pathname = '/stage', hostname = 'example.com') {
       return elements.get(id);
     },
   };
-  return {view: createStageLiveView(document, {pathname, hostname, search: ''}), document, elements,
+  return {view: createStageLiveView(document, {pathname, hostname, search: ''}, options), document, elements,
     modelStatus(status) {elements.get('brewDemo').dataset.modelStatus = status; changed();},
     ready() {this.modelStatus('ready');}};
 }
@@ -170,32 +170,33 @@ test('floating panel toggles and keeps the live camera controls mounted', () => 
   assert.equal(toggle.id, 'stagePanelToggle');
   assert.equal(panel.id, 'stageFloatingPanel');
   assert.equal(toggle.getAttribute('aria-controls'), 'stageFloatingPanel');
-  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(toggle.textContent, '收起面板');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '控制面板');
   assert.equal(panel.getAttribute('role'), 'complementary');
-  assert.equal(panel.dataset.open, 'true');
-  assert.equal(panel.hidden, false);
-  assert.equal(panel.classList.contains('is-collapsed'), false);
+  assert.equal(panel.dataset.open, 'false');
+  assert.equal(panel.hidden, false, 'collapsing must not display:none the live camera');
+  assert.equal(panel.classList.contains('is-collapsed'), true);
   for (const id of ['video', 'empty', 'roiPicker', 'roiControls', 'stop', 'voiceMute', 'beanOptions', 'phase', 'timer', 'liveBadge', 'beanSelection', 'voiceQuestion', 'voiceAnswer', 'manual', 'visualHealth', 'brewConfirmation'])
     assert.equal(contains(panel, f.elements.get(id)), true, id);
   assert.equal(f.elements.get('roiControls').hidden, true);
   toggle.click();
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(toggle.textContent, '控制面板');
-  assert.equal(panel.dataset.open, 'false');
-  assert.equal(panel.classList.contains('is-collapsed'), true);
-  assert.equal(panel.hidden, false, 'collapsing must not display:none the live camera');
-  assert.equal(contains(panel, f.elements.get('video')), true);
-  toggle.click();
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.textContent, '收起面板');
   assert.equal(panel.dataset.open, 'true');
   assert.equal(panel.classList.contains('is-collapsed'), false);
+  assert.equal(contains(panel, f.elements.get('video')), true);
   panel.children[0].children[1].click();
   assert.equal(panel.dataset.open, 'false');
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '控制面板');
+  assert.equal(panel.classList.contains('is-collapsed'), true);
   f.view.render({canStart: true, active: true, starting: false});
-  assert.equal(panel.dataset.open, 'true', 'entering the live session shows the panel');
+  assert.equal(panel.dataset.open, 'false', 'entering the live session keeps the panel closed by default');
   assert.equal(f.elements.get('roiControls').hidden, false);
+  toggle.click();
+  assert.equal(panel.dataset.open, 'true');
+  f.view.render({canStart: true, active: true, starting: false});
+  assert.equal(panel.dataset.open, 'true', 'a later render keeps an opened panel open');
   toggle.click();
   f.view.render({canStart: true, active: true, starting: false});
   assert.equal(panel.dataset.open, 'false', 'a later render keeps a collapsed panel collapsed');
@@ -257,7 +258,9 @@ test('floating panel stays in the viewport when dragged or resized', t => {
     else globalThis.ResizeObserver = originalResizeObserver;
   });
   const {document} = fixture();
+  const toggle = document.body.children[0].children[3];
   const panel = document.body.children[0].children[4];
+  toggle.click();
   const header = panel.children[0];
   const close = header.children[1];
   let height = 200;
@@ -395,4 +398,88 @@ test('stage composite capture records 3D stage, camera ROI, brew progress, and s
   assert.equal(clearedTimer, true);
   assert.equal(stoppedMirror, true);
   assert.equal(stoppedOut, true);
+});
+
+function collectText(node) {
+  if (!node || node.hidden) return '';
+  return [node.textContent || '', ...(node.children || []).map(collectText)].filter(Boolean).join(' ');
+}
+
+test('selected bean pops up full bean card during voice introduction and closes afterwards', async () => {
+  const f = fixture('/stage', '127.0.0.1', {spotlightHoldMs: 30, spotlightFallbackMs: 120, spotlightMaxMs: 400});
+  const shell = f.document.body.children[0];
+  const spotlight = shell.children.find(node => node.id === 'stageBeanSpotlight');
+  assert.ok(spotlight, 'spotlight element is mounted');
+  assert.equal(spotlight.hidden, true);
+  assert.equal(spotlight.dataset.open, 'false');
+
+  const sampleBean = {
+    id: 'ethiopia_bensa_washed_74158',
+    name: '柑橘绿茶',
+    productName: '水洗埃塞俄比亚',
+    productNameEn: 'Washed Ethiopia',
+    tastingNotes: ['柑橘', '柚子', '绿茶'],
+    origin: '埃塞俄比亚',
+    region: '西达摩省，班莎镇',
+    originEn: 'Ethiopia Sidama Bensa',
+    process: '水洗处理',
+    processEn: 'Washed process',
+    producerLabel: '处理站',
+    producer: '邦比处理站',
+    producerEn: 'Bombe Station',
+    variety: '74158',
+    altitude: '2000m+',
+    roastLevel: '浅烘焙',
+    roastLevelEn: 'Light roasted',
+    description: '传统水洗埃塞俄比亚，整体酸质明亮干净清爽。',
+    brewRecipe: {doseGrams: 15, grind: '细研磨', waterTemperatureC: 90, totalWaterGrams: 240, pourCount: 3},
+  };
+
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: true});
+  f.view.showBeanSpotlight(sampleBean);
+  // Synchronous render while beanActivation is in flight (choosingBean still true) must not dismiss it.
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: true});
+  assert.equal(spotlight.hidden, false);
+  assert.equal(spotlight.dataset.open, 'true');
+  assert.equal(spotlight.dataset.beanId, sampleBean.id);
+
+  f.view.render({canStart: true, active: true, starting: false, choosingBean: false});
+  assert.equal(spotlight.hidden, false);
+  const rendered = collectText(spotlight);
+  for (const expected of ['柑橘绿茶', '水洗埃塞俄比亚', 'Washed Ethiopia', '柑橘', '柚子', '绿茶', '埃塞俄比亚', '水洗处理', '邦比处理站', '74158', '2000m+', '浅烘焙', '传统水洗埃塞俄比亚']) {
+    assert.ok(rendered.includes(expected), `spotlight renders ${expected}`);
+  }
+
+  // Voice introduction starts and camera transitions acquire -> dripper: card stays open.
+  f.view.voiceStatus('speaking');
+  f.view.progress({phase: 'acquire'});
+  f.view.progress({phase: 'dripper'});
+  assert.equal(spotlight.hidden, false);
+
+  // Brief inter-sentence pause (< spotlightHoldMs) keeps card open seamlessly.
+  f.view.voiceStatus('connected');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  f.view.voiceStatus('speaking');
+  assert.equal(spotlight.hidden, false);
+
+  // Once voice introduction finishes and stays silent past spotlightHoldMs, card closes automatically.
+  f.view.voiceStatus('connected');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(spotlight.hidden, true);
+  assert.equal(spotlight.dataset.open, 'false');
+
+  // Advancing past step 1 (phase: paper) closes an open card immediately.
+  f.view.showBeanSpotlight(sampleBean);
+  assert.equal(spotlight.hidden, false);
+  f.view.progress({phase: 'paper'});
+  assert.equal(spotlight.hidden, true);
+
+  // Manual close button closes the card immediately.
+  f.view.progress({phase: 'acquire'});
+  f.view.showBeanSpotlight(sampleBean);
+  assert.equal(spotlight.hidden, false);
+  const closeBtn = spotlight.children[0].children[1];
+  closeBtn.click();
+  assert.equal(spotlight.hidden, true);
+  assert.equal(spotlight.dataset.open, 'false');
 });
