@@ -1663,12 +1663,12 @@ def test_idle_checkin_pauses_brew_prompts_after_5s_and_confirms_paper_and_rinse(
         # Prime phase tracking at t=100
         await checkin.tick(ready=True, greeting_clear=True)
         assert checkin.state == 'idle'
-        # At 4.5s silence -> still idle
-        now[0] = 104.5
+        # At 2.5s silence -> still idle
+        now[0] = 102.5
         await checkin.tick(ready=True, greeting_clear=True)
         assert checkin.state == 'idle'
-        # At 5.1s silence -> pauses brew workflow first
-        now[0] = 105.1
+        # At 3.1s silence -> pauses brew workflow first (3s progress check)
+        now[0] = 103.1
         await checkin.tick(ready=True, greeting_clear=True)
         assert checkin.state == 'pausing_brew'
         assert sent[-1]['type'] == 'workflow.pause'
@@ -2188,13 +2188,13 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
     async def run_timer():
         await checkin.observe({'type': 'session.ready'})
         await checkin.tick(ready=True, greeting_clear=True)
-        now[0] = 603.0
+        now[0] = 602.0
         await checkin.observe({'type': 'response.silence'})
         assert checkin.last_activity_at == 600.0, 'response.silence must not reset activity timer'
-        now[0] = 605.1
+        now[0] = 603.1
         await checkin.tick(ready=True, greeting_clear=True)
         assert sent and sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
-        # Complete first check-in and verify continuous 5s repeat check-ins keep guiding via backend workflow
+        # Complete first check-in and verify continuous 3s repeat check-ins keep guiding via backend workflow
         req1 = sent[-1]['request_id']
         await checkin.observe({'type': 'workflow.result', 'request_id': req1,
                                'result': {'run_id': 'wf-cont-1', 'state': 'running'}})
@@ -2204,7 +2204,7 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
         await checkin.observe({'type': 'workflow.guidance', 'run_id': 'wf-cont-1', 'status': 'delivered'})
         cancel1 = sent[-1]['request_id']
         await checkin.observe({'type': 'workflow.result', 'request_id': cancel1, 'result': {'status': 'cancelled'}})
-        now[0] = 612.1
+        now[0] = 610.1
         await checkin.tick(ready=True, greeting_clear=True)
         assert sent[-1]['type'] == 'workflow.start'
         assert sent[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
@@ -2225,3 +2225,56 @@ def test_fallback_returns_workflow_next_action_and_homophones_normalize():
         assert live._omni_checkin_override == '把15克咖啡粉倒进滤杯并拍平。'
 
     asyncio.run(run_timer())
+
+    # 5. Direct 30235 gateway: workflow.pause error on observation_provider_error dead run still starts 3s check-in,
+    #    and response.tool.call without response_id (with incremented input_revision) gets checkin reply_instruction.
+    sent_30235 = []
+
+    async def send_30235(event):
+        sent_30235.append(event)
+
+    from coffee_helper import omni_brew_workflow
+    coach.phase = Phase.GROUNDS
+    live._omni_pending_workflow_reminder = None
+    live.apply_omni_visual_state = lambda _p: asyncio.sleep(0)
+    live.log = lambda *_a, **_kw: None
+    brew_30235 = omni_brew_workflow.BrewWorkflow(live, send_30235, clock=lambda: now[0], single_node=True)
+    checkin_30235 = rtc_omni.IdleCheckin(live, object(), send_30235, brew=brew_30235, clock=lambda: now[0])
+
+    async def run_30235_fix():
+        now[0] = 700.0
+        await brew_30235.observe({'type': 'session.ready'})
+        await checkin_30235.observe({'type': 'session.ready'})
+        await brew_30235.tick(greeting_done=True, camera_t=1.0)
+        await brew_30235.observe({
+            'type': 'workflow.result', 'request_id': sent_30235[-1]['request_id'],
+            'result': {'workflow_id': 'coffee-live-guide-grounds', 'run_id': 'wf-dead-obs', 'state': 'running'},
+        })
+        await checkin_30235.tick(ready=True, greeting_clear=True)
+        now[0] = 703.1
+        await checkin_30235.tick(ready=True, greeting_clear=True)
+        pause_req = sent_30235[-1]['request_id']
+        assert sent_30235[-1]['type'] == 'workflow.pause'
+        # Upstream returns error because wf-dead-obs already ended via observation_provider_error
+        err_ev = {'type': 'error', 'epoch': 1, 'request_id': pause_req, 'message': 'Run is not active'}
+        await brew_30235.observe(err_ev)
+        await checkin_30235.observe(err_ev)
+        assert sent_30235[-1]['type'] == 'workflow.start'
+        assert sent_30235[-1]['workflow_id'] == rtc_omni.IDLE_CHECKIN_WORKFLOW_ID
+        assert live._omni_checkin_running is True
+
+        gate = rtc_omni.GuidanceGate()
+        conn_obj = object()
+        # Simulate prior user turn having set terminal on (1, 1, 8)
+        gate.terminal[((1, 1, 8), id(conn_obj))] = {'terminal': True, 'reason': 'prior'}
+        gate.allow(live, {'type': 'response.created', 'epoch': 1, 'configuration_revision': 1,
+                          'input_revision': 7, 'response_id': 'workflow-30235-ci'})
+        # 30235 sends response.tool.call without response_id and bumped input_revision=8
+        res = await gate.dispatch_tool(live, {
+            'type': 'response.tool.call', 'epoch': 1, 'configuration_revision': 1,
+            'input_revision': 8, 'call_id': 'tc-1', 'name': 'coffee_state', 'arguments': {},
+        }, connection=conn_obj)
+        assert 'checkin_prompt' in res
+        assert '严禁保持沉默' in res.get('reply_instruction', '')
+
+    asyncio.run(run_30235_fix())

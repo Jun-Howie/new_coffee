@@ -751,6 +751,7 @@ def configuration(live, *, capabilities=None, prefer_pcm16=False,
                 '等待下一步操作期间也可以回答问题。用户插话后回答新问题，不重播上一段介绍。'
                 '只有用户明确报告已经完成时才调用confirm_brew_step。单纯询问不要提交步骤。'
                 '用coffee_state查询当前进度，按工具回执回答；根据明确意图选豆、换豆、退回或演示步骤。'
+                '每次收到进度检查引导工作流时，先静默调用一次coffee_state读取最新进度和checkin_prompt，拿到结果后严禁保持沉默，必须立刻开口用简短一句话引导用户做当前下一步操作。'
                 '选好豆后简短引导当前动作，用户询问器具时再介绍。本杯配方：'
                 + recipe_prompt + '。豆单：' + menu
             ),
@@ -780,9 +781,9 @@ def greeting_workflow():
 
 
 IDLE_CHECKIN_WORKFLOW_ID = 'coffee-idle-checkin'
-IDLE_CHECKIN_SECONDS = 5.0
-IDLE_CHECKIN_REPEAT_SECONDS = 5.0
-IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 5.0
+IDLE_CHECKIN_SECONDS = 3.0
+IDLE_CHECKIN_REPEAT_SECONDS = 3.0
+IDLE_CHECKIN_OTHER_REPEAT_SECONDS = 3.0
 IDLE_DONE_ANNOUNCE_DELAY_SECONDS = 0.8
 _VISUAL_UNCERTAIN_PHASES = frozenset({'paper', 'rinse'})
 _CHECKIN_PREP_ACTIONS = {
@@ -819,16 +820,15 @@ def _step_already_completed(live, action, round_number=None):
 
 
 def idle_checkin_workflow():
-    """Proactive check-in / brew-done prompt when user is silent, visual is uncertain, or brew finishes."""
+    """Periodic 3s progress check & brew-done prompt sent to backend model to guide next step."""
     return {
         'format': 'mm-omni/pipecat-workflow/1',
-        'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '主动提问与出杯播报',
+        'id': IDLE_CHECKIN_WORKFLOW_ID, 'version': '1', 'title': '每3秒进度检查与下一步引导',
         'flow': {'initial_node': 'ask', 'nodes': {'ask': {
             'task_messages': [{'role': 'developer', 'content':
-                '现在需要你主动向用户说话（可能是静默超过5秒的进度确认，或本杯已冲煮完成的出杯播报）。'
-                '请先静默调用coffee_state读取当前真实阶段和checkin_prompt，'
-                '然后严格按照checkin_prompt用一句简短、自然、亲切的中文直接开口对用户说完（只说这一句，绝不追加第二句补充）。'
-                '不要解释工具，不要自行推进步骤，不要重复豆名选豆前奏，说完后安静等待用户。'}],
+                '【每3秒进度检查与引导】请勿在工具返回前抢先说话。先静默调用一次coffee_state读取当前最新阶段和checkin_prompt，'
+                '拿到结果后严禁保持沉默（禁止输出空回复），必须立刻开口按照checkin_prompt用一句简短、自然、亲切的中文直接引导用户做下一步操作（只说这一句，绝不追加第二句补充）。'
+                '不要解释工具，不要自行推进步骤，不要重复豆名选豆前奏，说完后等待用户。'}],
             'respond_immediately': True}}},
         'observations': {'unused': 'No physical observation completes this check-in.'},
         'bindings': {'ask': {'complete': {'done': 'ask'}}},
@@ -893,7 +893,7 @@ def checkin_prompt_for(live, attempt=1):
         return '记得把分享壶里的润纸水倒掉再架回滤杯，好了说一声。'
     if phase == 'grounds':
         if attempt == 1:
-            return f'{dose}克咖啡粉倒进滤杯了吗？'
+            return f'把{dose}克咖啡粉倒进滤杯了吗？'
         if attempt == 2:
             return '咖啡粉倒好了吗？倒好说一声。'
         return f'把{dose}克咖啡粉倒进滤杯轻轻拍平，倒好告诉我。'
@@ -1254,6 +1254,7 @@ class IdleCheckin:
 
     async def _start_checkin(self, now):
         self.state = 'starting'
+        self.live._omni_checkin_running = True
         self.started_at = now
         self.response_id = None
         self.utterance_id = None
@@ -1268,6 +1269,7 @@ class IdleCheckin:
     async def retire(self, reason='done'):
         now = self.clock()
         self.live._omni_checkin_override = None
+        self.live._omni_checkin_running = False
         if self.state == 'idle':
             return
         if self.state == 'pausing_brew':
@@ -1446,6 +1448,7 @@ class IdleCheckin:
                     else:
                         await self.retire('stale_start')
                 else:
+                    self.live._omni_checkin_running = False
                     self.state = 'idle'
                     self.last_activity_at = now
                     await self._resume_brew()
@@ -1455,6 +1458,7 @@ class IdleCheckin:
                 self.run_id = None
                 self.response_id = None
                 self.utterance_id = None
+                self.live._omni_checkin_running = False
                 self.state = 'idle'
                 self.last_activity_at = now
                 await self._resume_brew()
@@ -1526,6 +1530,7 @@ class IdleCheckin:
                 self.run_id = None
                 self.response_id = None
                 self.utterance_id = None
+                self.live._omni_checkin_running = False
                 self.state = 'idle'
                 self.last_activity_at = now
                 await self._resume_brew()
@@ -3878,9 +3883,16 @@ class GuidanceGate:
         self.recovery_required = False
 
     def response_key(self, event):
-        return event.get('response_id') or (self.current_response
-            if self.current_response and self.responses.get(self.current_response) == source_key(event)
-            else source_key(event))
+        if event.get('response_id'):
+            return event['response_id']
+        if self.current_response:
+            if self.responses.get(self.current_response) == source_key(event):
+                return self.current_response
+            if (isinstance(self.current_response, str)
+                    and self.current_response.startswith('workflow-')
+                    and event.get('epoch') == self.current_epoch):
+                return self.current_response
+        return source_key(event)
 
     def _remember(self, live, event, result):
         current = getattr(live, '_omni_latest_input', None)
@@ -4058,9 +4070,19 @@ class GuidanceGate:
                 self.terminal[key] = result
             if resolved:
                 self.note_tool(live, event)
-        elif name == TOOL_NAME and event.get('arguments') == {}:
+        elif name == TOOL_NAME and event.get('arguments') in ({}, None):
             result = state(live)
-            if workflow_call:
+            if workflow_call or getattr(live, '_omni_checkin_running', False):
+                is_checkin = (
+                    getattr(live, '_omni_checkin_running', False)
+                    or (isinstance(response_key, str)
+                        and response_key in getattr(live, '_omni_checkin_responses', ()))
+                )
+                if is_checkin and result.get('checkin_prompt'):
+                    result = {
+                        **result,
+                        'reply_instruction': '已获取当前最新进度，严禁保持沉默，现在直接开口用一句简短自然的话引导用户：' + result['checkin_prompt'],
+                    }
                 return result
             self.note_tool(live, event)
             current = getattr(live, '_omni_latest_input', None) or {}

@@ -716,8 +716,11 @@ class BrewWorkflow:
                 if status != 'paused':
                     self.run_id = None
             else:
-                self.checkin_paused = False
-                self.checkin_paused_ready = False
+                # If the upstream run already ended (e.g. observation_provider_error),
+                # clear the stale run_id and let the progress check-in start immediately.
+                self.run_id = None
+                self.native_paused = False
+                self.checkin_paused_ready = True
             return
         if self.checkin_resume_request and event.get('request_id') == self.checkin_resume_request and kind in ('workflow.result', 'error'):
             self.checkin_resume_request = None
